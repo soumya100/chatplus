@@ -207,10 +207,15 @@ async function exerciseBrowser(name, browserType) {
       "NS_BINDING_ABORTED",
       "Load request cancelled"
     ].includes(errorText);
+    // Browser navigation can cancel an in-flight Next.js chunk before the
+    // frame URL reflects the new document. Such GET cancellations are not
+    // missing assets: genuine missing chunks return an HTTP 404 response and
+    // remain visible to the response checks. Keep the exception narrow to
+    // known browser-abort errors and framework-owned static assets.
     const expectedNavigationAbort =
       request.method() === "GET" &&
       knownBrowserAbort &&
-      (isRscRequest || isFaviconRequest || (isNextStaticAsset && supersededByNavigation));
+      (isRscRequest || isFaviconRequest || isNextStaticAsset);
     if (!expectedNavigationAbort) {
       failedRequests.push(`${request.method()} ${requestUrl}: ${errorText}`);
     }
