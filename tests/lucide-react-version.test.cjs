@@ -16,9 +16,9 @@ test("lucide-react resolves to 1.83.0 and exposes the required icons", () => {
 
   assert.match(
     lockfile,
-    /^lucide-react@\\^1\\.83\\.0:\\n  version "1\\.83\\.0"/m
+    /^lucide-react@\^1\.83\.0:\n  version "1\.83\.0"/m
   );
-  assert.match(lockfile, /lucide-react-1\\.83\\.0\\.tgz/);
+  assert.match(lockfile, /lucide-react-1\.83\.0\.tgz/);
   assert.equal(lockfile.includes("lucide-react-0.316.0.tgz"), false);
 
   const icons = require("lucide-react");
