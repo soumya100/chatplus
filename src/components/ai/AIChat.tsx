@@ -330,6 +330,12 @@ export default function AIChat() {
       if (requestsPdf) {
         await downloadAssistantPdf(finalMessages[finalMessages.length - 1])
       }
+
+      // Automatically create a real XLSX file for explicit spreadsheet requests.
+      const requestsSpreadsheet = /\\b(?:generate|create|make|build|export|download|prepare|convert)\\b[\\s\\S]{0,120}\\b(?:excel|xlsx|spreadsheet|workbook|csv)\\b|\\b(?:excel|xlsx|spreadsheet|workbook|csv)\\b[\\s\\S]{0,100}\\b(?:file|sheet|document|table|format)\\b/i.test(prompt)
+      if (requestsSpreadsheet) {
+        await downloadAssistantExcel(finalMessages[finalMessages.length - 1])
+      }
     } catch (cause) {
       if (!controller.signal.aborted) {
         setMessages(baseMessages)
