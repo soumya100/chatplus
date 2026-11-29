@@ -274,7 +274,10 @@ async function run() {
     try {
       const { response: redirRes } = await request('/login?callbackUrl=https://evil-attacker.example.com');
       const location = redirRes.headers.get('location') || '';
-      if (!location.includes('evil-attacker.example.com')) {
+      const parsedLocation = new URL(location, baseUrl);
+      const host = parsedLocation.hostname;
+      const isEvilHost = host === 'evil-attacker.example.com' || host.endsWith('.evil-attacker.example.com');
+      if (!isEvilHost) {
         record('TC-SEC-002', 'Open Redirect Defense', 'P0', 'PASS', 'Does not redirect to external malicious origin', `HTTP ${redirRes.status}`);
       } else {
         record('TC-SEC-002', 'Open Redirect Defense', 'P0', 'FAIL', 'Does not redirect to external malicious origin', `Redirected to: ${location}`);
