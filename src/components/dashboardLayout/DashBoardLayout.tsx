@@ -1,7 +1,9 @@
 "use client"
 import { Camera, MessageCircleCode, UserPlus, Users, Network, ShieldCheck, Sparkles } from 'lucide-react'
 import Link from 'next/link'
+import { usePathname } from 'next/navigation'
 import { Dispatch, FC, SetStateAction, useState } from 'react'
+import { cn } from '@/lib/utils'
 import { Avatar, Button, DialogUI, SignOutButton, ThemeToggle } from '@/common'
 import FriendRequestsSideBarOption from '../FriendRequestSideBarOption'
 import AddFriendButton from '../dashboard/AddFriendButton'
@@ -30,6 +32,14 @@ const DashboardLayout: FC<DashBoardLayoutProps> = ({
   initialUnreadCounts = {}, isSuperAdmin = false, onOpenAvatarModal
 }) => {
   const [openGroupModal, setOpenGroupModal] = useState<boolean>(false)
+  const pathname = usePathname()
+  const isActiveRoute = (href: string) => pathname === href || pathname.startsWith(`${href}/`)
+  const navClass = (href: string) => cn(
+    'flex w-full items-center gap-3 rounded-lg px-3 py-2 text-sm transition-colors',
+    isActiveRoute(href)
+      ? 'bg-indigo-50 font-semibold text-indigo-700 ring-1 ring-inset ring-indigo-200 dark:bg-indigo-400/10 dark:text-indigo-300 dark:ring-indigo-400/20'
+      : 'text-gray-700 hover:bg-gray-100 dark:text-gray-200 dark:hover:bg-zinc-800'
+  )
 
   return <>
     <div className="hidden md:flex h-full w-full min-w-[22rem] max-w-[22rem] grow flex-col gap-y-5 overflow-y-auto overflow-x-hidden border-r border-gray-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 px-6">
@@ -44,9 +54,9 @@ const DashboardLayout: FC<DashBoardLayoutProps> = ({
           <li>
             <div className="text-xs font-semibold leading-6 text-gray-400 dark:text-zinc-500 uppercase tracking-wider">Overview</div>
             <ul role='list' className='mt-2 space-y-2'>
-              <Link href='/dashboard/ai' className='flex gap-3 items-center w-full rounded-lg px-3 py-2 text-sm font-semibold text-indigo-700 hover:bg-indigo-50 dark:text-indigo-300 dark:hover:bg-indigo-400/10'><Sparkles size={16}/><span>AI Assistant</span></Link>
-              <Link href='/dashboard/communities' className='flex gap-3 items-center w-full rounded-lg px-3 py-2 text-sm text-gray-700 dark:text-gray-200 hover:bg-gray-100 dark:hover:bg-zinc-800'><Network size={16} /><span>Communities</span></Link>
-              {isSuperAdmin && <Link href='/dashboard/superadmin' className='flex gap-3 items-center w-full rounded-lg px-3 py-2 text-sm font-semibold text-indigo-700 hover:bg-indigo-50 dark:text-indigo-300 dark:hover:bg-indigo-400/10'><ShieldCheck size={16}/><span>SuperAdmin</span></Link>}
+              <Link href='/dashboard/ai' aria-current={isActiveRoute('/dashboard/ai') ? 'page' : undefined} className={navClass('/dashboard/ai')}><Sparkles size={16}/><span>AI Assistant</span></Link>
+              <Link href='/dashboard/communities' aria-current={isActiveRoute('/dashboard/communities') ? 'page' : undefined} className={navClass('/dashboard/communities')}><Network size={16} /><span>Communities</span></Link>
+              {isSuperAdmin && <Link href='/dashboard/superadmin' aria-current={isActiveRoute('/dashboard/superadmin') ? 'page' : undefined} className={navClass('/dashboard/superadmin')}><ShieldCheck size={16}/><span>SuperAdmin</span></Link>}
               <Button onClick={handleModalStateOpen} className='flex gap-3 items-center w-full justify-start px-3 py-2 text-sm'><UserPlus size={16} /><span>Add Friend</span></Button>
               <Button onClick={() => setOpenGroupModal(true)} variant='ghost' className='flex gap-3 items-center w-full justify-start px-3 py-2 text-sm border border-dashed border-gray-300 dark:border-zinc-700 hover:border-indigo-500 hover:text-indigo-600 dark:hover:text-indigo-400'><Users size={16} /><span>Create Group</span></Button>
             </ul>
