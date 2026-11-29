@@ -169,29 +169,10 @@ async function exerciseBrowser(name, browserType) {
   const { page, close } = await launchSmokeContext(browserType, name);
   const pageErrors = [];
   const failedRequests = [];
-  const requestFrameUrls = new WeakMap();
   page.on("pageerror", error => pageErrors.push(error.message));
-  page.on("request", request => {
-    // Track the owning document for every resource. A navigation may cancel
-    // an image, font, stylesheet, or script still loading for the old page.
-    try {
-      requestFrameUrls.set(request, request.frame().url());
-    } catch {
-      // Detached frames are still checked as failed requests below.
-    }
-  });
   page.on("requestfailed", request => {
     const errorText = request.failure()?.errorText || "failed";
     const requestUrl = request.url();
-    let supersededByNavigation = false;
-    const startedOnUrl = requestFrameUrls.get(request);
-    if (startedOnUrl) {
-      try {
-        supersededByNavigation = request.frame().url() !== startedOnUrl;
-      } catch {
-        supersededByNavigation = true;
-      }
-    }
     // Next.js may cancel an in-flight RSC fetch or a script chunk belonging
     // to the previous document when a later navigation supersedes it.
     // Ignore only those GET cancellations; failed resources on the current
