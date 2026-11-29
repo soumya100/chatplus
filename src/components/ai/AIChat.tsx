@@ -326,7 +326,7 @@ export default function AIChat() {
       // Turn explicit PDF-generation requests into a real file download.
       // The assistant response is rendered as the document body by the PDF
       // export service; this is separate from exporting the whole conversation.
-      const requestsPdf = /\\b(?:generate|create|make|export|download|convert|prepare)\\b[\\s\\S]{0,100}\\bpdf\\b|\\bpdf\\b[\\s\\S]{0,80}\\b(?:file|document|version|format)\\b/i.test(prompt)
+      const requestsPdf = /\b(?:generate|create|make|export|download|convert|prepare)\b[\s\S]{0,100}\bpdf\b|\bpdf\b[\s\S]{0,80}\b(?:file|document|version|format)\b/i.test(prompt)
       if (requestsPdf) {
         await downloadAssistantPdf(finalMessages[finalMessages.length - 1])
       }
