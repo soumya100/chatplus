@@ -430,12 +430,14 @@ export default function AIChat() {
   async function downloadAssistantExcel(message: ChatMessage) {
     try {
       const XLSX = await import("xlsx")
-      const lines = message.content.split(/\\r?\\n/).map(line => line.trim()).filter(Boolean)
-      const tableLines = lines.filter(line => /^\\|.*\\|$/.test(line))
+      const lines = message.content.split(String.fromCharCode(10)).map(line => line.trim()).filter(Boolean)
+      const tableLines = lines.filter(line => line.startsWith("|") && line.endsWith("|"))
       const rows = tableLines
-        .filter(line => !/^\\|?\\s*:?-{3,}/.test(line.replace(/\\|/g, "").trim()))
-        .map(line => line.replace(/^\\||\\|$/g, "").split("|").map(cell => cell.trim().replace(/^\\*\\*(.*)\\*\\*$/, "$1")))
-      const data = rows.length > 1 ? rows : [["ChatPlus AI response"], ...lines.map(line => [line.replace(/^#+\\s*/, "")])]
+        .map(line => line.slice(1, -1).split("|").map(cell => cell.trim().replace(/^\*\*(.*)\*\*$/, "$1")))
+        .filter(row => !row.length || !row.every(cell => cell.replaceAll(":", "").split("").every(character => character === "-")))
+      const data = rows.length > 1
+        ? rows
+        : [["ChatPlus AI response"], ...lines.map(line => [line.replace(/^#+\s*/, "")])]
       const worksheet = XLSX.utils.aoa_to_sheet(data)
       const workbook = XLSX.utils.book_new()
       XLSX.utils.book_append_sheet(workbook, worksheet, "AI Output")
