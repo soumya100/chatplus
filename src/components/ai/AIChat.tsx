@@ -37,6 +37,13 @@ export default function AIChat() {
   const scrollContainerRef = useRef<HTMLDivElement>(null)
   const shouldAutoScrollRef = useRef(true)
   const fileInputRef = useRef<HTMLInputElement>(null)
+  const promptRef = useRef<HTMLTextAreaElement>(null)
+
+  // File picker focus moves to a hidden input. Restore the prompt after the
+  // attachment list changes and after a completed generation.
+  useEffect(() => {
+    promptRef.current?.focus({ preventScroll: true })
+  }, [attachments.length, busy])
 
   useEffect(() => {
     let active = true
@@ -391,6 +398,53 @@ export default function AIChat() {
     }
   }
 
+  async function downloadAssistantPdf(message: ChatMessage) {
+    try {
+      const response = await fetch("/api/ai/pdf", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ messages: [{
+          role: "assistant",
+          content: message.content,
+          ...(message.sources?.length ? { sources: message.sources } : {}),
+        }] }),
+      })
+      if (!response.ok) {
+        const payload = await response.json().catch(() => ({}))
+        throw new Error(payload.message || "Unable to create the PDF")
+      }
+      const blob = await response.blob()
+      const url = URL.createObjectURL(blob)
+      const anchor = document.createElement("a")
+      anchor.href = url
+      anchor.download = "chatplus-ai-document.pdf"
+      document.body.appendChild(anchor)
+      anchor.click()
+      anchor.remove()
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "PDF generation failed")
+    }
+  }
+
+  async function downloadAssistantExcel(message: ChatMessage) {
+    try {
+      const XLSX = await import("xlsx")
+      const lines = message.content.split(/\\r?\\n/).map(line => line.trim()).filter(Boolean)
+      const tableLines = lines.filter(line => /^\\|.*\\|$/.test(line))
+      const rows = tableLines
+        .filter(line => !/^\\|?\\s*:?-{3,}/.test(line.replace(/\\|/g, "").trim()))
+        .map(line => line.replace(/^\\||\\|$/g, "").split("|").map(cell => cell.trim().replace(/^\\*\\*(.*)\\*\\*$/, "$1")))
+      const data = rows.length > 1 ? rows : [["ChatPlus AI response"], ...lines.map(line => [line.replace(/^#+\\s*/, "")])]
+      const worksheet = XLSX.utils.aoa_to_sheet(data)
+      const workbook = XLSX.utils.book_new()
+      XLSX.utils.book_append_sheet(workbook, worksheet, "AI Output")
+      XLSX.writeFile(workbook, "chatplus-ai-document.xlsx")
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Excel generation failed")
+    }
+  }
+
   async function copyMessage(text: string) {
     try {
       await navigator.clipboard.writeText(text)
@@ -636,7 +690,7 @@ export default function AIChat() {
                   {message.role === "assistant" && message.sources?.length ? <span className="rounded-full bg-indigo-500/10 px-2 py-0.5 text-[9px] font-semibold text-indigo-600 dark:text-indigo-300">Web sources</span> : null}
                 </div>
                 {message.content && (message.role === "assistant"
-                  ? <div aria-live="polite" className="w-full"><MarkdownMessage content={message.content}/></div>
+                  ? <div aria-live="polite" className="w-full"><MarkdownMessage content={message.content}/><div className="mt-2 flex flex-wrap gap-2"><button type="button" onClick={() => void downloadAssistantPdf(message)} className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 px-2.5 py-1.5 text-[11px] font-semibold text-slate-600 transition hover:border-indigo-300 hover:text-indigo-600 dark:border-white/10 dark:text-slate-300 dark:hover:text-indigo-300"><FileText size={13}/> Download PDF</button><button type="button" onClick={() => void downloadAssistantExcel(message)} className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 px-2.5 py-1.5 text-[11px] font-semibold text-slate-600 transition hover:border-indigo-300 hover:text-indigo-600 dark:border-white/10 dark:text-slate-300 dark:hover:text-indigo-300"><Download size={13}/> Download Excel</button></div></div>
                   : <div className="max-w-full whitespace-pre-wrap break-words rounded-2xl rounded-tr-md border border-indigo-300/20 bg-gradient-to-br from-indigo-600 to-violet-600 px-4 py-3 text-sm leading-6 text-white shadow-lg shadow-indigo-600/10">{message.content}</div>)}
                 {!message.content && busy && index === messages.length - 1 && message.role === "assistant" && <div role="status" aria-label="ChatPlus is thinking" className="inline-flex items-center gap-2 rounded-xl bg-slate-100 px-3 py-2 text-xs text-slate-500 dark:bg-zinc-800 dark:text-slate-300"><span className="flex gap-1"><i className="h-1.5 w-1.5 animate-bounce rounded-full bg-indigo-500"/><i className="h-1.5 w-1.5 animate-bounce rounded-full bg-indigo-500 [animation-delay:120ms]"/><i className="h-1.5 w-1.5 animate-bounce rounded-full bg-indigo-500 [animation-delay:240ms]"/></span> Thinking…</div>}
                 {message.attachments?.length ? <div className={"flex w-full flex-wrap gap-2 " + (message.role === "user" ? "justify-end" : "")}>
@@ -716,7 +770,7 @@ export default function AIChat() {
           {attachments.some(attachment => attachment.kind === "image" && attachment.status === "uploaded") && <p className="mb-2 text-[11px] text-indigo-600 dark:text-indigo-300">Images are analyzed with Nemotron 3.5 Super VL.</p>}
           <input ref={fileInputRef} type="file" multiple className="hidden" aria-label="Choose AI attachments" onChange={event => { if (event.target.files) void addFiles(event.target.files); event.target.value = "" }}/>
           <div className="rounded-2xl border border-slate-200 bg-white p-2 shadow-sm transition duration-150 focus-within:border-indigo-400 focus-within:ring-2 focus-within:ring-indigo-500/10 dark:border-white/10 dark:bg-zinc-900">
-            <TextareaAutosize id="ai-prompt" value={input} onChange={event => setInput(event.target.value)} onPaste={handlePaste} onKeyDown={event => { if (event.key === "Enter" && !event.shiftKey && !busy) { event.preventDefault(); void submit(event as unknown as FormEvent) } }} minRows={1} maxRows={6} maxLength={imageMode ? 4000 : 12000} placeholder={imageMode ? "Describe the image you want to generate…" : attachments.length ? "Ask a question about your attachments…" : "Message ChatPlus AI…"} aria-label="Message ChatPlus AI" className="max-h-40 w-full resize-none bg-transparent px-3 py-2 text-sm leading-6 text-slate-900 outline-none placeholder:text-slate-400 dark:text-white"/>
+            <TextareaAutosize ref={promptRef} id="ai-prompt" value={input} onChange={event => setInput(event.target.value)} onPaste={handlePaste} onKeyDown={event => { if (event.key === "Enter" && !event.shiftKey && !busy) { event.preventDefault(); void submit(event as unknown as FormEvent) } }} minRows={1} maxRows={6} maxLength={imageMode ? 4000 : 12000} placeholder={imageMode ? "Describe the image you want to generate…" : attachments.length ? "Ask a question about your attachments…" : "Message ChatPlus AI…"} aria-label="Message ChatPlus AI" className="max-h-40 w-full resize-none bg-transparent px-3 py-2 text-sm leading-6 text-slate-900 outline-none placeholder:text-slate-400 dark:text-white"/>
             <div className="flex flex-wrap items-center justify-between gap-2 px-1 pb-1">
               <div className="flex flex-wrap items-center gap-1.5">
                 <button type="button" onClick={() => { if (imageMode) setImageMode(false); fileInputRef.current?.click() }} disabled={busy} aria-label="Attach files" title="Attach files or paste an image" className="rounded-lg p-2 text-slate-500 transition hover:bg-slate-100 hover:text-indigo-600 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 disabled:opacity-40 dark:text-slate-300 dark:hover:bg-white/10 dark:hover:text-indigo-300"><Paperclip size={16}/></button>
