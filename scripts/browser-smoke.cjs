@@ -169,31 +169,33 @@ async function exerciseBrowser(name, browserType) {
   const { page, close } = await launchSmokeContext(browserType, name);
   const pageErrors = [];
   const failedRequests = [];
-  const requestFrameUrls = new WeakMap();
+  // Track main-frame navigation generations rather than comparing frame URLs.
+  // A browser can cancel an old page's chunk before the frame URL changes, so
+  // URL comparison alone misses legitimate navigation supersession races.
+  let mainFrameNavigationEpoch = 0;
+  const requestNavigationEpochs = new WeakMap();
   page.on("pageerror", error => pageErrors.push(error.message));
   page.on("request", request => {
-    // Track the owning document for every resource. A navigation may cancel
-    // an image, font, stylesheet, or script still loading for the old page.
     try {
+      if (request.isNavigationRequest() && request.frame() === page.mainFrame()) {
+        mainFrameNavigationEpoch += 1;
+      }
+      requestNavigationEpochs.set(request, mainFrameNavigationEpoch);
       // Track every resource, not only scripts. Browsers can legitimately
       // cancel a favicon or other GET when its owning document is navigated.
       requestFrameUrls.set(request, request.frame().url());
     } catch {
-      // Detached frames are still checked as failed requests below.
+      // Requests from detached frames retain the last known epoch.
+      requestNavigationEpochs.set(request, mainFrameNavigationEpoch);
     }
   });
   page.on("requestfailed", request => {
     const errorText = request.failure()?.errorText || "failed";
     const requestUrl = request.url();
-    let supersededByNavigation = false;
-    const startedOnUrl = requestFrameUrls.get(request);
-    if (startedOnUrl) {
-      try {
-        supersededByNavigation = request.frame().url() !== startedOnUrl;
-      } catch {
-        supersededByNavigation = true;
-      }
-    }
+    const startedAtNavigationEpoch = requestNavigationEpochs.get(request);
+    const supersededByNavigation =
+      typeof startedAtNavigationEpoch === "number" &&
+      mainFrameNavigationEpoch > startedAtNavigationEpoch;
     // Next.js may cancel an in-flight RSC fetch or a script chunk belonging
     // to the previous document when a later navigation supersedes it.
     // Ignore only those GET cancellations; failed resources on the current
