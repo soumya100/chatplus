@@ -273,14 +273,18 @@ async function run() {
     // 13. TC-SEC-002: Open Redirect Defense
     try {
       const { response: redirRes } = await request('/login?callbackUrl=https://evil-attacker.example.com');
-      const location = redirRes.headers.get('location') || '';
-      const parsedLocation = new URL(location, baseUrl);
-      const host = parsedLocation.hostname;
-      const isEvilHost = host === 'evil-attacker.example.com' || host.endsWith('.evil-attacker.example.com');
-      if (!isEvilHost) {
-        record('TC-SEC-002', 'Open Redirect Defense', 'P0', 'PASS', 'Does not redirect to external malicious origin', `HTTP ${redirRes.status}`);
+      const location = redirRes.headers.get('location');
+      const expectedOrigin = new URL(baseUrl).origin;
+      // Validate the complete redirect origin, not a substring or a
+      // particular attacker's hostname. This also catches protocol-relative
+      // URLs and redirects to any other external host.
+      const redirectUrl = location ? new URL(location, baseUrl) : new URL(baseUrl);
+      const staysOnSameOrigin = redirectUrl.origin === expectedOrigin;
+      if (staysOnSameOrigin) {
+        record('TC-SEC-002', 'Open Redirect Defense', 'P0', 'PASS', 'Redirect remains on the configured application origin', `HTTP ${redirRes.status}`);
       } else {
-        record('TC-SEC-002', 'Open Redirect Defense', 'P0', 'FAIL', 'Does not redirect to external malicious origin', `Redirected to: ${location}`);
+        // Never print the redirect target: it may contain sensitive query data.
+        record('TC-SEC-002', 'Open Redirect Defense', 'P0', 'FAIL', 'Redirect remains on the configured application origin', `HTTP ${redirRes.status}; external origin rejected`);
       }
     } catch (err) {
       record('TC-SEC-002', 'Open Redirect Defense', 'P0', 'FAIL', 'Open redirect defense', err.message);
