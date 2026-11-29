@@ -52,7 +52,7 @@ function record(id, feature, priority, status, expected, actual, details = '') {
 
 async function run() {
   console.log(`Starting Staging E2E Verification against: ${baseUrl}`);
-  console.log(`Masked User Account: ${username.replace(/(.{2})(.*)(@.*)/, '$1***$3')}`);
+  console.log('Using configured test credentials.');
   console.log('='.repeat(70));
 
   // 1. TC-AUTH-008: Protected Route Guard (Unauthenticated)
