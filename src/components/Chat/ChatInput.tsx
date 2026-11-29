@@ -66,10 +66,16 @@ const ChatInput: FC<ChatInputProps> = ({
   const [attachment, setAttachment] = useState<PendingAttachment | null>(null)
   const lastTypingSignal = useRef<number>(0)
 
-  // Focus textarea when replyingTo changes or on chat load without scrolling window
+  // Focus only after the sending state has committed. Focusing inside the
+  // send handler happens while the textarea is still disabled and is ignored
+  // by the browser.
+  useEffect(() => {
+    if (!isLoading) textAreaRef.current?.focus({ preventScroll: true })
+  }, [isLoading])
+
+  // Reset the idempotency key when the conversation/reply target changes.
   useEffect(() => {
     setPendingRequestId(null)
-    textAreaRef.current?.focus({ preventScroll: true })
   }, [replyingTo, chatId])
 
   // Single Responsibility: Voice message recorder hook
@@ -150,6 +156,8 @@ const ChatInput: FC<ChatInputProps> = ({
 
   const handleFileSelect = (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0]
+    // Allow selecting the same file again after removing it or a failed send.
+    e.currentTarget.value = ''
     if (!file) return
 
     if (file.size > 30 * 1024 * 1024) {
@@ -250,7 +258,6 @@ const ChatInput: FC<ChatInputProps> = ({
       setPendingRequestId(null)
       removeAttachment()
       if (replyingTo) onCancelReply?.()
-      textAreaRef.current?.focus()
     } catch (error: any) {
       toast.error(error?.response?.data || error?.message || 'Something went wrong. Please try later')
     } finally {

@@ -50,7 +50,7 @@ const FriendRequestsSideBarOption: FC<FriendRequestsSideBarOptionProps> = ({init
 
   return <Link href={'/dashboard/requests'} className={cn(
     'group flex items-center gap-x-3 rounded-md p-2 text-sm leading-6 font-semibold transition-colors',
-    pathName === '/dashboard/requests' 
+    (pathName === '/dashboard/requests' || pathName.startsWith('/dashboard/requests/')) 
       ? 'bg-gray-100 dark:bg-zinc-800 text-indigo-600 dark:text-indigo-400' 
       : 'text-gray-700 dark:text-gray-300 hover:text-indigo-600 dark:hover:text-indigo-400 hover:bg-gray-50 dark:hover:bg-zinc-800/60'
   )}>

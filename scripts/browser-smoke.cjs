@@ -182,6 +182,11 @@ async function exerciseBrowser(name, browserType) {
     // Firefox can abort its browser-managed favicon request while the test navigates between pages.
     // This is not an application resource failure; only known GET cancellation errors are ignored.
     const isFaviconRequest = /\/(?:icon\.svg|favicon\.ico)$/.test(requestUrlObject.pathname);
+    const isNextScriptChunk =
+      request.resourceType() === "script" &&
+      requestUrlObject.pathname.startsWith("/_next/static/chunks/");
+    // Next.js font and media assets can also be cancelled while their
+    // originating document is being replaced; only known abort errors qualify.
     const isNextStaticAsset = requestUrlObject.pathname.startsWith("/_next/static/");
     const knownBrowserAbort = [
       "net::ERR_ABORTED",
