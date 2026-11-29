@@ -251,23 +251,44 @@ Open [http://localhost:3000](http://localhost:3000).
 
 ## Configuration reference
 
-The checked-in [`.env.example`](.env.example) is the canonical list of integration variables. Keep it in sync when adding or renaming configuration.
+The checked-in [`.env.example`](.env.example) is the canonical inventory of application runtime settings plus optional local QA/test-script settings. Keep it in sync when adding or renaming configuration. Only copy the variables needed for the environment you are running; do not populate QA-only variables in production.
 
 | Variable | Required | Exposure | Description |
 | --- | --- | --- | --- |
 | `NEXTAUTH_SECRET` | Yes | Server only | Strong, unique secret for NextAuth session/JWT protection. |
 | `NEXTAUTH_URL` | Yes | Server only | Canonical application URL for the environment. |
-| `GOOGLE_CLIENT_ID` | Optional | Server configuration | Google OAuth client ID. Configure with the matching secret to enable Google sign-in. |
+| `GOOGLE_CLIENT_ID` | Optional | Server configuration | Google OAuth client ID; configure with the matching secret to enable Google sign-in. |
 | `GOOGLE_CLIENT_SECRET` | Optional | Server only | Google OAuth client secret. |
 | `UPSTASH_REDIS_REST_URL` | Yes | Server only | Upstash Redis REST endpoint. |
 | `UPSTASH_REDIS_REST_TOKEN` | Yes | Server only | Upstash Redis REST credential. |
+| `REDIS_KEY_PREFIX` | Optional | Server only | Redis keyspace namespace; keep unset in Production unless intentionally migrating existing keys. |
 | `BLOB_READ_WRITE_TOKEN` | For uploads | Server only | Vercel Blob read/write token. |
 | `PUSHER_APP_ID` | Yes | Server only | Pusher application identifier. |
 | `PUSHER_APP_SECRET` | Yes | Server only | Pusher server-side secret. |
 | `PUSHER_APP_CLUSTER` | Yes | Server only | Pusher cluster for server SDK operations. |
 | `NEXT_PUBLIC_PUSHER_APP_KEY` | Yes | Client visible | Public Pusher key used by the browser client. |
 | `NEXT_PUBLIC_PUSHER_APP_CLUSTER` | Yes | Client visible | Pusher cluster used by the browser client. |
-| `CRON_SECRET` | For scheduled cleanup | Server only | Bearer secret used to authenticate the scheduled cleanup/health endpoints. |
+| `SMTP_HOST` | For email | Server only | SMTP host; defaults to smtp.gmail.com. |
+| `SMTP_PORT` | For email | Server only | SMTP port; defaults to 465. |
+| `SMTP_SECURE` | For email | Server only | Whether SMTP uses TLS; set true for port 465. |
+| `SMTP_USER` | For email | Server only | SMTP account username. |
+| `SMTP_PASS` | For email | Server only | SMTP password or provider app password. |
+| `EMAIL_FROM` | Optional | Server only | Sender identity; defaults to SMTP_USER. |
+| `NVIDIA_API_KEY` | For AI | Server only | NVIDIA API key for AI chat and image generation. |
+| `TAVILY_API_KEY` | Optional for web search | Server only | Enables the AI web-search integration. |
+| `AI_CHAT_ENABLED` | Optional | Server only | Set false to disable AI chat and image generation. |
+| `AI_IMAGE_GENERATION_ENABLED` | Optional | Server only | Set false to disable image generation only. |
+| `AI_CHAT_RATE_LIMIT` | Optional | Server only | Per-user AI chat request limit; defaults to 20. |
+| `AI_WEB_SEARCH_RATE_LIMIT` | Optional | Server only | Per-user AI web-search request limit; defaults to 10. |
+| `AI_IMAGE_RATE_LIMIT` | Optional | Server only | Per-user image-generation request limit; defaults to 4. |
+| `CRON_SECRET` | For scheduled cleanup | Server only | Bearer secret used by scheduled cleanup and authenticated Redis health endpoints. |
+| `SUPERADMIN_EMAILS` | Optional | Server only | Comma-separated allowlist of verified platform SuperAdmin emails. |
+
+### QA and integration-test variables
+
+The `.env.example` also documents variables consumed by local smoke/accessibility checks, authenticated staging validation, and disposable Redis integration tests. These are **not application runtime settings**. In particular, the authenticated staging script performs mutations and requires an isolated staging deployment, dedicated test accounts, a dedicated test group/community, and the explicit `CHATAPP_STAGING_CONFIRMATION=staging-only` acknowledgement. Redis integration tests can execute `FLUSHDB`; use only a disposable local Redis instance.
+
+Vercel supplies `VERCEL_URL` and `VERCEL_ENV`; Next.js supplies `NODE_ENV` and `NEXT_RUNTIME`. Do not manually configure these platform-provided values. GitHub Actions deployment credentials (`VERCEL_TOKEN`, `VERCEL_ORG_ID`, and `VERCEL_PROJECT_ID`) belong in GitHub Actions secrets, not in an application `.env` file.
 
 ### OAuth callback configuration
 
