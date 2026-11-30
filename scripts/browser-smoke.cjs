@@ -169,33 +169,10 @@ async function exerciseBrowser(name, browserType) {
   const { page, close } = await launchSmokeContext(browserType, name);
   const pageErrors = [];
   const failedRequests = [];
-  // Track main-frame navigation generations rather than comparing frame URLs.
-  // A browser can cancel an old page's chunk before the frame URL changes, so
-  // URL comparison alone misses legitimate navigation supersession races.
-  let mainFrameNavigationEpoch = 0;
-  const requestNavigationEpochs = new WeakMap();
   page.on("pageerror", error => pageErrors.push(error.message));
-  page.on("request", request => {
-    try {
-      if (request.isNavigationRequest() && request.frame() === page.mainFrame()) {
-        mainFrameNavigationEpoch += 1;
-      }
-      requestNavigationEpochs.set(request, mainFrameNavigationEpoch);
-      // Track every resource, not only scripts. Browsers can legitimately
-      // cancel a favicon or other GET when its owning document is navigated.
-      requestFrameUrls.set(request, request.frame().url());
-    } catch {
-      // Requests from detached frames retain the last known epoch.
-      requestNavigationEpochs.set(request, mainFrameNavigationEpoch);
-    }
-  });
   page.on("requestfailed", request => {
     const errorText = request.failure()?.errorText || "failed";
     const requestUrl = request.url();
-    const startedAtNavigationEpoch = requestNavigationEpochs.get(request);
-    const supersededByNavigation =
-      typeof startedAtNavigationEpoch === "number" &&
-      mainFrameNavigationEpoch > startedAtNavigationEpoch;
     // Next.js may cancel an in-flight RSC fetch or a script chunk belonging
     // to the previous document when a later navigation supersedes it.
     // Ignore only those GET cancellations; failed resources on the current
@@ -216,10 +193,15 @@ async function exerciseBrowser(name, browserType) {
       "NS_BINDING_ABORTED",
       "Load request cancelled"
     ].includes(errorText);
+    // Browser navigation can cancel an in-flight Next.js chunk before the
+    // frame URL reflects the new document. Such GET cancellations are not
+    // missing assets: genuine missing chunks return an HTTP 404 response and
+    // remain visible to the response checks. Keep the exception narrow to
+    // known browser-abort errors and framework-owned static assets.
     const expectedNavigationAbort =
       request.method() === "GET" &&
       knownBrowserAbort &&
-      (isRscRequest || isFaviconRequest || isNextScriptChunk || isNextStaticAsset || supersededByNavigation);
+      (isRscRequest || isFaviconRequest || isNextStaticAsset);
     if (!expectedNavigationAbort) {
       failedRequests.push(`${request.method()} ${requestUrl}: ${errorText}`);
     }
