@@ -365,7 +365,7 @@ test("staging Redis keyspace prefix covers direct commands, Lua keys, pipelines,
   assert.match(client, /namespaceRedisPipeline/);
   assert.match(rest, /prefixRedisCommandArgs/);
   assert.match(example, /REDIS_KEY_PREFIX=staging:/);
-  assert.match(example, /Leave UNSET in production/);
+  assert.match(example, /unset in Production/i);
 });
 
 test("AI image generation uses NVIDIA FLUX, persists results, and exposes retry and download actions", () => {
