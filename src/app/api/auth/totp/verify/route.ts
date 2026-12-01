@@ -52,7 +52,7 @@ export async function POST(req: Request) {
   const recoveryKey = `auth:totp:recovery:${userId}`
   user.auth = {
     ...user.auth,
-    totp: { enabled: true, encryptedSecret: pending.encryptedSecret, enabledAt: Date.now(), recoveryCodeCount: recoveryCodes.length },
+    totp: { enabled: true, encryptedSecret: pending.encryptedSecret, enabledAt: Date.now() },
   }
   const pipeline = db.pipeline()
   pipeline.del(recoveryKey)
