@@ -249,3 +249,13 @@ test("TOTP can be disabled with a password and a single-use recovery code", () =
   assert.match(settings, /Authenticator or recovery code/);
   assert.match(settings, /XXXX-XXXX-XXXX-XXXX/);
 });
+
+test("changing authenticator settings revokes JWTs minted under the previous security version", () => {
+  const auth = read("src/lib/auth.ts");
+  const verify = read("src/app/api/auth/totp/verify/route.ts");
+  const disable = read("src/app/api/auth/totp/disable/route.ts");
+  assert.match(auth, /token\.authVersion = Number\(persisted\?\.auth\?\.sessionVersion/);
+  assert.match(auth, /Number\(token\.authVersion \|\| 0\) !== Number\(dbUser\.auth\?\.sessionVersion \|\| 0\)/);
+  assert.match(verify, /sessionVersion: Number\(user\.auth\?\.sessionVersion \|\| 0\) \+ 1/);
+  assert.match(disable, /sessionVersion: Number\(user\.auth\?\.sessionVersion \|\| 0\) \+ 1/);
+});
