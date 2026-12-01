@@ -1,6 +1,7 @@
 import { authOptions } from "@/lib/auth"
 import { getServerSession } from "next-auth"
 import { redirect } from "next/navigation"
+import Link from "next/link"
 import AuthenticatorSettings from "@/components/security/AuthenticatorSettings"
 
 export const metadata = {
@@ -14,7 +15,7 @@ export default async function SecuritySettingsPage() {
   return (
     <main className="min-h-screen bg-slate-950 px-4 py-10 sm:px-6">
       <div className="mx-auto max-w-2xl">
-        <a href="/dashboard" className="mb-6 inline-flex text-sm text-indigo-300 hover:text-indigo-200">← Back to chats</a>
+        <Link href="/dashboard" className="mb-6 inline-flex text-sm text-indigo-300 hover:text-indigo-200">← Back to chats</Link>
         <AuthenticatorSettings />
       </div>
     </main>
