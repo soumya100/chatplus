@@ -56,7 +56,7 @@ export async function POST(req: Request) {
   }
   const pipeline = db.pipeline()
   pipeline.del(recoveryKey)
-  pipeline.sadd(recoveryKey, ...recoveryHashes)
+  pipeline.sadd(recoveryKey, recoveryHashes)
   pipeline.set(`user:${userId}`, JSON.stringify(user))
   await pipeline.exec()
   await db.del(`auth:totp:pending:${userId}`)
