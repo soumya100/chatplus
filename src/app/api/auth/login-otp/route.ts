@@ -34,6 +34,14 @@ export async function POST(req: Request) {
     }
 
     const challengeToken = randomBytes(32).toString("hex")
+    cooldownKey = `auth:email-login-cooldown:${emailHash}`
+    const cooldown = await db.set(cooldownKey, "1", { nx: true, ex: 60 })
+    if (!cooldown) {
+      const existingOtp = await db.get(`auth:email-login-otp:${emailHash}`) as string | { challengeToken?: string } | null
+      const current = (typeof existingOtp === "string" ? JSON.parse(existingOtp) : existingOtp) as { challengeToken?: string } | null
+      return json({ success: true, challengeToken: current?.challengeToken || challengeToken, message: GENERIC_MESSAGE })
+    }
+
     const userId = await fetchRedis("get", `user:email:${email}`) as string | null
     if (!userId) return json({ success: true, challengeToken, message: GENERIC_MESSAGE })
 
@@ -42,10 +50,6 @@ export async function POST(req: Request) {
     if (!user || user.id !== userId || user.email.trim().toLowerCase() !== email || (user as any).suspendedAt) {
       return json({ success: true, challengeToken, message: GENERIC_MESSAGE })
     }
-
-    cooldownKey = `auth:email-login-cooldown:${emailHash}`
-    const cooldown = await db.set(cooldownKey, "1", { nx: true, ex: 60 })
-    if (!cooldown) return json({ message: "A sign-in code was sent recently. Please wait before requesting another." }, 429)
 
     const code = String(randomInt(0, 1_000_000)).padStart(6, "0")
     const codeHash = createHash("sha256").update(`${email}:${code}:${process.env.NEXTAUTH_SECRET || ""}`).digest("hex")
@@ -70,6 +74,6 @@ export async function POST(req: Request) {
       }
     }
     console.error("[email-login-otp] delivery failed", error instanceof Error ? error.message : "unknown")
-    return json({ message: "Unable to send a sign-in code right now. Please try again later." }, 502)
+    return json({ success: true, challengeToken: randomBytes(32).toString("hex"), message: GENERIC_MESSAGE })
   }
 }

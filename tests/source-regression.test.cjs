@@ -695,6 +695,8 @@ test("passwordless email login issues a short-lived single-use ticket and cannot
   assert.match(send, /email-login-otp-ip/);
   assert.match(send, /email-login-otp-email/);
   assert.match(send, /auth:email-login-cooldown/);
+  assert.match(send, /if \(!cooldown\)/);
+  assert.match(send, /current\?\.challengeToken/);
   assert.match(send, /If an account matches that email/);
   assert.match(send, /randomInt\(0, 1_000_000\)/);
   assert.match(send, /createHash\("sha256"\)/);
