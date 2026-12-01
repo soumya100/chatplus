@@ -87,17 +87,32 @@ const providers: NextAuthOptions["providers"] = [
             }
 
             // Enforce the configured second factor before NextAuth can mint a session.
-            // Redis NX makes a valid TOTP time-step single-use across application instances.
+            // TOTP time-steps and recovery codes are both single-use across app instances.
             if (dbUser.auth?.totp?.enabled) {
                 const code = typeof credentials.totpCode === "string" ? credentials.totpCode.trim() : ""
-                if (!code || !dbUser.auth.totp.encryptedSecret) throw new Error(genericError)
-                try {
-                    const secret = decryptTotpSecret(dbUser.auth.totp.encryptedSecret)
-                    const counter = verifyTotp(secret, code)
-                    if (counter === null) throw new Error(genericError)
-                    const consumed = await db.set("auth:totp:used:" + dbUser.id + ":" + counter, "1", { nx: true, ex: 90 })
-                    if (!consumed) throw new Error(genericError)
-                } catch {
+                const recoveryCode = typeof credentials.recoveryCode === "string" ? credentials.recoveryCode.trim() : ""
+                if (code) {
+                    if (!dbUser.auth.totp.encryptedSecret) throw new Error(genericError)
+                    try {
+                        const secret = decryptTotpSecret(dbUser.auth.totp.encryptedSecret)
+                        const counter = verifyTotp(secret, code)
+                        if (counter === null) throw new Error(genericError)
+                        const consumed = await db.set("auth:totp:used:" + dbUser.id + ":" + counter, "1", { nx: true, ex: 90 })
+                        if (!consumed) throw new Error(genericError)
+                    } catch {
+                        throw new Error(genericError)
+                    }
+                } else if (recoveryCode) {
+                    const normalized = recoveryCode.replace(/[^a-f0-9]/gi, "").toLowerCase()
+                    if (!/^[a-f0-9]{16}$/.test(normalized)) throw new Error(genericError)
+                    const recoveryHash = createHash("sha256").update(dbUser.id + ":" + normalized + ":" + (process.env.NEXTAUTH_SECRET || "")).digest("hex")
+                    const consumed = await db.eval(
+                        "return redis.call('SREM', KEYS[1], ARGV[1])",
+                        ["auth:totp:recovery:" + dbUser.id],
+                        [recoveryHash]
+                    ) as number | string
+                    if (Number(consumed) !== 1) throw new Error(genericError)
+                } else {
                     throw new Error(genericError)
                 }
             }
