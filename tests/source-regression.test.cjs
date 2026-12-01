@@ -682,3 +682,12 @@ test("authenticator settings never expose the encrypted secret through the statu
   assert.match(read("src/components/dashboard/index.tsx"), /settings\/security/);
   assert.doesNotMatch(ui, /\b(?:window\.)?(?:alert|confirm|prompt)\s*\(/);
 });
+
+
+test("cross-spawn resolves to patched 7.1.0", () => {
+  const manifest = JSON.parse(read("package.json"));
+  const lock = read("yarn.lock");
+  assert.equal(manifest.resolutions["cross-spawn"], "7.1.0");
+  assert.match(lock, /cross-spawn@\^7\.0\.2, cross-spawn@\^7\.0\.3:[\s\S]*?version "7\.1\.0"/);
+  assert.doesNotMatch(lock, /cross-spawn@[^\n]*:\n  version "7\.0\.6"/);
+});
