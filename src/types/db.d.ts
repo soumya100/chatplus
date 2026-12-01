@@ -6,6 +6,7 @@ interface User {
     password?: string,
     createdAt?: number,
     auth?: {
+        sessionVersion?: number,
         totp?: {
             enabled: boolean,
             encryptedSecret?: string,
