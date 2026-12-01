@@ -166,8 +166,8 @@ providers.push(
             let factorValue = ""
 
             if (dbUser.auth?.totp?.enabled) {
-                const code = typeof credentials.totpCode === "string" ? credentials.totpCode.trim() : ""
-                const recoveryCode = typeof credentials.recoveryCode === "string" ? credentials.recoveryCode.trim() : ""
+                const code = typeof credentials?.totpCode === "string" ? credentials.totpCode.trim() : ""
+                const recoveryCode = typeof credentials?.recoveryCode === "string" ? credentials.recoveryCode.trim() : ""
                 if (code) {
                     if (!dbUser.auth.totp.encryptedSecret) throw new Error(genericError)
                     try {
