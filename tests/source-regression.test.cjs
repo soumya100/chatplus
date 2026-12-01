@@ -702,6 +702,8 @@ test("passwordless email login issues a short-lived single-use ticket and cannot
   assert.match(verify, /attempts >= 5/);
   assert.match(verify, /auth:email-login-ticket/);
   assert.match(verify, /"EX", 180/);
+  assert.match(verify, /600000/);
+  assert.match(verify, /incrementAttempts/);
   assert.match(verify, /redis.call\("DEL", KEYS\[1\]\)/);
   assert.match(auth, /id: "email-otp"/);
   assert.match(auth, /auth:email-login-ticket:/);
