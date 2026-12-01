@@ -641,6 +641,8 @@ test("TOTP enrollment requires a session and recent password confirmation, and v
   }
   assert.match(enroll, /bcrypt\.compare\(password, user\.password\)/);
   assert.match(enroll, /rateLimit/);
+  assert.match(verify, /rateLimit/);
+  assert.match(disable, /rateLimit/);
   assert.match(enroll, /ex: 600/);
   assert.match(verify, /verifyTotp\(secret, code\)/);
   assert.match(verify, /auth:totp:setup-used:/);
@@ -656,6 +658,8 @@ test("NextAuth requires TOTP before password sessions and blocks Google OAuth by
   assert.match(auth, /decryptTotpSecret/);
   assert.match(auth, /verifyTotp\(secret, code\)/);
   assert.match(auth, /auth:totp:used:/);
+  assert.match(auth, /credentials-login-ip/);
+  assert.match(auth, /credentials-login-email/);
   assert.match(auth, /account\?\.provider === "google"/);
   assert.match(auth, /linkedUser\?\.auth\?\.totp\?\.enabled\) return false/);
 });
