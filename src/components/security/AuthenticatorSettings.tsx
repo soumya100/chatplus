@@ -173,7 +173,7 @@ export default function AuthenticatorSettings() {
           <div className="grid grid-cols-2 gap-2 rounded-xl bg-slate-950 p-3 sm:grid-cols-2">
             {recoveryCodes.map(value => <code key={value} className="text-center text-sm tracking-wider text-slate-100">{value}</code>)}
           </div>
-          <button type="button" onClick={() => navigator.clipboard.writeText(recoveryCodes.join("\\n")).then(() => setMessage("Recovery codes copied. Store them securely."), () => setError("Unable to copy recovery codes; select them manually."))} className="inline-flex items-center gap-2 rounded-xl border border-amber-500/40 px-4 py-2 text-sm font-semibold text-amber-100 hover:bg-amber-500/10">
+          <button type="button" onClick={() => navigator.clipboard.writeText(recoveryCodes.join("\n")).then(() => setMessage("Recovery codes copied. Store them securely."), () => setError("Unable to copy recovery codes; select them manually."))} className="inline-flex items-center gap-2 rounded-xl border border-amber-500/40 px-4 py-2 text-sm font-semibold text-amber-100 hover:bg-amber-500/10">
             <Copy className="h-4 w-4" /> Copy recovery codes
           </button>
         </div>
