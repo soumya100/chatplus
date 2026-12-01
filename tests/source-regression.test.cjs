@@ -713,3 +713,12 @@ test("passwordless email login issues a short-lived single-use ticket and cannot
   assert.match(login, /signIn\("email-otp"/);
   assert.match(login, /emailOtpTotpCode/);
 });
+
+
+test("cross-spawn is pinned to the patched 7.1.0 release", () => {
+  const manifest = JSON.parse(read("package.json"));
+  const lock = read("yarn.lock");
+  assert.equal(manifest.resolutions["cross-spawn"], "7.1.0");
+  assert.match(lock, /cross-spawn@\\^7\\.0\\.2, cross-spawn@\\^7\\.0\\.3:[\\s\\S]*?version "7\\.1\\.0"/);
+  assert.doesNotMatch(lock, /cross-spawn@[^\\n]*[\\s\\S]*?version "7\\.0\\.6"/);
+});

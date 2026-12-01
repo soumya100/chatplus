@@ -10,7 +10,7 @@ export async function POST(req: Request) {
     const email = typeof body?.email === "string" ? body.email.trim().toLowerCase() : ""
     const code = typeof body?.code === "string" ? body.code.replace(/\s/g, "") : ""
     const challengeToken = typeof body?.challengeToken === "string" ? body.challengeToken : ""
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || !/^\\d{6}$/.test(code) || !/^[a-f0-9]{64}$/.test(challengeToken)) {
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || !/^\d{6}$/.test(code) || !/^[a-f0-9]{64}$/.test(challengeToken)) {
       return json({ message: "Enter the six-digit code sent to your email." }, 400)
     }
 

@@ -147,7 +147,7 @@ providers.push(
             const genericError = "Unable to verify this sign-in. Request a new email code and try again."
             const email = typeof credentials?.email === "string" ? credentials.email.trim().toLowerCase() : ""
             const ticket = typeof credentials?.loginTicket === "string" ? credentials.loginTicket : ""
-            if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || !/^[a-f0-9]{64}$/.test(ticket)) {
+            if (!/^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$/.test(email) || !/^[a-f0-9]{64}$/.test(ticket)) {
                 throw new Error(genericError)
             }
 
