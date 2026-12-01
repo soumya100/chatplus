@@ -57,8 +57,8 @@ export default function AuthenticatorSettings() {
       if (!response.ok) throw new Error(data.message || "Unable to verify authenticator.")
       setSecret(""); setChallenge(""); setPassword(""); setCode("")
       setRecoveryCodes(Array.isArray(data.recoveryCodes) ? data.recoveryCodes : [])
-      await refreshStatus()
-      setMessage("Two-step verification is enabled for password sign-ins.")
+      setStatus({ enabled: true, configuredAt: Date.now() })
+      setMessage("Two-step verification is enabled. Existing sessions have been revoked; sign in again after saving your recovery codes.")
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Unable to verify authenticator.")
     } finally { setBusy(false) }
@@ -75,8 +75,8 @@ export default function AuthenticatorSettings() {
       const data = await response.json()
       if (!response.ok) throw new Error(data.message || "Unable to disable authenticator.")
       setPassword(""); setCode(""); setRecoveryCodes([])
-      await refreshStatus()
-      setMessage("Authenticator verification has been disabled.")
+      setStatus({ enabled: false, configuredAt: null })
+      setMessage("Authenticator verification has been disabled. Sign in again to create a fresh session.")
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Unable to disable authenticator.")
     } finally { setBusy(false) }
