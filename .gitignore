@@ -36,3 +36,9 @@ yarn-error.log*
 # typescript
 *.tsbuildinfo
 next-env.d.ts
+# Playwright / E2E artifacts (may contain authenticated page state or user data)
+/playwright-report/
+/test-results/
+/playwright/.auth/
+/e2e/.auth/
+/e2e/artifacts/

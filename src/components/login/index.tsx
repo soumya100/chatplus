@@ -23,6 +23,21 @@ const Login: FC<LoginProps> = () => {
     const [errorMessage, setErrorMessage] = useState<string | null>(null)
 
     useEffect(() => {
+        // OAuth redirects can leave this document in the browser back-forward cache.
+        // Reset transient loading state whenever the login page is restored.
+        const resetTransientAuthState = () => {
+            setIsGoogleLoading(false)
+            setIsCredentialsLoading(false)
+        }
+        window.addEventListener('pageshow', resetTransientAuthState)
+        window.addEventListener('popstate', resetTransientAuthState)
+        return () => {
+            window.removeEventListener('pageshow', resetTransientAuthState)
+            window.removeEventListener('popstate', resetTransientAuthState)
+        }
+    }, [])
+
+    useEffect(() => {
         const error = searchParams.get('error')
         if (error) {
             if (error === 'CredentialsSignin') {

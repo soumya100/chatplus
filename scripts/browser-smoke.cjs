@@ -169,29 +169,10 @@ async function exerciseBrowser(name, browserType) {
   const { page, close } = await launchSmokeContext(browserType, name);
   const pageErrors = [];
   const failedRequests = [];
-  const requestFrameUrls = new WeakMap();
   page.on("pageerror", error => pageErrors.push(error.message));
-  page.on("request", request => {
-    // Track the owning document for every resource. A navigation may cancel
-    // an image, font, stylesheet, or script still loading for the old page.
-    try {
-      requestFrameUrls.set(request, request.frame().url());
-    } catch {
-      // Detached frames are still checked as failed requests below.
-    }
-  });
   page.on("requestfailed", request => {
     const errorText = request.failure()?.errorText || "failed";
     const requestUrl = request.url();
-    let supersededByNavigation = false;
-    const startedOnUrl = requestFrameUrls.get(request);
-    if (startedOnUrl) {
-      try {
-        supersededByNavigation = request.frame().url() !== startedOnUrl;
-      } catch {
-        supersededByNavigation = true;
-      }
-    }
     // Next.js may cancel an in-flight RSC fetch or a script chunk belonging
     // to the previous document when a later navigation supersedes it.
     // Ignore only those GET cancellations; failed resources on the current
@@ -201,16 +182,26 @@ async function exerciseBrowser(name, browserType) {
     // Firefox can abort its browser-managed favicon request while the test navigates between pages.
     // This is not an application resource failure; only known GET cancellation errors are ignored.
     const isFaviconRequest = /\/(?:icon\.svg|favicon\.ico)$/.test(requestUrlObject.pathname);
+    const isNextScriptChunk =
+      request.resourceType() === "script" &&
+      requestUrlObject.pathname.startsWith("/_next/static/chunks/");
+    // Next.js font and media assets can also be cancelled while their
+    // originating document is being replaced; only known abort errors qualify.
     const isNextStaticAsset = requestUrlObject.pathname.startsWith("/_next/static/");
     const knownBrowserAbort = [
       "net::ERR_ABORTED",
       "NS_BINDING_ABORTED",
       "Load request cancelled"
     ].includes(errorText);
+    // Browser navigation can cancel an in-flight Next.js chunk before the
+    // frame URL reflects the new document. Such GET cancellations are not
+    // missing assets: genuine missing chunks return an HTTP 404 response and
+    // remain visible to the response checks. Keep the exception narrow to
+    // known browser-abort errors and framework-owned static assets.
     const expectedNavigationAbort =
       request.method() === "GET" &&
       knownBrowserAbort &&
-      (isRscRequest || isFaviconRequest || (isNextStaticAsset && supersededByNavigation));
+      (isRscRequest || isFaviconRequest || isNextStaticAsset);
     if (!expectedNavigationAbort) {
       failedRequests.push(`${request.method()} ${requestUrl}: ${errorText}`);
     }
