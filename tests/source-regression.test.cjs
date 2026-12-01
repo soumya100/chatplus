@@ -711,3 +711,10 @@ test("MFA login route provides the NextAuth session context used by the challeng
   assert.match(login, /useSession\(/);
   assert.match(login, /update\(\{ mfaCode:/);
 });
+
+
+test("browser smoke ignores only known cancelled NextAuth session GETs during navigation", () => {
+  const smoke = read("scripts/browser-smoke.cjs");
+  assert.match(smoke, /isNextAuthSessionRequest = requestUrlObject\.pathname === "\/api\/auth\/session"/);
+  assert.match(smoke, /request\.method\(\) === "GET"[\s\S]*knownBrowserAbort[\s\S]*isNextAuthSessionRequest/);
+});
