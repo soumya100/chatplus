@@ -646,7 +646,7 @@ test("TOTP enrollment requires a session and recent password confirmation, and v
   assert.match(enroll, /ex: 600/);
   assert.match(verify, /verifyTotp\(secret, code\)/);
   assert.match(verify, /auth:totp:setup-used:/);
-  assert.match(verify, /nx: true/);
+  assert.match(verify, /"NX"/);\n  assert.match(verify, /COMPLETE_ENROLLMENT/);
   assert.match(verify, /recoveryCodes/);
   assert.match(disable, /bcrypt\.compare\(password, user\.password\)/);
   assert.match(disable, /auth:totp:used:/);
