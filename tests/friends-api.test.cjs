@@ -103,12 +103,18 @@ test("friends accept: duplicates and missing requests are rejected, valid ones c
   assert.equal((await status(await accept.POST(h.request({ wrong: 1 })))).status, 422);
   h.reset();
   h.seedSet("user:owner:incoming_friend_requests", ["member"]);
+  h.setUser("owner", { name: "Owner", email: "private-owner@example.test", password: "private-password-hash", security: { totpSecretEncrypted: "private-totp-secret", recoveryCodeHashes: ["private-recovery-hash"] } });
+  h.setUser("member", { name: "Member", email: "private-member@example.test", password: "private-password-hash", security: { totpSecretEncrypted: "private-totp-secret", recoveryCodeHashes: ["private-recovery-hash"] } });
   const ok = await status(await accept.POST(h.request({ id: "member" })));
   assert.equal(ok.status, 200);
   assert.ok(h.getSetMembers("user:owner:friends").includes("member"));
   assert.ok(h.getSetMembers("user:member:friends").includes("owner"));
   assert.deepEqual(h.getSetMembers("user:owner:incoming_friend_requests"), [], "accepted request must be removed");
   assert.equal(h.pusherEvents.filter(event => event.event === "new_friend").length, 2, "both users are notified");
+  for (const event of h.pusherEvents.filter(item => item.event === "new_friend")) {
+    assert.equal("password" in event.payload, false);
+    assert.equal("security" in event.payload, false);
+  }
   h.reset();
   assert.equal((await status(await accept.POST(h.requestRaw("{invalid")))).status, 400);
 });
@@ -135,7 +141,10 @@ test("friends list: returns full profiles of current friends and skips unknown i
   assert.deepEqual(await h.body(await list.GET()), [], "no friends yet");
   h.reset();
   h.seedSet("user:owner:friends", ["member", "ghost"]);
+  h.setUser("member", { name: "Member", email: "private-member@example.test", password: "private-password-hash", security: { totpSecretEncrypted: "private-totp-secret", recoveryCodeHashes: ["private-recovery-hash"] } });
   const friends = await h.body(await list.GET());
   assert.deepEqual(friends.map(friend => friend.id), ["member"], "missing profiles are skipped safely");
   assert.equal(friends[0].name, "Member");
+  assert.equal("password" in friends[0], false);
+  assert.equal("security" in friends[0], false);
 });

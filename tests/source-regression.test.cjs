@@ -16,7 +16,7 @@ function walk(directory) {
 test("the API route inventory is complete and every route exports an HTTP handler", () => {
   const apiRoot = path.join(root, "src/app/api");
   const routes = walk(apiRoot).filter(file => /route\.(ts|js)$/.test(file));
-  assert.equal(routes.length, 44, "update this inventory assertion when adding or removing API routes");
+  assert.equal(routes.length, 46, "update this inventory assertion when adding or removing API routes");
 
   for (const file of routes) {
     const source = fs.readFileSync(file, "utf8");
@@ -32,6 +32,7 @@ test("protected API routes have an explicit authentication boundary", () => {
     "auth/register/route.ts",
     "auth/email-otp/route.ts",
     "auth/email-otp/verify/route.ts",
+    "auth/email-login/route.ts",
     "auth/password-reset/request/route.ts",
     "auth/password-reset/confirm/route.ts",
   ]);
@@ -617,4 +618,84 @@ test("AI attachment processing fetches only canonical Blob URLs from trusted own
   assert.doesNotMatch(processor, /fetch\(attachment\.url/);
   assert.match(processor, /fetch\(blobUrl, \{[^}]*redirect:\s*"error"/);
   assert.match(upload, /JSON\.stringify\(\{[\s\S]*userId:\s*metadata\.userId,[\s\S]*url:\s*blob\.url/);
+});
+
+
+test("passwordless email login uses a separate expiring, rate-limited, single-use challenge", () => {
+  const send = read("src/app/api/auth/email-login/route.ts");
+  const auth = read("src/lib/auth.ts");
+  assert.match(send, /email-login-send/);
+  assert.match(send, /randomInt\(0, 1_000_000\)/);
+  assert.match(send, /challengeToken/);
+  assert.match(send, /ex:\s*600/);
+  assert.match(send, /genericMessage/);
+  assert.match(auth, /verify-and-consume-chatplus-login-otp-v2/);
+  assert.match(auth, /record.attempts = attempts/);
+  assert.match(auth, /redis.call\("DEL", KEYS\[1\]\)/);
+
+  assert.match(auth, /email-login-verify/);
+});
+
+test("TOTP enrollment encrypts secrets and issues one-time recovery code hashes", () => {
+  const totp = read("src/lib/totp.ts");
+  const route = read("src/app/api/auth/totp/route.ts");
+  assert.match(totp, /aes-256-gcm/);
+  assert.match(totp, /CHATPLUS_TOTP_ENCRYPTION_KEY/);
+  assert.match(totp, /verifyTotp/);
+  assert.match(totp, /consume-chatplus-totp-counter-v1/);
+  assert.match(totp, /candidate <= previous/);
+  assert.match(totp, /consume-chatplus-recovery-code-v1/);
+  assert.match(route, /hasRecentAuthentication/);
+  assert.match(route, /enable-chatplus-totp-atomically-v1/);
+  assert.match(route, /disable-chatplus-totp-atomically-v1/);
+  assert.match(route, /verifyUserSecondFactor/);
+  assert.match(route, /recoveryCodes\.map\(hashRecoveryCode\)/);
+  assert.match(route, /String\(matchedCounter\)/);
+  assert.match(route, /user\.security\.lastTotpCounter = tonumber\(ARGV\[3\]\)/);
+  assert.match(route, /user\.security\.totpSecretEncrypted = nil/);
+  const statusHandler = route.slice(route.indexOf("export async function GET"), route.indexOf("export async function POST"));
+  assert.doesNotMatch(statusHandler, /totpSecretEncrypted:/);
+});
+
+test("MFA-pending JWTs cannot access application APIs or dashboard pages", () => {
+  const auth = read("src/lib/auth.ts");
+  const middleware = read("src/middleware.ts");
+  const dashboardLayout = read("src/app/(dashboard)/dashboard/layout.tsx");
+  assert.match(auth, /token\.mfaPending = mfaPending/);
+  assert.match(auth, /trigger === "update"/);
+  assert.match(auth, /verifyUserSecondFactor/);
+  assert.match(middleware, /if \(isMfaPending\)/);
+  assert.match(middleware, /Complete two-step verification to continue/);
+  assert.match(middleware, /"\/api\/:path\*"/);
+  assert.match(dashboardLayout, /session\?\.user\?\.id/);
+});
+
+
+test("user profile serializers exclude private authentication fields from client and realtime payloads", () => {
+  const serializer = read("src/lib/user-profile.ts");
+  const helper = read("src/helpers/getFriendsByUserId.ts");
+  const listRoute = read("src/app/api/friends/list/route.ts");
+  const chatPage = read("src/app/(dashboard)/dashboard/chats/[chatId]/page.tsx");
+  const acceptRoute = read("src/app/api/friends/accept/route.ts");
+
+  assert.match(serializer, /id:\s*record\.id/);
+  assert.match(serializer, /name:\s*typeof record\.name/);
+  assert.match(serializer, /email:\s*typeof record\.email/);
+  assert.match(serializer, /image:\s*typeof record\.image/);
+  assert.doesNotMatch(serializer, /password:|totpSecretEncrypted:|recoveryCodeHashes:/);
+  assert.match(helper, /toPublicUserProfile\(raw\)/);
+  assert.match(listRoute, /getFriendsByUserId\(session\.user\.id\)/);
+  assert.match(chatPage, /toPublicUserProfile\(chatPartnerRaw\)/);
+  assert.match(acceptRoute, /toPublicUserProfile\(userRaw\)/);
+  assert.match(acceptRoute, /toPublicUserProfile\(friendRaw\)/);
+});
+
+
+test("critical cross-spawn advisory is pinned to the fixed release", () => {
+  const packageJson = JSON.parse(read("package.json"));
+  const lock = read("yarn.lock");
+  assert.equal(packageJson.resolutions["cross-spawn"], "7.1.0");
+  const crossSpawnEntry = lock.split("\n\n").find(block => block.startsWith("cross-spawn@")) || "";
+  assert.match(crossSpawnEntry, /version "7\.1\.0"/);
+  assert.doesNotMatch(crossSpawnEntry, /version "7\.0\.6"/);
 });

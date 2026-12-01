@@ -1,7 +1,7 @@
 'use client'
 import { FC, Fragment, useEffect, useState } from 'react'
 import { Dialog, Transition } from '@headlessui/react'
-import { Camera, Menu, MessageCircleCode, UserPlus, X, Network, ShieldCheck } from 'lucide-react'
+import { Camera, Menu, MessageCircleCode, UserPlus, X, Network, ShieldCheck, KeyRound } from 'lucide-react'
 import Link from 'next/link';
 import Button, { buttonVariants } from '../Button';
 import SignOutButton from '../SignoutButton';
@@ -116,6 +116,7 @@ const MobileChatLayout: FC<MobileChatLayoutProps> = ({friends,profileEmail, prof
                             {/* navigation actions */}
                             <ul role='list' className='mt-2 space-y-1'>
                               <li><Link href="/dashboard/communities" onClick={() => setOpen(false)} className="flex items-center gap-3 rounded-lg px-3 py-2 text-sm text-gray-700 hover:bg-gray-100"><Network size={15}/> Communities</Link></li>
+                              <li><Link href="/dashboard/security" onClick={() => setOpen(false)} className="flex items-center gap-3 rounded-lg px-3 py-2 text-sm text-gray-700 hover:bg-gray-100"><KeyRound size={15}/> Security &amp; Login</Link></li>
                               {isSuperAdmin && <li><Link href="/dashboard/superadmin" onClick={() => setOpen(false)} className="flex items-center gap-3 rounded-lg px-3 py-2 text-sm font-semibold text-indigo-700 hover:bg-indigo-50"><ShieldCheck size={15}/> SuperAdmin</Link></li> }
                               <Button onClick={handleModalStateOpen} className='flex gap-4 items-center w-full'>
                                 <UserPlus size={15} />
