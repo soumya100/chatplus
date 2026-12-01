@@ -69,7 +69,7 @@ export async function POST(req: Request) {
     return Response.json({ message: "Authenticator verification is temporarily unavailable." }, { status: 503 })
   }
 
-  user.auth = { ...user.auth, totp: { enabled: false, disabledAt: Date.now() } }
+  user.auth = { ...user.auth, sessionVersion: Number(user.auth?.sessionVersion || 0) + 1, totp: { enabled: false, disabledAt: Date.now() } }
   try {
     const result = await db.eval(
       DISABLE_TOTP,
