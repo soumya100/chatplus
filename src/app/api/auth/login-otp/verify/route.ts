@@ -8,9 +8,9 @@ export async function POST(req: Request) {
   try {
     const body = await req.json().catch(() => null)
     const email = typeof body?.email === "string" ? body.email.trim().toLowerCase() : ""
-    const code = typeof body?.code === "string" ? body.code.replace(/\\s/g, "") : ""
+    const code = typeof body?.code === "string" ? body.code.replace(/\s/g, "") : ""
     const challengeToken = typeof body?.challengeToken === "string" ? body.challengeToken : ""
-    if (!/^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$/.test(email) || !/^\\d{6}$/.test(code) || !/^[a-f0-9]{64}$/.test(challengeToken)) {
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || !/^\\d{6}$/.test(code) || !/^[a-f0-9]{64}$/.test(challengeToken)) {
       return json({ message: "Enter the six-digit code sent to your email." }, 400)
     }
 
@@ -42,10 +42,24 @@ export async function POST(req: Request) {
     const submitted = Buffer.from(submittedHash, "hex")
     const isValid = expectedHash.length === submitted.length && timingSafeEqual(expectedHash, submitted)
     if (!isValid) {
-      const nextAttempts = record.attempts + 1
-      if (nextAttempts >= 5) await db.del(otpKey)
-      else await db.set(otpKey, JSON.stringify({ ...record, attempts: nextAttempts }), { ex: Math.max(1, 600 - Math.floor((Date.now() - record.createdAt) / 1000)) })
-      return json({ message: nextAttempts >= 5 ? "Too many incorrect attempts. Request a new code." : "That code doesn't match. Check it and try again." }, 400)
+      const incrementAttempts = `
+        local raw = redis.call("GET", KEYS[1])
+        if not raw then return 0 end
+        local current = cjson.decode(raw)
+        if current.challengeToken ~= ARGV[1] then return 0 end
+        local attempts = tonumber(current.attempts) or 0
+        if attempts >= 4 then
+          redis.call("DEL", KEYS[1])
+          return 5
+        end
+        current.attempts = attempts + 1
+        local ttl = redis.call("TTL", KEYS[1])
+        if ttl <= 0 then return 0 end
+        redis.call("SET", KEYS[1], cjson.encode(current), "EX", ttl)
+        return current.attempts
+      `
+      const attempts = Number(await db.eval(incrementAttempts, [otpKey], [challengeToken]))
+      return json({ message: attempts >= 5 ? "Too many incorrect attempts. Request a new code." : "That code doesn't match. Check it and try again." }, 400)
     }
 
     const loginTicket = randomBytes(32).toString("hex")
@@ -55,12 +69,14 @@ export async function POST(req: Request) {
       if not raw then return 0 end
       local record = cjson.decode(raw)
       if record.hash ~= ARGV[1] or record.challengeToken ~= ARGV[2] then return 0 end
+      if (tonumber(record.attempts) or 0) >= 5 then return 0 end
+      if (tonumber(ARGV[4]) - (tonumber(record.createdAt) or 0)) > 600000 then return 0 end
       local created = redis.call("SET", KEYS[2], ARGV[3], "NX", "EX", 180)
       if not created then return 0 end
       redis.call("DEL", KEYS[1])
       return 1
     `
-    const issued = await db.eval(issueTicket, [otpKey, ticketKey], [submittedHash, challengeToken, email]) as number | string
+    const issued = await db.eval(issueTicket, [otpKey, ticketKey], [submittedHash, challengeToken, email, String(Date.now())]) as number | string
     if (Number(issued) !== 1) return json({ message: "This code is invalid or expired. Request a new one." }, 400)
 
     return json({ success: true, loginTicket, message: "Email verified. Complete the sign-in step to continue." })
