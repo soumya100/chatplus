@@ -699,3 +699,12 @@ test("critical cross-spawn advisory is pinned to the fixed release", () => {
   assert.match(crossSpawnEntry, /version "7\.1\.0"/);
   assert.doesNotMatch(crossSpawnEntry, /version "7\.0\.6"/);
 });
+
+
+test("MFA login route provides the NextAuth session context used by the challenge UI", () => {
+  const page = read("src/app/(auth)/login/page.tsx");
+  const login = read("src/components/login/index.tsx");
+  assert.match(page, /SessionProvider/);
+  assert.match(login, /useSession\(/);
+  assert.match(login, /update\(\{ mfaCode:/);
+});
