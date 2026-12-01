@@ -66,6 +66,7 @@ export async function POST(req: Request) {
   const setupUsedKey = `auth:totp:setup-used:${userId}:${challenge}`
   user.auth = {
     ...user.auth,
+    sessionVersion: Number(user.auth?.sessionVersion || 0) + 1,
     totp: { enabled: true, encryptedSecret: pending.encryptedSecret, enabledAt: Date.now() },
   }
 
