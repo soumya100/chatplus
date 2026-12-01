@@ -18,6 +18,7 @@ const Login: FC<LoginProps> = () => {
     const [email, setEmail] = useState('')
     const [password, setPassword] = useState('')
     const [totpCode, setTotpCode] = useState('')
+    const [recoveryCode, setRecoveryCode] = useState('')
     const [showPassword, setShowPassword] = useState(false)
     const [isCredentialsLoading, setIsCredentialsLoading] = useState(false)
     const [isGoogleLoading, setIsGoogleLoading] = useState(false)
@@ -64,6 +65,7 @@ const Login: FC<LoginProps> = () => {
                 email: email.trim().toLowerCase(),
                 password,
                 totpCode: totpCode.trim(),
+                recoveryCode: recoveryCode.trim(),
                 redirect: false
             })
 
@@ -233,6 +235,21 @@ const Login: FC<LoginProps> = () => {
                             <p id="login-totp-help" className="text-xs text-slate-500">
                                 If two-step verification is enabled, enter the current code from your authenticator app.
                             </p>
+                        </div>
+
+                        <div className="space-y-1.5">
+                            <label htmlFor="login-recovery-code" className="block text-xs font-medium text-slate-300">
+                                Recovery code <span className="text-slate-500">(instead of authenticator code)</span>
+                            </label>
+                            <input
+                                id="login-recovery-code"
+                                type="text"
+                                autoComplete="off"
+                                value={recoveryCode}
+                                onChange={(e) => setRecoveryCode(e.target.value.toUpperCase().replace(/[^A-F0-9-]/g, '').slice(0, 19))}
+                                placeholder="XXXX-XXXX-XXXX-XXXX"
+                                className="w-full px-3.5 py-2.5 bg-slate-950/60 border border-slate-800 rounded-xl text-slate-100 placeholder-slate-500 text-sm tracking-wider focus:outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20 transition duration-150"
+                            />
                         </div>
 
                         <button
