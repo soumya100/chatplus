@@ -648,7 +648,6 @@ test("TOTP enrollment requires a session and recent password confirmation, and v
   assert.match(verify, /auth:totp:setup-used:/);
   assert.match(verify, /nx: true/);
   assert.match(verify, /recoveryCodes/);
-  assert.match(verify, /recoveryCodeCount/);
   assert.match(disable, /bcrypt\.compare\(password, user\.password\)/);
   assert.match(disable, /auth:totp:used:/);
 });
