@@ -647,6 +647,8 @@ test("TOTP enrollment requires a session and recent password confirmation, and v
   assert.match(verify, /verifyTotp\(secret, code\)/);
   assert.match(verify, /auth:totp:setup-used:/);
   assert.match(verify, /nx: true/);
+  assert.match(verify, /recoveryCodes/);
+  assert.match(verify, /recoveryCodeCount/);
   assert.match(disable, /bcrypt\.compare\(password, user\.password\)/);
   assert.match(disable, /auth:totp:used:/);
 });
@@ -660,6 +662,8 @@ test("NextAuth requires TOTP before password sessions and blocks Google OAuth by
   assert.match(auth, /auth:totp:used:/);
   assert.match(auth, /credentials-login-ip/);
   assert.match(auth, /credentials-login-email/);
+  assert.match(auth, /recoveryCode/);
+  assert.match(auth, /SREM/);
   assert.match(auth, /account\?\.provider === "google"/);
   assert.match(auth, /linkedUser\?\.auth\?\.totp\?\.enabled\) return false/);
 });
@@ -673,6 +677,8 @@ test("authenticator settings never expose the encrypted secret through the statu
   assert.match(ui, /Microsoft Authenticator/);
   assert.match(ui, /verify and enable/i);
   assert.match(ui, /disableAuthenticator/);
+  assert.match(ui, /Save your recovery codes/);
+  assert.match(read("src/components/login/index.tsx"), /login-recovery-code/);
   assert.match(page, /getServerSession\(authOptions\)/);
   assert.match(read("src/components/dashboard/index.tsx"), /settings\/security/);
   assert.doesNotMatch(ui, /\b(?:window\.)?(?:alert|confirm|prompt)\s*\(/);
