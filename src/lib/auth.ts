@@ -180,6 +180,7 @@ export const authOptions: NextAuthOptions = {
                 token.name = user.name
                 token.picture = user.image
                 token.isSuperAdmin = isSuperAdminEmail(user.email)
+                token.authVersion = Number(persisted.auth?.sessionVersion || 0)
 
                 // Ensure user is indexed in global users set and username search indices
                 db.sadd('users', user.id).catch(() => {})
@@ -207,6 +208,9 @@ export const authOptions: NextAuthOptions = {
 
             const dbUser = (typeof dbUserResult === "string" ? JSON.parse(dbUserResult) : dbUserResult) as User
             if ((dbUser as any)?.suspendedAt) {
+                return { ...token, id: "", exp: 0 }
+            }
+            if (Number(token.authVersion || 0) !== Number(dbUser.auth?.sessionVersion || 0)) {
                 return { ...token, id: "", exp: 0 }
             }
             if ((dbUser as any)?.passwordChangedAt && (!token.iat || Number(token.iat) * 1000 < Number((dbUser as any).passwordChangedAt))) {
