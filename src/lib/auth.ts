@@ -171,16 +171,16 @@ export const authOptions: NextAuthOptions = {
         async jwt({ token, user }) {
             if (user) {
                 const storedUser = await fetchRedis("get", `user:${user.id}`) as string | User | null
-                if (storedUser) {
-                    const persisted = (typeof storedUser === "string" ? JSON.parse(storedUser) : storedUser) as User
-                    if ((persisted as any)?.suspendedAt) return { ...token, id: "", exp: 0 }
-                }
+                const persisted = storedUser
+                    ? (typeof storedUser === "string" ? JSON.parse(storedUser) : storedUser) as User
+                    : null
+                if ((persisted as any)?.suspendedAt) return { ...token, id: "", exp: 0 }
                 token.id = user.id
                 token.email = user.email
                 token.name = user.name
                 token.picture = user.image
                 token.isSuperAdmin = isSuperAdminEmail(user.email)
-                token.authVersion = Number(persisted.auth?.sessionVersion || 0)
+                token.authVersion = Number(persisted?.auth?.sessionVersion || 0)
 
                 // Ensure user is indexed in global users set and username search indices
                 db.sadd('users', user.id).catch(() => {})
