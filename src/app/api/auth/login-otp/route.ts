@@ -13,6 +13,7 @@ const GENERIC_MESSAGE = "If an account matches that email, a sign-in code will a
 
 export async function POST(req: Request) {
   let cooldownKey: string | null = null
+  let challengeToken = ""
   try {
     const body = await req.json().catch(() => null)
     const email = normalizeEmail(body?.email)
@@ -33,7 +34,7 @@ export async function POST(req: Request) {
       return json({ message: "Email sign-in is temporarily unavailable. Please try again later." }, 503)
     }
 
-    const challengeToken = randomBytes(32).toString("hex")
+    challengeToken = randomBytes(32).toString("hex")
     cooldownKey = `auth:email-login-cooldown:${emailHash}`
     const cooldown = await db.set(cooldownKey, "1", { nx: true, ex: 60 })
     if (!cooldown) {
@@ -74,6 +75,6 @@ export async function POST(req: Request) {
       }
     }
     console.error("[email-login-otp] delivery failed", error instanceof Error ? error.message : "unknown")
-    return json({ success: true, challengeToken: randomBytes(32).toString("hex"), message: GENERIC_MESSAGE })
+    return json({ success: true, challengeToken: challengeToken || randomBytes(32).toString("hex"), message: GENERIC_MESSAGE })
   }
 }
