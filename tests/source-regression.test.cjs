@@ -704,7 +704,9 @@ test("critical cross-spawn advisory is pinned to the fixed release", () => {
 test("MFA login route provides the NextAuth session context used by the challenge UI", () => {
   const page = read("src/app/(auth)/login/page.tsx");
   const login = read("src/components/login/index.tsx");
-  assert.match(page, /SessionProvider/);
+  const provider = read("src/common/providers/index.tsx");
+  assert.match(provider, /^"use client"/);
+  assert.match(provider, /SessionProvider/);
   assert.match(login, /useSession\(/);
   assert.match(login, /update\(\{ mfaCode:/);
 });
