@@ -707,6 +707,7 @@ test("MFA login route provides the NextAuth session context used by the challeng
   const provider = read("src/common/providers/index.tsx");
   assert.match(provider, /^"use client"/);
   assert.match(provider, /SessionProvider/);
+  assert.doesNotMatch(page, /SessionProvider/);
   assert.match(login, /useSession\(/);
   assert.match(login, /update\(\{ mfaCode:/);
 });
