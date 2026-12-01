@@ -21,7 +21,8 @@ const providers: NextAuthOptions["providers"] = [
         credentials: {
             email: { label: "Email", type: "email" },
             password: { label: "Password", type: "password" },
-            totpCode: { label: "Authenticator code", type: "text" }
+            totpCode: { label: "Authenticator code", type: "text" },
+            recoveryCode: { label: "Recovery code", type: "text" }
         },
         async authorize(credentials, req) {
             // VAPT Hardening: Generic error message to prevent account enumeration
