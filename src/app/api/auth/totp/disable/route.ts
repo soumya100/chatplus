@@ -45,5 +45,6 @@ export async function POST(req: Request) {
   user.auth = { ...user.auth, totp: { enabled: false, disabledAt: Date.now() } }
   await db.set(`user:${userId}`, JSON.stringify(user))
   await db.del(`auth:totp:pending:${userId}`)
+  await db.del(`auth:totp:recovery:${userId}`)
   return Response.json({ success: true, message: "Authenticator verification has been disabled." })
 }
