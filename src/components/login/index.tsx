@@ -23,6 +23,13 @@ const Login: FC<LoginProps> = () => {
     const [isCredentialsLoading, setIsCredentialsLoading] = useState(false)
     const [isGoogleLoading, setIsGoogleLoading] = useState(false)
     const [errorMessage, setErrorMessage] = useState<string | null>(null)
+    const [emailOtpChallenge, setEmailOtpChallenge] = useState("")
+    const [emailOtpCode, setEmailOtpCode] = useState("")
+    const [emailOtpTicket, setEmailOtpTicket] = useState("")
+    const [emailOtpTotpCode, setEmailOtpTotpCode] = useState("")
+    const [emailOtpRecoveryCode, setEmailOtpRecoveryCode] = useState("")
+    const [emailOtpMessage, setEmailOtpMessage] = useState("")
+    const [isEmailOtpLoading, setIsEmailOtpLoading] = useState(false)
 
     useEffect(() => {
         // OAuth redirects can leave this document in the browser back-forward cache.
@@ -89,6 +96,69 @@ const Login: FC<LoginProps> = () => {
             setErrorMessage('An unexpected error occurred. Please try again.')
             toast.error('Something went wrong. Please try again.')
             setIsCredentialsLoading(false)
+        }
+    }
+
+    async function requestEmailLoginCode() {
+        setErrorMessage(null)
+        setEmailOtpMessage("")
+        setIsEmailOtpLoading(true)
+        try {
+            const response = await fetch("/api/auth/login-otp", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ email: email.trim().toLowerCase() })
+            })
+            const data = await response.json()
+            if (!response.ok) throw new Error(data.message || "Unable to request a sign-in code.")
+            setEmailOtpChallenge(data.challengeToken || "")
+            setEmailOtpCode("")
+            setEmailOtpTicket("")
+            setEmailOtpMessage(data.message || "If an account matches that email, a sign-in code will arrive shortly.")
+        } catch (cause) {
+            setErrorMessage(cause instanceof Error ? cause.message : "Unable to request a sign-in code.")
+        } finally {
+            setIsEmailOtpLoading(false)
+        }
+    }
+
+    async function completeEmailOtpLogin() {
+        setErrorMessage(null)
+        setIsEmailOtpLoading(true)
+        try {
+            let loginTicket = emailOtpTicket
+            if (!loginTicket) {
+                const response = await fetch("/api/auth/login-otp/verify", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({
+                        email: email.trim().toLowerCase(),
+                        code: emailOtpCode.trim(),
+                        challengeToken: emailOtpChallenge
+                    })
+                })
+                const data = await response.json()
+                if (!response.ok) throw new Error(data.message || "Unable to verify the email code.")
+                loginTicket = data.loginTicket
+                setEmailOtpTicket(loginTicket)
+            }
+
+            const result = await signIn("email-otp", {
+                email: email.trim().toLowerCase(),
+                loginTicket,
+                totpCode: emailOtpTotpCode.trim(),
+                recoveryCode: emailOtpRecoveryCode.trim(),
+                redirect: false
+            })
+            if (!result || result.error) throw new Error("Unable to complete sign-in. Check your authenticator or recovery code and try again.")
+            toast.success("Welcome back!")
+            window.location.href = "/dashboard"
+        } catch (cause) {
+            const message = cause instanceof Error ? cause.message : "Unable to complete email sign-in."
+            setErrorMessage(message)
+            toast.error(message)
+        } finally {
+            setIsEmailOtpLoading(false)
         }
     }
 
@@ -268,6 +338,33 @@ const Login: FC<LoginProps> = () => {
                         </button>
                     </form>
 
+                    {/* Passwordless email sign-in */}
+                    <section className="space-y-3 rounded-xl border border-slate-800 bg-slate-950/40 p-4">
+                        <div>
+                            <h2 className="text-sm font-semibold text-slate-100">Sign in with an email code</h2>
+                            <p className="mt-1 text-xs text-slate-400">No password needed. Your authenticator code is still required if two-step verification is enabled.</p>
+                        </div>
+                        {!emailOtpChallenge ? (
+                            <button type="button" onClick={requestEmailLoginCode} disabled={isEmailOtpLoading || isCredentialsLoading || !email.trim()} className="w-full rounded-xl border border-indigo-500/40 px-4 py-2.5 text-sm font-semibold text-indigo-200 hover:bg-indigo-500/10 disabled:cursor-not-allowed disabled:opacity-50">
+                                {isEmailOtpLoading ? "Sending code..." : "Email me a sign-in code"}
+                            </button>
+                        ) : (
+                            <div className="space-y-3">
+                                {emailOtpMessage && <p role="status" className="text-xs text-indigo-200">{emailOtpMessage}</p>}
+                                <label htmlFor="login-email-otp" className="block text-xs font-medium text-slate-300">Six-digit email code</label>
+                                <input id="login-email-otp" inputMode="numeric" autoComplete="one-time-code" maxLength={6} value={emailOtpCode} onChange={event => setEmailOtpCode(event.target.value.replace(/\\D/g, "").slice(0, 6))} placeholder="000000" className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2.5 text-center text-lg tracking-[0.5em] text-slate-100 outline-none focus:border-indigo-500" />
+                                <label htmlFor="login-email-otp-totp" className="block text-xs font-medium text-slate-300">Authenticator code <span className="text-slate-500">(if enabled)</span></label>
+                                <input id="login-email-otp-totp" inputMode="numeric" autoComplete="one-time-code" maxLength={6} value={emailOtpTotpCode} onChange={event => setEmailOtpTotpCode(event.target.value.replace(/\\D/g, "").slice(0, 6))} placeholder="000000" className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2.5 text-center text-lg tracking-[0.5em] text-slate-100 outline-none focus:border-indigo-500" />
+                                <label htmlFor="login-email-otp-recovery" className="block text-xs font-medium text-slate-300">Recovery code <span className="text-slate-500">(instead of authenticator code)</span></label>
+                                <input id="login-email-otp-recovery" autoComplete="off" value={emailOtpRecoveryCode} onChange={event => setEmailOtpRecoveryCode(event.target.value.toUpperCase().replace(/[^A-F0-9-]/g, "").slice(0, 19))} placeholder="XXXX-XXXX-XXXX-XXXX" className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2.5 text-sm tracking-wider text-slate-100 outline-none focus:border-indigo-500" />
+                                <button type="button" onClick={completeEmailOtpLogin} disabled={isEmailOtpLoading || emailOtpCode.length !== 6 || !emailOtpChallenge} className="w-full rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-indigo-500 disabled:cursor-not-allowed disabled:opacity-50">
+                                    {isEmailOtpLoading ? "Verifying..." : "Verify and sign in"}
+                                </button>
+                                <button type="button" onClick={() => { setEmailOtpChallenge(""); setEmailOtpCode(""); setEmailOtpTicket(""); setEmailOtpTotpCode(""); setEmailOtpRecoveryCode(""); setEmailOtpMessage("") }} disabled={isEmailOtpLoading} className="w-full text-xs text-slate-400 hover:text-slate-200">Use a different email or request a new code</button>
+                            </div>
+                        )}
+                    </section>
+
                     {/* Divider */}
                     <div className="relative flex items-center justify-center">
                         <div className="absolute inset-0 flex items-center">
@@ -282,7 +379,7 @@ const Login: FC<LoginProps> = () => {
                     <button
                         type="button"
                         onClick={loginWithGoogle}
-                        disabled={isGoogleLoading || isCredentialsLoading}
+                        disabled={isGoogleLoading || isCredentialsLoading || isEmailOtpLoading}
                         className="w-full flex items-center justify-center gap-3 py-2.5 px-4 rounded-xl text-sm font-medium text-slate-200 bg-slate-950/70 hover:bg-slate-800/80 border border-slate-800 hover:border-slate-700 active:scale-[0.98] shadow-sm disabled:opacity-60 disabled:cursor-not-allowed transition duration-150 cursor-pointer"
                     >
                         {isGoogleLoading ? (

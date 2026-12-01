@@ -129,6 +129,88 @@ const providers: NextAuthOptions["providers"] = [
     })
 ]
 
+
+
+// Passwordless email verification is a separate credential provider. The short-lived
+// ticket is consumed atomically together with the configured second factor.
+providers.push(
+    CredentialsProvider({
+        id: "email-otp",
+        name: "Email verification",
+        credentials: {
+            email: { label: "Email", type: "email" },
+            loginTicket: { label: "One-time login ticket", type: "text" },
+            totpCode: { label: "Authenticator code", type: "text" },
+            recoveryCode: { label: "Recovery code", type: "text" }
+        },
+        async authorize(credentials) {
+            const genericError = "Unable to verify this sign-in. Request a new email code and try again."
+            const email = typeof credentials?.email === "string" ? credentials.email.trim().toLowerCase() : ""
+            const ticket = typeof credentials?.loginTicket === "string" ? credentials.loginTicket : ""
+            if (!/^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$/.test(email) || !/^[a-f0-9]{64}$/.test(ticket)) {
+                throw new Error(genericError)
+            }
+
+            const userId = await fetchRedis("get", `user:email:${email}`) as string | null
+            if (!userId) throw new Error(genericError)
+            const rawUser = await fetchRedis("get", `user:${userId}`) as string | User | null
+            if (!rawUser) throw new Error(genericError)
+            const dbUser = (typeof rawUser === "string" ? JSON.parse(rawUser) : rawUser) as User
+            if (!dbUser.id || dbUser.id !== userId || dbUser.email.trim().toLowerCase() !== email || (dbUser as any).suspendedAt) {
+                throw new Error(genericError)
+            }
+
+            const ticketKey = "auth:email-login-ticket:" + createHash("sha256").update(ticket).digest("hex")
+            let mode: "none" | "totp" | "recovery" = "none"
+            let factorKey = "auth:email-login:unused:" + userId
+            let factorValue = ""
+
+            if (dbUser.auth?.totp?.enabled) {
+                const code = typeof credentials.totpCode === "string" ? credentials.totpCode.trim() : ""
+                const recoveryCode = typeof credentials.recoveryCode === "string" ? credentials.recoveryCode.trim() : ""
+                if (code) {
+                    if (!dbUser.auth.totp.encryptedSecret) throw new Error(genericError)
+                    try {
+                        const counter = verifyTotp(decryptTotpSecret(dbUser.auth.totp.encryptedSecret), code)
+                        if (counter === null) throw new Error(genericError)
+                        mode = "totp"
+                        factorKey = "auth:totp:used:" + userId + ":" + counter
+                    } catch {
+                        throw new Error(genericError)
+                    }
+                } else if (recoveryCode) {
+                    const normalized = recoveryCode.replace(/[^a-f0-9]/gi, "").toLowerCase()
+                    if (!/^[a-f0-9]{16}$/.test(normalized)) throw new Error(genericError)
+                    mode = "recovery"
+                    factorKey = "auth:totp:recovery:" + userId
+                    factorValue = createHash("sha256").update(userId + ":" + normalized + ":" + (process.env.NEXTAUTH_SECRET || "")).digest("hex")
+                } else {
+                    throw new Error(genericError)
+                }
+            }
+
+            const consumeTicketAndFactor = `
+                local ticket = redis.call("GET", KEYS[1])
+                if ticket ~= ARGV[1] then return 0 end
+                if ARGV[2] == "totp" then
+                    local used = redis.call("SET", KEYS[2], "1", "NX", "EX", 90)
+                    if not used then return 0 end
+                elseif ARGV[2] == "recovery" then
+                    if redis.call("SREM", KEYS[2], ARGV[3]) ~= 1 then return 0 end
+                elseif ARGV[2] ~= "none" then
+                    return 0
+                end
+                redis.call("DEL", KEYS[1])
+                return 1
+            `
+            const consumed = await db.eval(consumeTicketAndFactor, [ticketKey, factorKey], [email, mode, factorValue]) as number | string
+            if (Number(consumed) !== 1) throw new Error(genericError)
+
+            return { id: dbUser.id, name: dbUser.name, email: dbUser.email, image: dbUser.image }
+        }
+    })
+)
+
 // Conditionally enable Google Provider if environment variables are configured
 const googleClientId = process.env.GOOGLE_CLIENT_ID
 const googleClientSecret = process.env.GOOGLE_CLIENT_SECRET

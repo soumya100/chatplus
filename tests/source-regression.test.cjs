@@ -16,7 +16,7 @@ function walk(directory) {
 test("the API route inventory is complete and every route exports an HTTP handler", () => {
   const apiRoot = path.join(root, "src/app/api");
   const routes = walk(apiRoot).filter(file => /route\.(ts|js)$/.test(file));
-  assert.equal(routes.length, 48, "update this inventory assertion when adding or removing API routes");
+  assert.equal(routes.length, 50, "update this inventory assertion when adding or removing API routes");
 
   for (const file of routes) {
     const source = fs.readFileSync(file, "utf8");
@@ -32,6 +32,8 @@ test("protected API routes have an explicit authentication boundary", () => {
     "auth/register/route.ts",
     "auth/email-otp/route.ts",
     "auth/email-otp/verify/route.ts",
+    "auth/login-otp/route.ts",
+    "auth/login-otp/verify/route.ts",
     "auth/password-reset/request/route.ts",
     "auth/password-reset/confirm/route.ts",
   ]);
@@ -681,4 +683,33 @@ test("authenticator settings never expose the encrypted secret through the statu
   assert.match(page, /getServerSession\(authOptions\)/);
   assert.match(read("src/components/dashboard/index.tsx"), /settings\/security/);
   assert.doesNotMatch(ui, /\b(?:window\.)?(?:alert|confirm|prompt)\s*\(/);
+});
+
+
+test("passwordless email login issues a short-lived single-use ticket and cannot bypass TOTP", () => {
+  const send = read("src/app/api/auth/login-otp/route.ts");
+  const verify = read("src/app/api/auth/login-otp/verify/route.ts");
+  const auth = read("src/lib/auth.ts");
+  const login = read("src/components/login/index.tsx");
+
+  assert.match(send, /email-login-otp-ip/);
+  assert.match(send, /email-login-otp-email/);
+  assert.match(send, /auth:email-login-cooldown/);
+  assert.match(send, /If an account matches that email/);
+  assert.match(send, /randomInt\(0, 1_000_000\)/);
+  assert.match(send, /createHash\("sha256"\)/);
+  assert.match(verify, /timingSafeEqual/);
+  assert.match(verify, /attempts >= 5/);
+  assert.match(verify, /auth:email-login-ticket/);
+  assert.match(verify, /"EX", 180/);
+  assert.match(verify, /redis.call\("DEL", KEYS\[1\]\)/);
+  assert.match(auth, /id: "email-otp"/);
+  assert.match(auth, /auth:email-login-ticket:/);
+  assert.match(auth, /consumeTicketAndFactor/);
+  assert.match(auth, /redis.call\("SET", KEYS\[2\], "1", "NX", "EX", 90\)/);
+  assert.match(auth, /redis.call\("SREM", KEYS\[2\], ARGV\[3\]\)/);
+  assert.match(auth, /dbUser\.auth\?\.totp\?\.enabled/);
+  assert.match(login, /Sign in with an email code/);
+  assert.match(login, /signIn\("email-otp"/);
+  assert.match(login, /emailOtpTotpCode/);
 });
