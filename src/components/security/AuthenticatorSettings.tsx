@@ -11,6 +11,7 @@ export default function AuthenticatorSettings() {
   const [code, setCode] = useState("")
   const [secret, setSecret] = useState("")
   const [challenge, setChallenge] = useState("")
+  const [recoveryCodes, setRecoveryCodes] = useState<string[]>([])
   const [busy, setBusy] = useState(false)
   const [message, setMessage] = useState("")
   const [error, setError] = useState("")
@@ -55,6 +56,7 @@ export default function AuthenticatorSettings() {
       const data = await response.json()
       if (!response.ok) throw new Error(data.message || "Unable to verify authenticator.")
       setSecret(""); setChallenge(""); setPassword(""); setCode("")
+      setRecoveryCodes(Array.isArray(data.recoveryCodes) ? data.recoveryCodes : [])
       await refreshStatus()
       setMessage("Two-step verification is enabled for password sign-ins.")
     } catch (cause) {
@@ -72,7 +74,7 @@ export default function AuthenticatorSettings() {
       })
       const data = await response.json()
       if (!response.ok) throw new Error(data.message || "Unable to disable authenticator.")
-      setPassword(""); setCode("")
+      setPassword(""); setCode(""); setRecoveryCodes([])
       await refreshStatus()
       setMessage("Authenticator verification has been disabled.")
     } catch (cause) {
@@ -162,7 +164,21 @@ export default function AuthenticatorSettings() {
           </div>
         )}
       </div>
-      <p className="text-xs leading-5 text-slate-500">Keep your phone clock set automatically. Authenticator codes refresh every 30 seconds. If you lose access to the app, contact support; self-service recovery codes are not included in this initial release.</p>
+      {recoveryCodes.length > 0 && (
+        <div className="space-y-3 rounded-2xl border border-amber-500/30 bg-amber-500/5 p-5">
+          <div>
+            <h2 className="font-semibold text-amber-100">Save your recovery codes</h2>
+            <p className="mt-1 text-sm text-amber-200/80">Each code works once. These codes are shown only now. Store them somewhere private and separate from your phone.</p>
+          </div>
+          <div className="grid grid-cols-2 gap-2 rounded-xl bg-slate-950 p-3 sm:grid-cols-2">
+            {recoveryCodes.map(value => <code key={value} className="text-center text-sm tracking-wider text-slate-100">{value}</code>)}
+          </div>
+          <button type="button" onClick={() => navigator.clipboard.writeText(recoveryCodes.join("\\n")).then(() => setMessage("Recovery codes copied. Store them securely."), () => setError("Unable to copy recovery codes; select them manually."))} className="inline-flex items-center gap-2 rounded-xl border border-amber-500/40 px-4 py-2 text-sm font-semibold text-amber-100 hover:bg-amber-500/10">
+            <Copy className="h-4 w-4" /> Copy recovery codes
+          </button>
+        </div>
+      )}
+      <p className="text-xs leading-5 text-slate-500">Keep your phone clock set automatically. Authenticator codes refresh every 30 seconds. Recovery codes are single-use and can each replace one authenticator code during login.</p>
     </section>
   )
 }
