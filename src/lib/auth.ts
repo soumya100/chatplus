@@ -7,6 +7,8 @@ import { db } from "./db"
 import { fetchRedis } from "@/helpers/redis"
 import { isSuperAdminEmail } from "@/lib/superadmin"
 import { decryptTotpSecret, verifyTotp } from "@/lib/authenticator"
+import { rateLimit } from "@/lib/ratelimit"
+import { createHash } from "crypto"
 
 // VAPT Timing Attack Mitigation:
 // Constant-time dummy hash used to neutralize timing discrepancies when querying non-existent accounts
@@ -21,7 +23,7 @@ const providers: NextAuthOptions["providers"] = [
             password: { label: "Password", type: "password" },
             totpCode: { label: "Authenticator code", type: "text" }
         },
-        async authorize(credentials) {
+        async authorize(credentials, req) {
             // VAPT Hardening: Generic error message to prevent account enumeration
             const genericError = "Invalid email or password"
 
@@ -31,6 +33,16 @@ const providers: NextAuthOptions["providers"] = [
 
             const email = credentials.email.trim().toLowerCase()
             const password = credentials.password
+            const forwarded = req.headers?.["x-forwarded-for"] || req.headers?.["x-real-ip"] || "unknown"
+            const ip = String(forwarded).split(",")[0].trim().slice(0, 128)
+            const [ipLimit, emailLimit] = await Promise.all([
+                rateLimit(createHash("sha256").update(ip).digest("hex"), "credentials-login-ip", { limit: 20, windowSeconds: 900 }),
+                rateLimit(createHash("sha256").update(email).digest("hex"), "credentials-login-email", { limit: 10, windowSeconds: 900 })
+            ])
+            if (!ipLimit.success || !emailLimit.success) {
+                await bcrypt.compare(password, DUMMY_BCRYPT_HASH)
+                throw new Error(genericError)
+            }
 
             // Basic email pattern sanity check
             const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
