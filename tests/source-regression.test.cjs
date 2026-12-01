@@ -16,7 +16,7 @@ function walk(directory) {
 test("the API route inventory is complete and every route exports an HTTP handler", () => {
   const apiRoot = path.join(root, "src/app/api");
   const routes = walk(apiRoot).filter(file => /route\.(ts|js)$/.test(file));
-  assert.equal(routes.length, 44, "update this inventory assertion when adding or removing API routes");
+  assert.equal(routes.length, 48, "update this inventory assertion when adding or removing API routes");
 
   for (const file of routes) {
     const source = fs.readFileSync(file, "utf8");
@@ -617,4 +617,59 @@ test("AI attachment processing fetches only canonical Blob URLs from trusted own
   assert.doesNotMatch(processor, /fetch\(attachment\.url/);
   assert.match(processor, /fetch\(blobUrl, \{[^}]*redirect:\s*"error"/);
   assert.match(upload, /JSON\.stringify\(\{[\s\S]*userId:\s*metadata\.userId,[\s\S]*url:\s*blob\.url/);
+});
+
+
+test("TOTP authenticator secrets are encrypted and codes are verified with bounded clock drift", () => {
+  const source = read("src/lib/authenticator.ts");
+  assert.match(source, /createCipheriv\("aes-256-gcm"/);
+  assert.match(source, /createDecipheriv\("aes-256-gcm"/);
+  assert.match(source, /AUTH_ENCRYPTION_KEY/);
+  assert.match(source, /createHmac\("sha1"/);
+  assert.match(source, /timingSafeEqual/);
+  assert.match(source, /current - 1, current, current \+ 1/);
+  assert.match(source, /otpauth:\/\/totp/);
+});
+
+test("TOTP enrollment requires a session and recent password confirmation, and verification consumes its challenge", () => {
+  const enroll = read("src/app/api/auth/totp/enroll/route.ts");
+  const verify = read("src/app/api/auth/totp/verify/route.ts");
+  const disable = read("src/app/api/auth/totp/disable/route.ts");
+  for (const source of [enroll, verify, disable]) {
+    assert.match(source, /getServerSession\(authOptions\)/);
+    assert.match(source, /if \(!userId\)/);
+  }
+  assert.match(enroll, /bcrypt\.compare\(password, user\.password\)/);
+  assert.match(enroll, /rateLimit/);
+  assert.match(enroll, /ex: 600/);
+  assert.match(verify, /verifyTotp\(secret, code\)/);
+  assert.match(verify, /auth:totp:setup-used:/);
+  assert.match(verify, /nx: true/);
+  assert.match(disable, /bcrypt\.compare\(password, user\.password\)/);
+  assert.match(disable, /auth:totp:used:/);
+});
+
+test("NextAuth requires TOTP before password sessions and blocks Google OAuth bypass for protected accounts", () => {
+  const auth = read("src/lib/auth.ts");
+  assert.match(auth, /totpCode: \{ label: "Authenticator code"/);
+  assert.match(auth, /dbUser\.auth\?\.totp\?\.enabled/);
+  assert.match(auth, /decryptTotpSecret/);
+  assert.match(auth, /verifyTotp\(secret, code\)/);
+  assert.match(auth, /auth:totp:used:/);
+  assert.match(auth, /account\?\.provider === "google"/);
+  assert.match(auth, /linkedUser\?\.auth\?\.totp\?\.enabled\) return false/);
+});
+
+test("authenticator settings never expose the encrypted secret through the status endpoint", () => {
+  const status = read("src/app/api/auth/totp/status/route.ts");
+  const ui = read("src/components/security/AuthenticatorSettings.tsx");
+  const page = read("src/app/(dashboard)/settings/security/page.tsx");
+  assert.match(status, /enabled: Boolean\(user\.auth\?\.totp\?\.enabled\)/);
+  assert.doesNotMatch(status, /encryptedSecret|secret:/);
+  assert.match(ui, /Microsoft Authenticator/);
+  assert.match(ui, /verify and enable/i);
+  assert.match(ui, /disableAuthenticator/);
+  assert.match(page, /getServerSession\(authOptions\)/);
+  assert.match(read("src/components/dashboard/index.tsx"), /settings\/security/);
+  assert.doesNotMatch(ui, /\b(?:window\.)?(?:alert|confirm|prompt)\s*\(/);
 });

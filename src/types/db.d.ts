@@ -4,7 +4,15 @@ interface User {
     image: string,
     id: string,
     password?: string,
-    createdAt?: number
+    createdAt?: number,
+    auth?: {
+        totp?: {
+            enabled: boolean,
+            encryptedSecret?: string,
+            enabledAt?: number,
+            disabledAt?: number
+        }
+    }
 }
 
 interface Message {

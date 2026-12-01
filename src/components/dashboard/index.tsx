@@ -17,9 +17,14 @@ interface DashboardProps {
 const Dashboard: FC<DashboardProps> = ({ friendsWithLastMsg, userId }) => {
   return (
     <div className='max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-10'>
-      <h1 className='font-bold text-4xl mb-8 text-slate-800 dark:text-slate-100 tracking-tight'>
-        Recent Chats
-      </h1>
+      <div className='mb-8 flex flex-wrap items-center justify-between gap-3'>
+        <h1 className='font-bold text-4xl text-slate-800 dark:text-slate-100 tracking-tight'>
+          Recent Chats
+        </h1>
+        <Link href='/settings/security' className='inline-flex items-center gap-2 rounded-xl border border-slate-200 dark:border-slate-700 px-4 py-2 text-sm font-medium text-slate-700 dark:text-slate-200 hover:border-indigo-400 hover:text-indigo-600 dark:hover:text-indigo-300 transition'>
+          Security &amp; Login
+        </Link>
+      </div>
       {friendsWithLastMsg && friendsWithLastMsg.length === 0 ? (
         <NoContent noContentText='Please add your friends to show up here...' />
       ) : (

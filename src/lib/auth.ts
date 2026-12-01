@@ -6,6 +6,7 @@ import bcrypt from "bcryptjs"
 import { db } from "./db"
 import { fetchRedis } from "@/helpers/redis"
 import { isSuperAdminEmail } from "@/lib/superadmin"
+import { decryptTotpSecret, verifyTotp } from "@/lib/authenticator"
 
 // VAPT Timing Attack Mitigation:
 // Constant-time dummy hash used to neutralize timing discrepancies when querying non-existent accounts
@@ -17,7 +18,8 @@ const providers: NextAuthOptions["providers"] = [
         name: "Credentials",
         credentials: {
             email: { label: "Email", type: "email" },
-            password: { label: "Password", type: "password" }
+            password: { label: "Password", type: "password" },
+            totpCode: { label: "Authenticator code", type: "text" }
         },
         async authorize(credentials) {
             // VAPT Hardening: Generic error message to prevent account enumeration
@@ -72,6 +74,22 @@ const providers: NextAuthOptions["providers"] = [
                 throw new Error(genericError)
             }
 
+            // Enforce the configured second factor before NextAuth can mint a session.
+            // Redis NX makes a valid TOTP time-step single-use across application instances.
+            if (dbUser.auth?.totp?.enabled) {
+                const code = typeof credentials.totpCode === "string" ? credentials.totpCode.trim() : ""
+                if (!code || !dbUser.auth.totp.encryptedSecret) throw new Error(genericError)
+                try {
+                    const secret = decryptTotpSecret(dbUser.auth.totp.encryptedSecret)
+                    const counter = verifyTotp(secret, code)
+                    if (counter === null) throw new Error(genericError)
+                    const consumed = await db.set("auth:totp:used:" + dbUser.id + ":" + counter, "1", { nx: true, ex: 90 })
+                    if (!consumed) throw new Error(genericError)
+                } catch {
+                    throw new Error(genericError)
+                }
+            }
+
             // VAPT: Never expose password or internal metadata in returned user object
             return {
                 id: dbUser.id,
@@ -108,6 +126,20 @@ export const authOptions: NextAuthOptions = {
     },
     providers,
     callbacks: {
+        async signIn({ user, account }) {
+            // Google OAuth must not become a bypass around an enabled authenticator.
+            // Accounts with TOTP enabled must use the password + TOTP credential flow.
+            if (account?.provider === "google" && user.email) {
+                const email = user.email.trim().toLowerCase()
+                const linkedId = await fetchRedis("get", "user:email:" + email) as string | null
+                if (linkedId) {
+                    const raw = await fetchRedis("get", "user:" + linkedId) as string | User | null
+                    const linkedUser = typeof raw === "string" ? JSON.parse(raw) as User : raw
+                    if (linkedUser?.auth?.totp?.enabled) return false
+                }
+            }
+            return true
+        },
         async jwt({ token, user }) {
             if (user) {
                 const storedUser = await fetchRedis("get", `user:${user.id}`) as string | User | null

@@ -17,6 +17,7 @@ const Login: FC<LoginProps> = () => {
 
     const [email, setEmail] = useState('')
     const [password, setPassword] = useState('')
+    const [totpCode, setTotpCode] = useState('')
     const [showPassword, setShowPassword] = useState(false)
     const [isCredentialsLoading, setIsCredentialsLoading] = useState(false)
     const [isGoogleLoading, setIsGoogleLoading] = useState(false)
@@ -62,6 +63,7 @@ const Login: FC<LoginProps> = () => {
             const result = await signIn('credentials', {
                 email: email.trim().toLowerCase(),
                 password,
+                totpCode: totpCode.trim(),
                 redirect: false
             })
 
@@ -209,6 +211,28 @@ const Login: FC<LoginProps> = () => {
                                     )}
                                 </button>
                             </div>
+                        </div>
+
+                        <div className="space-y-1.5">
+                            <label htmlFor="login-totp" className="block text-xs font-medium text-slate-300">
+                                Authenticator code <span className="text-slate-500">(if enabled)</span>
+                            </label>
+                            <input
+                                id="login-totp"
+                                type="text"
+                                inputMode="numeric"
+                                autoComplete="one-time-code"
+                                pattern="[0-9]{6}"
+                                maxLength={6}
+                                value={totpCode}
+                                onChange={(e) => setTotpCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                                placeholder="Enter 6-digit code"
+                                aria-describedby="login-totp-help"
+                                className="w-full px-3.5 py-2.5 bg-slate-950/60 border border-slate-800 rounded-xl text-slate-100 placeholder-slate-500 text-sm tracking-[0.25em] focus:outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20 transition duration-150"
+                            />
+                            <p id="login-totp-help" className="text-xs text-slate-500">
+                                If two-step verification is enabled, enter the current code from your authenticator app.
+                            </p>
                         </div>
 
                         <button
