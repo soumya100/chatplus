@@ -10,7 +10,8 @@ interface User {
             enabled: boolean,
             encryptedSecret?: string,
             enabledAt?: number,
-            disabledAt?: number
+            disabledAt?: number,
+            recoveryCodeCount?: number
         }
     }
 }
