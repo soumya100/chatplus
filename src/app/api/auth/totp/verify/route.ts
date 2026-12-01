@@ -2,6 +2,7 @@ import { authOptions } from "@/lib/auth"
 import { db } from "@/lib/db"
 import { decryptTotpSecret, verifyTotp } from "@/lib/authenticator"
 import { getServerSession } from "next-auth"
+import { randomBytes, createHash } from "crypto"
 import { rateLimit } from "@/lib/ratelimit"
 
 export const runtime = "nodejs"
@@ -44,11 +45,24 @@ export async function POST(req: Request) {
   const user = (typeof raw === "string" ? JSON.parse(raw) : raw) as User
   if (user.auth?.totp?.enabled) return Response.json({ message: "Authenticator verification is already enabled." }, { status: 409 })
 
+  const recoveryCodes = Array.from({ length: 10 }, () => randomBytes(8).toString("hex").toUpperCase().match(/.{1,4}/g)!.join("-"))
+  const recoveryHashes = recoveryCodes.map(value =>
+    createHash("sha256").update(`${userId}:${value.replace(/-/g, "").toLowerCase()}:${process.env.NEXTAUTH_SECRET || ""}`).digest("hex")
+  )
+  const recoveryKey = `auth:totp:recovery:${userId}`
   user.auth = {
     ...user.auth,
-    totp: { enabled: true, encryptedSecret: pending.encryptedSecret, enabledAt: Date.now() },
+    totp: { enabled: true, encryptedSecret: pending.encryptedSecret, enabledAt: Date.now(), recoveryCodeCount: recoveryCodes.length },
   }
-  await db.set(`user:${userId}`, JSON.stringify(user))
+  const pipeline = db.pipeline()
+  pipeline.del(recoveryKey)
+  pipeline.sadd(recoveryKey, ...recoveryHashes)
+  pipeline.set(`user:${userId}`, JSON.stringify(user))
+  await pipeline.exec()
   await db.del(`auth:totp:pending:${userId}`)
-  return Response.json({ success: true, message: "Authenticator verification is now enabled." })
+  return Response.json({
+    success: true,
+    message: "Authenticator verification is now enabled.",
+    recoveryCodes,
+  })
 }
