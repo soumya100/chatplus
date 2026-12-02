@@ -653,7 +653,7 @@ test("TOTP enrollment requires a session and recent password confirmation, and v
   assert.match(disable, /auth:totp:used:/);
 });
 
-test("NextAuth requires TOTP before password sessions and blocks Google OAuth bypass for protected accounts", () => {
+test("NextAuth completes a single-use second-factor challenge before password and Google sessions", () => {
   const auth = read("src/lib/auth.ts");
   assert.match(auth, /totpCode: \{ label: "Authenticator code"/);
   assert.match(auth, /dbUser\.auth\?\.totp\?\.enabled/);
@@ -665,7 +665,18 @@ test("NextAuth requires TOTP before password sessions and blocks Google OAuth by
   assert.match(auth, /recoveryCode/);
   assert.match(auth, /SREM/);
   assert.match(auth, /account\?\.provider === "google"/);
-  assert.match(auth, /linkedUser\?\.auth\?\.totp\?\.enabled\) return false/);
+  assert.match(auth, /linkedUser\?\.auth\?\.totp\?\.enabled/);
+  assert.match(auth, /twoFactorToken=/);
+  assert.match(auth, /auth:totp:login:/);
+  assert.match(auth, /redis.call\("DEL", KEYS\[1\]\)/);
+  const primary = read("src/app/api/auth/login/primary/route.ts");
+  assert.match(primary, /bcrypt\.compare\(password, user\.password\)/);
+  assert.match(primary, /requiresTwoFactor/);
+  assert.match(primary, /ex: 300/);
+  const loginUi = read("src/components/login/index.tsx");
+  assert.match(loginUi, /twoFactorStep &&/);
+  assert.match(loginUi, /factorMethod === 'authenticator'/);
+  assert.match(loginUi, /factorMethod === 'recovery'/);
 });
 
 test("authenticator settings never expose the encrypted secret through the status endpoint", () => {
