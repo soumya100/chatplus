@@ -18,7 +18,7 @@ export async function POST(request: Request) {
 
     const atIndex = email.indexOf("@")
     const domainDot = email.lastIndexOf(".")
-    const hasWhitespace = email.split("").some(character => " \t\n\r\v\f".includes(character))
+    const hasWhitespace = email.split("").some((character: string) => " \t\n\r\v\f".includes(character))
     const validEmail = email.length <= 254 && atIndex > 0 && atIndex === email.lastIndexOf("@") && domainDot > atIndex + 1 && domainDot < email.length - 1 && !hasWhitespace
 
     if (!validEmail || !password || password.length > 72) {
