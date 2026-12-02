@@ -40,6 +40,8 @@ const providers: NextAuthOptions["providers"] = [
                 const raw = await fetchRedis("get", "user:" + challengeUserId) as string | User | null
                 if (!raw) throw new Error(genericError)
                 const account = (typeof raw === "string" ? JSON.parse(raw) : raw) as User
+                const secondFactorLimit = await rateLimit(account.id, "totp-login-verify", { limit: 10, windowSeconds: 900 })
+                if (!secondFactorLimit.success) throw new Error(genericError)
                 if (!account.auth?.totp?.enabled || !account.auth.totp.encryptedSecret) throw new Error(genericError)
                 const code = typeof credentials.totpCode === "string" ? credentials.totpCode.trim() : ""
                 const recoveryCode = typeof credentials.recoveryCode === "string" ? credentials.recoveryCode.trim() : ""
