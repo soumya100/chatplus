@@ -16,7 +16,7 @@ function walk(directory) {
 test("the API route inventory is complete and every route exports an HTTP handler", () => {
   const apiRoot = path.join(root, "src/app/api");
   const routes = walk(apiRoot).filter(file => /route\.(ts|js)$/.test(file));
-  assert.equal(routes.length, 48, "update this inventory assertion when adding or removing API routes");
+  assert.equal(routes.length, 49, "update this inventory assertion when adding or removing API routes");
 
   for (const file of routes) {
     const source = fs.readFileSync(file, "utf8");
@@ -34,6 +34,10 @@ test("protected API routes have an explicit authentication boundary", () => {
     "auth/email-otp/verify/route.ts",
     "auth/password-reset/request/route.ts",
     "auth/password-reset/confirm/route.ts",
+    // Primary credentials verification is intentionally public; it validates
+    // the submitted credentials and rate-limits before issuing a short-lived
+    // second-factor challenge. The final session is still minted by NextAuth.
+    "auth/login/primary/route.ts",
   ]);
 
   for (const file of routes) {
@@ -676,7 +680,8 @@ test("NextAuth completes a single-use second-factor challenge before password an
   const loginUi = read("src/components/login/index.tsx");
   assert.match(loginUi, /twoFactorStep &&/);
   assert.match(loginUi, /factorMethod === 'authenticator'/);
-  assert.match(loginUi, /factorMethod === 'recovery'/);
+  assert.match(loginUi, /setFactorMethod\('recovery'\)/);
+  assert.match(loginUi, /login-recovery-code/);
 });
 
 test("authenticator settings never expose the encrypted secret through the status endpoint", () => {
