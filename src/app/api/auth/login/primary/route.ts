@@ -16,7 +16,12 @@ export async function POST(request: Request) {
     const email = typeof body?.email === "string" ? body.email.trim().toLowerCase() : ""
     const password = typeof body?.password === "string" ? body.password : ""
 
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || !password || password.length > 72) {
+    const atIndex = email.indexOf("@")
+    const domainDot = email.lastIndexOf(".")
+    const hasWhitespace = email.split("").some(character => " \t\n\r\v\f".includes(character))
+    const validEmail = email.length <= 254 && atIndex > 0 && atIndex === email.lastIndexOf("@") && domainDot > atIndex + 1 && domainDot < email.length - 1 && !hasWhitespace
+
+    if (!validEmail || !password || password.length > 72) {
       await bcrypt.compare(password.slice(0, 72), DUMMY_BCRYPT_HASH)
       return Response.json({ message: GENERIC_ERROR }, { status: 401 })
     }
