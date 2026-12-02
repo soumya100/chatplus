@@ -19,6 +19,9 @@ const Login: FC<LoginProps> = () => {
     const [password, setPassword] = useState('')
     const [totpCode, setTotpCode] = useState('')
     const [recoveryCode, setRecoveryCode] = useState('')
+    const [twoFactorStep, setTwoFactorStep] = useState(false)
+    const [challengeToken, setChallengeToken] = useState('')
+    const [factorMethod, setFactorMethod] = useState<'authenticator' | 'recovery'>('authenticator')
     const [showPassword, setShowPassword] = useState(false)
     const [isCredentialsLoading, setIsCredentialsLoading] = useState(false)
     const [isGoogleLoading, setIsGoogleLoading] = useState(false)
@@ -40,6 +43,15 @@ const Login: FC<LoginProps> = () => {
     }, [])
 
     useEffect(() => {
+        const oauthChallenge = searchParams.get('twoFactorToken')
+        if (oauthChallenge && /^[a-f0-9]{64}$/.test(oauthChallenge)) {
+            setChallengeToken(oauthChallenge)
+            setTwoFactorStep(true)
+            setErrorMessage(null)
+        }
+    }, [searchParams])
+
+    useEffect(() => {
         const error = searchParams.get('error')
         if (error) {
             if (error === 'CredentialsSignin') {
@@ -53,43 +65,22 @@ const Login: FC<LoginProps> = () => {
     async function handleCredentialsLogin(e: FormEvent) {
         e.preventDefault()
         setErrorMessage(null)
-
-        if (!email.trim() || !password) {
-            setErrorMessage('Please enter both email and password.')
-            return
-        }
-
+        if (!twoFactorStep && (!email.trim() || !password)) { setErrorMessage('Please enter both email and password.'); return }
+        if (twoFactorStep && !challengeToken) { setErrorMessage('Your two-step verification session expired. Please sign in again.'); return }
         setIsCredentialsLoading(true)
         try {
-            const result = await signIn('credentials', {
-                email: email.trim().toLowerCase(),
-                password,
-                totpCode: totpCode.trim(),
-                recoveryCode: recoveryCode.trim(),
-                redirect: false
-            })
-
-            if (!result) {
-                setErrorMessage('Unable to connect to authentication server.')
-                setIsCredentialsLoading(false)
-                return
+            if (!twoFactorStep) {
+                const primary = await fetch('/api/auth/login/primary', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ email: email.trim().toLowerCase(), password }) })
+                const primaryResult = await primary.json()
+                if (!primary.ok) { setErrorMessage(primaryResult.message || 'Invalid email or password.'); setIsCredentialsLoading(false); return }
+                if (primaryResult.requiresTwoFactor) { setChallengeToken(primaryResult.challengeToken); setTwoFactorStep(true); setIsCredentialsLoading(false); return }
             }
-
-            if (result.error) {
-                setErrorMessage(result.error)
-                toast.error(result.error)
-                setIsCredentialsLoading(false)
-                return
-            }
-
+            const result = await signIn('credentials', { ...(twoFactorStep ? { challengeToken, ...(factorMethod === 'authenticator' ? { totpCode: totpCode.trim() } : { recoveryCode: recoveryCode.trim() }) } : { email: email.trim().toLowerCase(), password }), redirect: false })
+            if (!result) { setErrorMessage('Unable to connect to authentication server.'); setIsCredentialsLoading(false); return }
+            if (result.error) { setErrorMessage(twoFactorStep ? 'The verification code is invalid, expired, or already used.' : 'Unable to complete sign in. Please try again.'); setIsCredentialsLoading(false); return }
             toast.success('Welcome back!')
             window.location.href = '/dashboard'
-        } catch (error) {
-            console.error('Credentials login error:', error)
-            setErrorMessage('An unexpected error occurred. Please try again.')
-            toast.error('Something went wrong. Please try again.')
-            setIsCredentialsLoading(false)
-        }
+        } catch (error) { console.error('Credentials login error:', error); setErrorMessage('An unexpected error occurred. Please try again.'); toast.error('Something went wrong. Please try again.'); setIsCredentialsLoading(false) }
     }
 
     async function loginWithGoogle() {
@@ -170,7 +161,8 @@ const Login: FC<LoginProps> = () => {
                                 <input
                                     id="login-email"
                                     type="email"
-                                    required
+                                    required={!twoFactorStep}
+                                    disabled={twoFactorStep}
                                     autoComplete="email"
                                     value={email}
                                     onChange={(e) => setEmail(e.target.value)}
@@ -193,7 +185,8 @@ const Login: FC<LoginProps> = () => {
                                 <input
                                     id="login-password"
                                     type={showPassword ? 'text' : 'password'}
-                                    required
+                                    required={!twoFactorStep}
+                                    disabled={twoFactorStep}
                                     autoComplete="current-password"
                                     value={password}
                                     onChange={(e) => setPassword(e.target.value)}
@@ -215,42 +208,21 @@ const Login: FC<LoginProps> = () => {
                             </div>
                         </div>
 
-                        <div className="space-y-1.5">
-                            <label htmlFor="login-totp" className="block text-xs font-medium text-slate-300">
-                                Authenticator code <span className="text-slate-500">(if enabled)</span>
-                            </label>
-                            <input
-                                id="login-totp"
-                                type="text"
-                                inputMode="numeric"
-                                autoComplete="one-time-code"
-                                pattern="[0-9]{6}"
-                                maxLength={6}
-                                value={totpCode}
-                                onChange={(e) => setTotpCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
-                                placeholder="Enter 6-digit code"
-                                aria-describedby="login-totp-help"
-                                className="w-full px-3.5 py-2.5 bg-slate-950/60 border border-slate-800 rounded-xl text-slate-100 placeholder-slate-500 text-sm tracking-[0.25em] focus:outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20 transition duration-150"
-                            />
-                            <p id="login-totp-help" className="text-xs text-slate-500">
-                                If two-step verification is enabled, enter the current code from your authenticator app.
-                            </p>
-                        </div>
-
-                        <div className="space-y-1.5">
-                            <label htmlFor="login-recovery-code" className="block text-xs font-medium text-slate-300">
-                                Recovery code <span className="text-slate-500">(instead of authenticator code)</span>
-                            </label>
-                            <input
-                                id="login-recovery-code"
-                                type="text"
-                                autoComplete="off"
-                                value={recoveryCode}
-                                onChange={(e) => setRecoveryCode(e.target.value.toUpperCase().replace(/[^A-F0-9-]/g, '').slice(0, 19))}
-                                placeholder="XXXX-XXXX-XXXX-XXXX"
-                                className="w-full px-3.5 py-2.5 bg-slate-950/60 border border-slate-800 rounded-xl text-slate-100 placeholder-slate-500 text-sm tracking-wider focus:outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20 transition duration-150"
-                            />
-                        </div>
+                        {twoFactorStep && (
+                            <div className="space-y-3 rounded-xl border border-indigo-500/30 bg-indigo-950/20 p-4 animate-in fade-in duration-200">
+                                <div><p className="text-sm font-semibold text-white">Two-step verification</p><p className="mt-1 text-xs text-slate-400">Your primary sign-in was successful. Verify your identity to continue.</p></div>
+                                <div className="grid grid-cols-2 gap-2">
+                                    <button type="button" onClick={() => { setFactorMethod('authenticator'); setRecoveryCode('') }} className="rounded-lg border border-indigo-400 bg-indigo-500/20 px-3 py-2 text-xs font-medium text-indigo-200">Authenticator app</button>
+                                    <button type="button" onClick={() => { setFactorMethod('recovery'); setTotpCode('') }} className="rounded-lg border border-slate-700 px-3 py-2 text-xs font-medium text-slate-400 hover:text-white">Recovery code</button>
+                                </div>
+                                {factorMethod === 'authenticator' ? (
+                                    <input id="login-totp" type="text" inputMode="numeric" autoComplete="one-time-code" pattern="[0-9]{6}" maxLength={6} required value={totpCode} onChange={(e) => setTotpCode(e.target.value.replace(/\D/g, '').slice(0, 6))} placeholder="Enter 6-digit code" aria-label="Authenticator code" className="w-full px-3.5 py-2.5 bg-slate-950/60 border border-slate-700 rounded-xl text-slate-100 placeholder-slate-500 text-sm tracking-[0.25em] focus:outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20" />
+                                ) : (
+                                    <input id="login-recovery-code" type="text" autoComplete="one-time-code" autoCapitalize="characters" spellCheck={false} maxLength={19} required value={recoveryCode} onChange={(e) => setRecoveryCode(e.target.value.toUpperCase().replace(/[^A-F0-9-]/g, '').slice(0, 19))} placeholder="XXXX-XXXX-XXXX-XXXX" aria-label="Recovery code" className="w-full px-3.5 py-2.5 bg-slate-950/60 border border-slate-700 rounded-xl text-slate-100 placeholder-slate-500 text-sm tracking-wider focus:outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20" />
+                                )}
+                                <button type="button" onClick={() => { setTwoFactorStep(false); setChallengeToken(''); setTotpCode(''); setRecoveryCode(''); setErrorMessage(null) }} className="text-xs text-slate-400 hover:text-white">Back to primary sign in</button>
+                            </div>
+                        )}
 
                         <button
                             type="submit"
@@ -263,7 +235,7 @@ const Login: FC<LoginProps> = () => {
                                     <span>Authenticating...</span>
                                 </>
                             ) : (
-                                <span>Sign In with Password</span>
+                                <span>{twoFactorStep ? "Verify and Continue" : "Sign In with Password"}</span>
                             )}
                         </button>
                     </form>
@@ -279,7 +251,7 @@ const Login: FC<LoginProps> = () => {
                     </div>
 
                     {/* Google OAuth Login Button */}
-                    <button
+                    {!twoFactorStep && <button
                         type="button"
                         onClick={loginWithGoogle}
                         disabled={isGoogleLoading || isCredentialsLoading}
@@ -291,7 +263,7 @@ const Login: FC<LoginProps> = () => {
                             <Image src={googleIcon} alt="Google logo" width={18} height={18} />
                         )}
                         <span>Sign In with Google</span>
-                    </button>
+                    </button>}
 
                     {/* Navigation Link to Signup */}
                     <div className="text-center pt-2">
