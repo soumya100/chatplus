@@ -8,7 +8,7 @@ import { fetchRedis } from "@/helpers/redis"
 import { isSuperAdminEmail } from "@/lib/superadmin"
 import { decryptTotpSecret, verifyTotp } from "@/lib/authenticator"
 import { rateLimit } from "@/lib/ratelimit"
-import { createHash } from "crypto"
+import { createHash, randomBytes } from "crypto"
 
 // VAPT Timing Attack Mitigation:
 // Constant-time dummy hash used to neutralize timing discrepancies when querying non-existent accounts
@@ -22,11 +22,60 @@ const providers: NextAuthOptions["providers"] = [
             email: { label: "Email", type: "email" },
             password: { label: "Password", type: "password" },
             totpCode: { label: "Authenticator code", type: "text" },
-            recoveryCode: { label: "Recovery code", type: "text" }
+            recoveryCode: { label: "Recovery code", type: "text" },
+            challengeToken: { label: "Second-factor challenge", type: "text" }
         },
         async authorize(credentials, req) {
             // VAPT Hardening: Generic error message to prevent account enumeration
             const genericError = "Invalid email or password"
+
+            // Complete a short-lived second-factor challenge created only after
+            // password verification or a successful Google OAuth callback.
+            if (typeof credentials?.challengeToken === "string") {
+                const challengeToken = credentials.challengeToken
+                if (!/^[a-f0-9]{64}$/.test(challengeToken)) throw new Error(genericError)
+                const challengeKey = "auth:totp:login:" + createHash("sha256").update(challengeToken).digest("hex")
+                const challengeUserId = await db.get(challengeKey) as string | null
+                if (!challengeUserId) throw new Error(genericError)
+                const raw = await fetchRedis("get", "user:" + challengeUserId) as string | User | null
+                if (!raw) throw new Error(genericError)
+                const account = (typeof raw === "string" ? JSON.parse(raw) : raw) as User
+                if (!account.auth?.totp?.enabled || !account.auth.totp.encryptedSecret) throw new Error(genericError)
+                const code = typeof credentials.totpCode === "string" ? credentials.totpCode.trim() : ""
+                const recoveryCode = typeof credentials.recoveryCode === "string" ? credentials.recoveryCode.trim() : ""
+                let mode: "totp" | "recovery"
+                let factorKey: string
+                let factorValue: string
+                if (code && !recoveryCode) {
+                    let counter: number | null
+                    try { counter = verifyTotp(decryptTotpSecret(account.auth.totp.encryptedSecret), code) } catch { throw new Error(genericError) }
+                    if (counter === null) throw new Error(genericError)
+                    mode = "totp"
+                    factorKey = "auth:totp:used:" + account.id + ":" + counter
+                    factorValue = "1"
+                } else if (recoveryCode && !code) {
+                    const normalized = recoveryCode.replace(/[^a-f0-9]/gi, "").toLowerCase()
+                    if (!/^[a-f0-9]{16}$/.test(normalized)) throw new Error(genericError)
+                    mode = "recovery"
+                    factorKey = "auth:totp:recovery:" + account.id
+                    factorValue = createHash("sha256").update(account.id + ":" + normalized + ":" + (process.env.NEXTAUTH_SECRET || "")).digest("hex")
+                } else {
+                    throw new Error(genericError)
+                }
+                const consumeChallenge = `
+if redis.call("GET", KEYS[1]) ~= ARGV[1] then return 0 end
+if ARGV[2] == "totp" then
+  if redis.call("SET", KEYS[2], "1", "NX", "EX", 90) == false then return 0 end
+elseif ARGV[2] == "recovery" then
+  if redis.call("SREM", KEYS[2], ARGV[3]) ~= 1 then return 0 end
+else return 0 end
+redis.call("DEL", KEYS[1])
+return 1
+`
+                const consumed = await db.eval(consumeChallenge, [challengeKey, factorKey], [challengeUserId, mode, factorValue]) as number | string
+                if (Number(consumed) !== 1) throw new Error(genericError)
+                return { id: account.id, name: account.name, email: account.email, image: account.image }
+            }
 
             if (!credentials?.email || !credentials?.password) {
                 throw new Error(genericError)
@@ -163,7 +212,12 @@ export const authOptions: NextAuthOptions = {
                 if (linkedId) {
                     const raw = await fetchRedis("get", "user:" + linkedId) as string | User | null
                     const linkedUser = typeof raw === "string" ? JSON.parse(raw) as User : raw
-                    if (linkedUser?.auth?.totp?.enabled) return false
+                    if (linkedUser?.auth?.totp?.enabled) {
+                        const challengeToken = randomBytes(32).toString("hex")
+                        const challengeKey = "auth:totp:login:" + createHash("sha256").update(challengeToken).digest("hex")
+                        await db.set(challengeKey, linkedId, { ex: 300 })
+                        return "/login?twoFactorToken=" + challengeToken
+                    }
                 }
             }
             return true
