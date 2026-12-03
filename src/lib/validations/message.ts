@@ -28,6 +28,8 @@ export const messageValidator = z.object({
     senderImg: z.string().optional(),
     featureType: z.enum(["poll", "event", "announcement"]).optional(),
     featureId: z.string().optional(),
+    communityId: z.string().optional(),
+    communityAnnouncementId: z.string().optional(),
     replyTo: z.object({
         id: z.string(),
         senderName: z.string(),
