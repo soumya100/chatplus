@@ -128,6 +128,16 @@ local previous = tonumber(user.security.lastTotpCounter or -1) or -1
 local candidate = tonumber(ARGV[1])
 if not candidate or candidate <= previous then return 0 end
 user.security.lastTotpCounter = candidate
+if ARGV[6] == "disable" then
+  user.security.twoFactorEnabled = nil
+  user.security.totpSecretEncrypted = nil
+  user.security.totpEnabledAt = nil
+  user.security.lastTotpCounter = nil
+  user.security.recoveryCodeHashes = nil
+  user.security.legacyRecoveryCodeHashes = nil
+  user.auth = user.auth or {}
+  user.auth.sessionVersion = version + 1
+end
 redis.call("SET", KEYS[1], cjson.encode(user))
 if #KEYS > 1 then redis.call("DEL", KEYS[2]) end
 return 1
@@ -152,7 +162,17 @@ for _, field in ipairs({"recoveryCodeHashes", "legacyRecoveryCodeHashes"}) do
     for index, hash in ipairs(hashes) do
       if hash == expected then
         table.remove(hashes, index)
-        redis.call("SET", KEYS[1], cjson.encode(user))
+        if ARGV[6] == "disable" then
+  user.security.twoFactorEnabled = nil
+  user.security.totpSecretEncrypted = nil
+  user.security.totpEnabledAt = nil
+  user.security.lastTotpCounter = nil
+  user.security.recoveryCodeHashes = nil
+  user.security.legacyRecoveryCodeHashes = nil
+  user.auth = user.auth or {}
+  user.auth.sessionVersion = version + 1
+end
+redis.call("SET", KEYS[1], cjson.encode(user))
         if #KEYS > 1 then redis.call("DEL", KEYS[2]) end
         return 1
       end
@@ -162,9 +182,10 @@ end
 return 0
 `
 
-export async function verifyUserSecondFactor(userId: string, user: Record<string, any>, code: string, challengeId?: string): Promise<boolean> {
+export async function verifyUserSecondFactor(userId: string, user: Record<string, any>, code: string, challengeId?: string, disable = false): Promise<boolean> {
   const encrypted = user.security?.totpSecretEncrypted
   if (!user.security?.twoFactorEnabled || typeof encrypted !== "string" || user.id !== userId || user.suspendedAt) return false
+  if (disable && challengeId) return false
   if (challengeId !== undefined && !/^[a-f0-9]{64}$/.test(challengeId)) return false
   const keys = [`user:${userId}`]
   if (challengeId) keys.push(`auth:mfa:challenge:${challengeId}`)
@@ -173,7 +194,7 @@ export async function verifyUserSecondFactor(userId: string, user: Record<string
     try {
       const counter = getMatchingTotpCounter(decryptTotpSecret(encrypted), code)
       if (counter === null) return false
-      const result = await db.eval(consumeTotpCounterScript, keys, [String(counter), ...binding])
+      const result = await db.eval(consumeTotpCounterScript, keys, [String(counter), ...binding, "", disable ? "disable" : "verify"])
       return Number(result) === 1
     } catch {
       return false
@@ -184,6 +205,6 @@ export async function verifyUserSecondFactor(userId: string, user: Record<string
   if (!/^(?:[a-f0-9]{16}|[a-f0-9]{4}(?:-[a-f0-9]{4}){3})$/i.test(normalized)) return false
   const hash = hashRecoveryCode(normalized)
   const legacyHash = createHash("sha256").update(`${userId}:${normalized.replace(/-/g, "").toLowerCase()}:${process.env.NEXTAUTH_SECRET || ""}`).digest("hex")
-  const result = await db.eval(consumeRecoveryCodeScript, keys, [hash, ...binding, legacyHash])
+  const result = await db.eval(consumeRecoveryCodeScript, keys, [hash, ...binding, legacyHash, disable ? "disable" : "verify"])
   return Number(result) === 1
 }
