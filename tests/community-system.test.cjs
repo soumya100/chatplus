@@ -347,7 +347,7 @@ test("community notifications: invalid acknowledgement is rejected without delet
 test("community notifications: age retention and community revocation never erase unread counters", async () => {
   h.reset({group:{communityId:"c1",memberIds:["owner","member"]}});
   h.seedKv("community:c1",{id:"c1",memberIds:["owner","member"]});
-  await h.db.hset("user:owner:unread",{"group--g1":3});
+  h.seedHash("user:owner:unread",{"group--g1":3});
   seedNotification("owner",{id:"old",timestamp:Date.now()-31*86400000});
   seedNotification("owner",{id:"fresh"});
   const first=await status(await notificationInbox.GET());
