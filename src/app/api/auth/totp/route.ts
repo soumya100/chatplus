@@ -28,7 +28,7 @@ local user = cjson.decode(userRaw)
 if user.id ~= ARGV[5] or user.suspendedAt then return 0 end
 local version = 0
 if type(user.auth) == "table" then version = tonumber(user.auth.sessionVersion) or 0 end
-if version ~= tonumber(ARGV[6]) then return 0 end
+if version ~= tonumber(ARGV[6]) or version ~= tonumber(pending.sessionVersion) then return 0 end
 if type(user.security) ~= "table" then user.security = {} end
 if user.security.twoFactorEnabled == true then return -1 end
 if type(user.auth) ~= "table" then user.auth = {} end
@@ -58,7 +58,8 @@ async function authenticatedUser() {
 
 function hasRecentAuthentication(session: Session | null) {
   const authenticatedAt = Number(session?.user?.authenticatedAt || 0)
-  return authenticatedAt > 0 && Date.now() - authenticatedAt <= 10 * 60 * 1000
+  const age = Date.now() - authenticatedAt
+  return authenticatedAt > 0 && age >= 0 && age <= 10 * 60 * 1000
 }
 
 export async function GET() {
@@ -94,7 +95,7 @@ export async function POST(req: Request) {
       if (user.security?.twoFactorEnabled) return json({ message: "Authenticator verification is already enabled." }, 409)
       const secret = generateTotpSecret()
       const encryptedSecret = encryptTotpSecret(secret)
-      await db.set(`user:${user.id}:totp:pending`, JSON.stringify({ encryptedSecret, createdAt: Date.now() }), { ex: 600 })
+      await db.set(`user:${user.id}:totp:pending`, JSON.stringify({ encryptedSecret, createdAt: Date.now(), sessionVersion: Number(user.auth?.sessionVersion || 0) }), { ex: 600 })
       return json({
         success: true,
         secret,
