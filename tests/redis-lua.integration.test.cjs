@@ -306,6 +306,10 @@ test("Redis Lua integration: community broadcast checks linkage, deduplicates an
   assert.equal(await evalLua(script, keys, args), "-1");
   assert.equal(await redis(["GET", key]), before);
   assert.equal(await redis(["ZCARD", keys[3]]), "0");
+  await redis(["HSET", keys[8], "group--g2", "01"]);
+  assert.equal(await evalLua(script, keys, args), "-1");
+  assert.equal(await redis(["GET", key]), before);
+  assert.equal(await redis(["ZCARD", keys[3]]), "0");
   await redis(["DEL", keys[8]]);
   await redis(["SET", keys[9], "wrong-type"]);
   assert.equal(await evalLua(script, keys, args), "-1");
