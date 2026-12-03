@@ -5,7 +5,8 @@ import { useFieldArray, useForm } from "react-hook-form"
 import { zodResolver } from "@hookform/resolvers/zod"
 import { z } from "zod"
 import axios from "axios"
-import { reserveCommunityRequest, completeCommunityRequest } from "@/lib/community-pending-request"
+import { reserveCommunityRequest, completeCommunityRequest, ExpiredCommunityRequestError, type PendingRequest } from "@/lib/community-pending-request"
+import ExpiredCommunityRetryNotice from "@/components/Chat/ExpiredCommunityRetryNotice"
 import toast from "react-hot-toast"
 import { Dialog } from "@headlessui/react"
 import { CalendarDays, Check, Loader2, Megaphone, X, Users, ChevronLeft, ChevronRight } from "lucide-react"
@@ -32,6 +33,7 @@ const GroupFeaturesPanel: FC<Props> = ({ isOpen, onClose, groupId, isAdmin, comm
   const [calendarMonth, setCalendarMonth] = useState(() => new Date())
   const [selectedCalendarDay, setSelectedCalendarDay] = useState<Date | null>(null)
   const [busy, setBusy] = useState(false)
+  const [expiredPending, setExpiredPending] = useState<PendingRequest | null>(null)
   const actionInFlight = useRef(false)
   const [pollSelections, setPollSelections] = useState<Record<string, string[]>>({})
 
@@ -60,7 +62,7 @@ const GroupFeaturesPanel: FC<Props> = ({ isOpen, onClose, groupId, isAdmin, comm
       toast.success(communityId ? "Community updated" : "Group updated")
       return true
     }
-    catch (error: any) { toast.error(error?.response?.data?.message || error?.message || "Action failed"); return false }
+    catch (error: any) { if (error instanceof ExpiredCommunityRequestError) setExpiredPending(error.pending); toast.error(error?.response?.data?.message || error?.message || "Action failed"); return false }
     finally { actionInFlight.current = false; setBusy(false) }
   }
 
@@ -163,6 +165,7 @@ const GroupFeaturesPanel: FC<Props> = ({ isOpen, onClose, groupId, isAdmin, comm
         <Dialog.Panel className="flex max-h-[min(90vh,820px)] w-full max-w-3xl flex-col overflow-hidden rounded-3xl border border-slate-200 bg-white text-slate-900 shadow-2xl dark:border-white/10 dark:bg-slate-900 dark:text-slate-100">
           <div className="flex shrink-0 items-center justify-between border-b border-slate-200 bg-gradient-to-br from-slate-50 via-white to-white px-5 py-5 dark:border-white/10 dark:from-slate-800/60 dark:via-zinc-900 dark:to-zinc-900 sm:px-6"><div><Dialog.Title className="text-xl font-semibold tracking-tight">{communityId ? "Community activity" : "Group activity"}</Dialog.Title><p className="mt-1 text-xs text-slate-500 dark:text-slate-400">Bring everyone together with polls, events and announcements.</p></div><button type="button" onClick={onClose} aria-label="Close" className="rounded-xl p-2 text-slate-500 transition hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-white/10"><X size={18}/></button></div>
           {loading ? <div className="flex min-h-64 items-center justify-center"><Loader2 className="animate-spin text-indigo-500"/></div> : <div className="min-h-0 flex-1 space-y-5 overflow-y-auto p-5 sm:p-6">
+            {expiredPending && <ExpiredCommunityRetryNotice key={expiredPending.requestId} pending={expiredPending} onDismiss={() => setExpiredPending(null)} />}
             {canPublish && <><section className="rounded-2xl border border-slate-200 bg-slate-50/70 p-4 dark:border-white/10 dark:bg-white/[0.03]">
               <h3 className="font-semibold text-sm mb-3">Create a poll</h3>
               <form onSubmit={createPoll} noValidate className="space-y-2">
