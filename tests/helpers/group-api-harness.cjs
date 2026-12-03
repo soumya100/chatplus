@@ -183,7 +183,13 @@ function zrem(key, member) {
 function zremrangebyscore(key, min, max) {
   sweep(key);
   const rows = zsets.get(key) || [];
-  const kept = rows.filter(row => !(row.score >= min && row.score <= max));
+  const lower = parseBound(min, -Infinity);
+  const upper = parseBound(max, Infinity);
+  const kept = rows.filter(row => {
+    const afterMin = typeof lower === "object" ? row.score > lower.value : row.score >= lower;
+    const beforeMax = typeof upper === "object" ? row.score < upper.value : row.score <= upper;
+    return !(afterMin && beforeMax);
+  });
   zsets.set(key, kept);
   return rows.length - kept.length;
 }
