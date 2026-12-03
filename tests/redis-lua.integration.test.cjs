@@ -312,7 +312,11 @@ test("Redis Lua integration: community broadcast checks linkage, deduplicates an
   assert.equal(await redis(["GET", key]), before);
   assert.equal(await redis(["ZCARD", keys[3]]), "0");
   await redis(["DEL", keys[9]]);
+  await redis(["ZADD", keys[9], String(100 - 31*86400000), "stale-alert"]);
   assert.equal(await evalLua(script, keys, args), "1");
+  assert.equal(await redis(["ZSCORE", keys[9], "stale-alert"]), "");
+  const ttl = Number(await redis(["TTL", keys[9]]));
+  assert.ok(ttl > 2591900 && ttl <= 2592000);
   assert.equal(await redis(["GET", key]), after);
   assert.equal(await redis(["GET", dedupe]), announcement);
   for (const index of [3,4,6,7]) assert.equal(await redis(["ZCARD", keys[index]]), "1");
