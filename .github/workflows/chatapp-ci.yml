@@ -53,7 +53,16 @@ jobs:
           package-manager-cache: false
 
       - name: Activate Yarn Classic
-        run: corepack prepare yarn@1.22.22 --activate
+        shell: bash
+        run: |
+          if [ "$(yarn --version 2>/dev/null || true)" != "1.22.22" ]; then
+            for attempt in 1 2 3; do
+              if corepack prepare yarn@1.22.22 --activate; then break; fi
+              if [ "$attempt" = 3 ]; then exit 1; fi
+              sleep "$((attempt * 3))"
+            done
+          fi
+          test "$(yarn --version)" = "1.22.22"
 
       - name: Install locked dependencies
         run: yarn install --frozen-lockfile --non-interactive
@@ -160,7 +169,16 @@ jobs:
           package-manager-cache: false
 
       - name: Activate Yarn Classic
-        run: corepack prepare yarn@1.22.22 --activate
+        shell: bash
+        run: |
+          if [ "$(yarn --version 2>/dev/null || true)" != "1.22.22" ]; then
+            for attempt in 1 2 3; do
+              if corepack prepare yarn@1.22.22 --activate; then break; fi
+              if [ "$attempt" = 3 ]; then exit 1; fi
+              sleep "$((attempt * 3))"
+            done
+          fi
+          test "$(yarn --version)" = "1.22.22"
 
       - name: Install locked dependencies
         run: yarn install --frozen-lockfile --non-interactive
@@ -277,7 +295,16 @@ jobs:
           package-manager-cache: false
 
       - name: Activate Yarn Classic
-        run: corepack prepare yarn@1.22.22 --activate
+        shell: bash
+        run: |
+          if [ "$(yarn --version 2>/dev/null || true)" != "1.22.22" ]; then
+            for attempt in 1 2 3; do
+              if corepack prepare yarn@1.22.22 --activate; then break; fi
+              if [ "$attempt" = 3 ]; then exit 1; fi
+              sleep "$((attempt * 3))"
+            done
+          fi
+          test "$(yarn --version)" = "1.22.22"
 
       - name: Install locked dependencies
         run: yarn install --frozen-lockfile --non-interactive
@@ -462,7 +489,16 @@ jobs:
           package-manager-cache: false
 
       - name: Activate Yarn Classic
-        run: corepack prepare yarn@1.22.22 --activate
+        shell: bash
+        run: |
+          if [ "$(yarn --version 2>/dev/null || true)" != "1.22.22" ]; then
+            for attempt in 1 2 3; do
+              if corepack prepare yarn@1.22.22 --activate; then break; fi
+              if [ "$attempt" = 3 ]; then exit 1; fi
+              sleep "$((attempt * 3))"
+            done
+          fi
+          test "$(yarn --version)" = "1.22.22"
 
       - name: Install locked dependencies
         run: yarn install --frozen-lockfile --non-interactive
