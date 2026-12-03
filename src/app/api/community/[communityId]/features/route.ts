@@ -132,7 +132,7 @@ for i, delivery in ipairs(deliveries) do
     local kind = redis.call("TYPE", KEYS[index]).ok
     if kind ~= "none" and kind ~= "hash" then return cjson.encode({error = "Delivery storage unavailable"}) end
     local value = redis.call("HGET", KEYS[index], delivery.chatId)
-    if value and (not string.match(value, "^%d+$") or #value > 14) then return cjson.encode({error = "Delivery storage unavailable"}) end
+    if value and ((value ~= "0" and not string.match(value, "^[1-9]%d*$")) or #value > 14) then return cjson.encode({error = "Delivery storage unavailable"}) end
   end
   for _, index in ipairs(delivery.notificationKeys or {}) do
     local kind = redis.call("TYPE", KEYS[index]).ok
