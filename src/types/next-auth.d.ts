@@ -11,6 +11,7 @@ declare module "next-auth/jwt" {
     mfaPending?: boolean
     mfaUserId?: string
     mfaChallengeIssuedAt?: number
+    mfaChallengeId?: string
     authenticatedAt?: number
   }
 }
