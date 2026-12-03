@@ -55,19 +55,25 @@ async function main() {
     const community = (communityResponse.communities || []).find(item => item.id === communityId);
     assert.ok(community, "Configured staging community must be visible to the SuperAdmin");
     await page.locator("aside button").filter({ hasText: community.name }).first().click();
-      await page.getByRole("button", { name: "Home", exact: true }).click();
-      await audit(page, "Community announcements and linked groups (mobile)");
+      await page.getByRole("button", { name: "Overview", exact: true }).click();
+      await audit(page, "Community overview (mobile)");
       await page.getByRole("button", { name: "Polls & events", exact: true }).click();
       await page.getByRole("dialog", { name: "Community activity" }).waitFor();
       await audit(page, "Community activity (mobile)");
       await page.getByRole("button", { name: "Close", exact: true }).click();
+      const navigation = page.getByRole("navigation", { name: "Community sections" });
+      for (const section of ["Announcements", "Polls", "Events", "Groups"]) {
+        await navigation.getByRole("button", { name: section, exact: true }).click();
+        if (section === "Polls" || section === "Events") await page.getByRole("region", {name:"Community "+section.toLowerCase()}).waitFor();
+        await audit(page, "Community "+section.toLowerCase()+" (mobile)");
+      }
       const createGroupButton = page.getByRole("button", { name: "Create group", exact: true }).first();
       if (await createGroupButton.count()) {
         await createGroupButton.click();
         await audit(page, "Community create-group form (mobile)");
         await page.getByRole("button", { name: "Cancel" }).click();
       }
-      await page.getByRole("button", { name: "Members" }).click();
+      await navigation.getByRole("button", { name: "Members", exact: true }).click();
       await audit(page, "Community members (mobile)");
 
     await page.setViewportSize({ width: 1440, height: 900 });
