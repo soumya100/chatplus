@@ -29,6 +29,7 @@ jobs:
     timeout-minutes: 20
     env:
       CHATAPP_STAGING_URL: ${{ vars.CHATAPP_STAGING_URL }}
+      VERCEL_AUTOMATION_BYPASS_SECRET: ${{ secrets.VERCEL_AUTOMATION_BYPASS_SECRET }}
       CHATAPP_STAGING_CONFIRMATION: ${{ inputs.confirm_staging }}
       CHATAPP_TEST_GROUP_ID: ${{ vars.CHATAPP_TEST_GROUP_ID }}
       CHATAPP_TEST_SECOND_GROUP_ID: ${{ vars.CHATAPP_TEST_SECOND_GROUP_ID }}
@@ -45,6 +46,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
 
       - name: Set up Node.js
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
@@ -68,7 +71,8 @@ jobs:
           test -n "$CHATAPP_TEST_OUTSIDER_PASSWORD"
           test -n "$CHATAPP_TEST_SUPERADMIN_EMAIL"
           test -n "$CHATAPP_TEST_SUPERADMIN_PASSWORD"
-          echo "Staging URL and three role-specific test accounts are configured."
+          node -e 'require("./scripts/staging-target.cjs").validateStagingOrigin()'
+          echo "Staging origin and four role-specific test accounts are configured."
 
       - name: Install locked dependencies
         run: |
