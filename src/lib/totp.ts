@@ -145,13 +145,18 @@ local version = 0
 if type(user.auth) == "table" then version = tonumber(user.auth.sessionVersion) or 0 end
 if version ~= tonumber(ARGV[3]) then return 0 end
 if #KEYS > 1 and redis.call("GET", KEYS[2]) ~= ARGV[4] then return 0 end
-if type(user.security.recoveryCodeHashes) ~= "table" then return 0 end
-for index, hash in ipairs(user.security.recoveryCodeHashes) do
-  if hash == ARGV[1] then
-    table.remove(user.security.recoveryCodeHashes, index)
-    redis.call("SET", KEYS[1], cjson.encode(user))
-if #KEYS > 1 then redis.call("DEL", KEYS[2]) end
-    return 1
+for _, field in ipairs({"recoveryCodeHashes", "legacyRecoveryCodeHashes"}) do
+  local hashes = user.security[field]
+  local expected = field == "recoveryCodeHashes" and ARGV[1] or ARGV[5]
+  if type(hashes) == "table" and expected and expected ~= "" then
+    for index, hash in ipairs(hashes) do
+      if hash == expected then
+        table.remove(hashes, index)
+        redis.call("SET", KEYS[1], cjson.encode(user))
+        if #KEYS > 1 then redis.call("DEL", KEYS[2]) end
+        return 1
+      end
+    end
   end
 end
 return 0
@@ -178,6 +183,7 @@ export async function verifyUserSecondFactor(userId: string, user: Record<string
   const normalized = code.trim()
   if (!/^(?:[a-f0-9]{16}|[a-f0-9]{4}(?:-[a-f0-9]{4}){3})$/i.test(normalized)) return false
   const hash = hashRecoveryCode(normalized)
-  const result = await db.eval(consumeRecoveryCodeScript, keys, [hash, ...binding])
+  const legacyHash = createHash("sha256").update(`${userId}:${normalized.replace(/-/g, "").toLowerCase()}:${process.env.NEXTAUTH_SECRET || ""}`).digest("hex")
+  const result = await db.eval(consumeRecoveryCodeScript, keys, [hash, ...binding, legacyHash])
   return Number(result) === 1
 }
