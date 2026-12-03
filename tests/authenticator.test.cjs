@@ -107,3 +107,63 @@ test("recovery verification binds challenge, account, secret, version and both h
     assert.equal(calls.at(-1)[2][5], "disable");
   } finally { evalResult = 0; }
 });
+
+function loadMigrationModule(relative, mocks = {}) {
+  const filename = path.join(root, relative);
+  const instance = new Module(filename, module);
+  instance.filename = filename;
+  instance.paths = Module._nodeModulePaths(path.dirname(filename));
+  const saved = Module._load;
+  Module._load = function(request, parent, isMain) {
+    if (Object.hasOwn(mocks, request)) return mocks[request];
+    return saved.call(this, request, parent, isMain);
+  };
+  try {
+    instance._compile(ts.transpile(fs.readFileSync(filename, "utf8"), {
+      target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS
+    }), filename);
+    return instance.exports;
+  } finally { Module._load = saved; }
+}
+
+test("legacy MFA migration re-encrypts the original secret and binds the account revision", async () => {
+  const oldKey = process.env.AUTH_ENCRYPTION_KEY;
+  const newKey = process.env.CHATPLUS_TOTP_ENCRYPTION_KEY;
+  process.env.AUTH_ENCRYPTION_KEY = "b".repeat(64);
+  process.env.CHATPLUS_TOTP_ENCRYPTION_KEY = "c".repeat(64);
+  try {
+    const legacy = loadMigrationModule("src/lib/authenticator.ts");
+    const transactions = [];
+    let result = 1;
+    const { migrateLegacyMfa } = loadMigrationModule("src/lib/migrate-legacy-mfa.ts", {
+      "@/lib/authenticator": legacy,
+      "@/lib/totp": loaded.exports,
+      "@/lib/db": { db: { eval: async (...args) => { transactions.push(args); return result; } } }
+    });
+    const encryptedSecret = legacy.encryptTotpSecret(RFC_TOTP_SECRET);
+    const user = { id: "u1", auth: { sessionVersion: 4, totp: { enabled: true, encryptedSecret } } };
+    assert.equal(await migrateLegacyMfa("u1", user), true);
+    const [, keys, args] = transactions[0];
+    assert.deepEqual(keys, ["user:u1", "auth:totp:recovery:u1"]);
+    assert.deepEqual(args.slice(0, 3), ["u1", encryptedSecret, "4"]);
+    assert.equal(decryptTotpSecret(args[3]), RFC_TOTP_SECRET);
+    assert.notEqual(args[3], encryptedSecret);
+    assert.equal(Number(args[5]), Math.floor(Number(args[4]) / 30000) + 1);
+    result = 0;
+    assert.equal(await migrateLegacyMfa("u1", user), false);
+    result = -1;
+    assert.equal(await migrateLegacyMfa("u1", user), false);
+    const before = transactions.length;
+    assert.equal(await migrateLegacyMfa("other", user), false);
+    assert.equal(await migrateLegacyMfa("u1", { ...user, suspendedAt: 1 }), false);
+    assert.equal(await migrateLegacyMfa("u1", { ...user, security: { twoFactorEnabled: true } }), false);
+    process.env.AUTH_ENCRYPTION_KEY = "d".repeat(64);
+    await assert.rejects(migrateLegacyMfa("u1", user));
+    assert.equal(transactions.length, before);
+  } finally {
+    if (oldKey === undefined) delete process.env.AUTH_ENCRYPTION_KEY;
+    else process.env.AUTH_ENCRYPTION_KEY = oldKey;
+    if (newKey === undefined) delete process.env.CHATPLUS_TOTP_ENCRYPTION_KEY;
+    else process.env.CHATPLUS_TOTP_ENCRYPTION_KEY = newKey;
+  }
+});
