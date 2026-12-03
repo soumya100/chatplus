@@ -7,6 +7,7 @@ declare module "next-auth/jwt" {
   interface JWT {
     id: UserId
     isSuperAdmin: boolean
+    authVersion?: number
     mfaPending?: boolean
     mfaUserId?: string
     mfaChallengeIssuedAt?: number
