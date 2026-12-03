@@ -1,10 +1,11 @@
 "use client"
 
-import { FC, useCallback, useEffect, useState } from "react"
+import { FC, useCallback, useEffect, useRef, useState } from "react"
 import { useFieldArray, useForm } from "react-hook-form"
 import { zodResolver } from "@hookform/resolvers/zod"
 import { z } from "zod"
 import axios from "axios"
+import { nanoid } from "nanoid"
 import toast from "react-hot-toast"
 import { Dialog } from "@headlessui/react"
 import { CalendarDays, Check, Loader2, Megaphone, X, Users, ChevronLeft, ChevronRight } from "lucide-react"
@@ -31,6 +32,8 @@ const GroupFeaturesPanel: FC<Props> = ({ isOpen, onClose, groupId, isAdmin, comm
   const [calendarMonth, setCalendarMonth] = useState(() => new Date())
   const [selectedCalendarDay, setSelectedCalendarDay] = useState<Date | null>(null)
   const [busy, setBusy] = useState(false)
+  const creationRequests = useRef(new Map<string, string>())
+  const actionInFlight = useRef(false)
   const [pollSelections, setPollSelections] = useState<Record<string, string[]>>({})
 
   const endpoint = communityId ? `/api/community/${encodeURIComponent(communityId)}/features` : `/api/group/${encodeURIComponent(groupId)}/features`
@@ -45,10 +48,16 @@ const GroupFeaturesPanel: FC<Props> = ({ isOpen, onClose, groupId, isAdmin, comm
 
   const act = async (payload: any): Promise<boolean> => {
     if (busy) return false
+    if (actionInFlight.current) return false
+    actionInFlight.current = true
+    const creation = Boolean(communityId && ["createPoll", "createEvent"].includes(payload.action))
+    const signature = JSON.stringify([endpoint, payload])
+    if (creation && !creationRequests.current.has(signature)) creationRequests.current.set(signature, nanoid())
+    const request = creation ? { ...payload, requestId: creationRequests.current.get(signature) } : payload
     setBusy(true)
-    try { await axios.post(endpoint, payload); await load(false); toast.success(communityId ? "Community updated" : "Group updated"); return true }
+    try { await axios.post(endpoint, request); if (creation) creationRequests.current.delete(signature); await load(false); toast.success(communityId ? "Community updated" : "Group updated"); return true }
     catch (error: any) { toast.error(error?.response?.data?.message || "Action failed"); return false }
-    finally { setBusy(false) }
+    finally { actionInFlight.current = false; setBusy(false) }
   }
 
   const createPoll = pollForm.handleSubmit(async values => {
