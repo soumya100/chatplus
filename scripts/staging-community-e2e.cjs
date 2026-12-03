@@ -62,6 +62,7 @@ async function main() {
     assert.ok(firstMembers.adminIds.includes(admin.id),"Fixture admin must administer the first group");
     const allowedFixtureMembers = new Set([admin.id,member.id]);
     assert.ok(community.memberIds.every(id=>allowedFixtureMembers.has(id)),"Refusing writes: staging community contains accounts outside the dedicated fixtures");
+    assert.ok(firstMembers.members.every(member=>allowedFixtureMembers.has(member.id)) && firstMembers.members.some(person=>person.id===member.id),"The first fixture group must contain only dedicated QA accounts, including the member");
     let secondGroupId = configuredSecondGroupId || community.groupIds.find(id=>id!==firstGroupId);
     if (!secondGroupId) {
       const created = await api(admin.page,"/api/community/"+encodeURIComponent(communityId)+"/groups",201,{name:"QA cross-group fixture",description:"Dedicated authenticated community regression group",memberIds:[member.id]});
@@ -71,6 +72,8 @@ async function main() {
     const groupIds = [firstGroupId,secondGroupId];
     assert.deepEqual([...community.groupIds].sort(),[...groupIds].sort(),"Only the two dedicated fixture groups may receive test broadcasts");
     for (const groupId of groupIds) {
+      const directory = await api(admin.page,"/api/group/"+encodeURIComponent(groupId)+"/members");
+      assert.ok(directory.members.every(person=>allowedFixtureMembers.has(person.id)),"Refusing to broadcast to a group with non-fixture recipients");
       for (const account of [admin,member]) {
         const groups = await api(account.page,"/api/group/list");
         assert.ok(groups.some(g=>g.id===groupId),"Both QA accounts must belong to both fixture groups");
