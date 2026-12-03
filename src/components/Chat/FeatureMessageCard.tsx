@@ -1,39 +1,63 @@
 "use client"
 
-import { FC, useCallback, useEffect, useState } from "react"
+import { FC, useEffect, useRef, useState } from "react"
+import { createFeatureFeedRegistry, EMPTY_FEATURE_SNAPSHOT, type FeatureSnapshot } from "@/lib/feature-feed"
 import axios from "axios"
 import { pusherClient } from "@/lib/pusher"
 import { toPusherKey } from "@/lib/utils"
 import { CalendarDays, Check, Clock3, Loader2, Megaphone, Vote } from "lucide-react"
 
-type Props = { groupId: string; communityId?: string; featureType: "poll" | "event" | "announcement"; featureId: string }
-type FeatureState = { polls: any[]; events: any[]; announcements: any[] }
+type Props = { sessionId: string; groupId: string; communityId?: string; featureType: "poll" | "event" | "announcement"; featureId: string }
+const feeds = createFeatureFeedRegistry()
+const channelListeners = new Map<string, { count: number; release: () => void }>()
 
-const FeatureMessageCard: FC<Props> = ({ groupId, communityId, featureType, featureId }) => {
-  const [features, setFeatures] = useState<FeatureState | null>(null)
+function bindFeatureChannel(key: string, groupId: string, event: string) {
+  const subscriptionKey = JSON.stringify([key, groupId, event])
+  let entry = channelListeners.get(subscriptionKey)
+  if (!entry) {
+    const channel = pusherClient.subscribe(toPusherKey(`private-chat:group--${groupId}`))
+    const refresh = () => { void feeds.refresh(key) }
+    channel.bind(event, refresh)
+    entry = { count: 0, release: () => channel.unbind(event, refresh) }
+    channelListeners.set(subscriptionKey, entry)
+  }
+  entry.count++
+  return () => {
+    const current = channelListeners.get(subscriptionKey)
+    if (current && --current.count === 0) {
+      current.release()
+      channelListeners.delete(subscriptionKey)
+    }
+  }
+}
+
+const FeatureMessageCard: FC<Props> = ({ sessionId, groupId, communityId, featureType, featureId }) => {
+  const [snapshot, setSnapshot] = useState<{ key: string; value: FeatureSnapshot } | null>(null)
+  const inFlight = useRef(false)
   const [busy, setBusy] = useState(false)
   const [selected, setSelected] = useState<string[] | null>(null)
-  const [error, setError] = useState("")
+  const [actionError, setActionError] = useState("")
 
   const endpoint = communityId ? `/api/community/${encodeURIComponent(communityId)}/features` : `/api/group/${encodeURIComponent(groupId)}/features`
-  const load = useCallback(async () => {
-    try {
-      const response = await axios.get(endpoint)
-      setFeatures(response.data.features)
-      setError("")
-    } catch {
-      setError("Activity details are temporarily unavailable.")
-    }
-  }, [endpoint])
+  const key = JSON.stringify([sessionId, endpoint])
+  const feed = snapshot?.key === key ? snapshot.value : EMPTY_FEATURE_SNAPSHOT
+  const features = feed.data
+  const error = feed.error || actionError
   useEffect(() => {
-    void load()
-    const channel = pusherClient.subscribe(toPusherKey(`private-chat:group--${groupId}`))
-    const event = communityId ? "community_feature_updated" : "group_feature_updated"
-    const refresh = () => { void load() }
-    channel.bind(event, refresh)
-    const timer = window.setInterval(refresh, 30000)
-    return () => { channel.unbind(event, refresh); window.clearInterval(timer) }
-  }, [load, featureId, groupId, communityId])
+    if (!sessionId) return
+    const unsubscribe = feeds.subscribe(key, async signal => {
+      const response = await axios.get(endpoint, { signal })
+      return response.data.features
+    }, value => setSnapshot({ key, value }))
+    let release = () => {}
+    try {
+      release = bindFeatureChannel(key, groupId, communityId ? "community_feature_updated" : "group_feature_updated")
+    } catch {
+      // The shared polling fallback remains active without Pusher.
+    }
+    return () => { release(); unsubscribe() }
+  }, [key, endpoint, sessionId, groupId, communityId])
+  useEffect(() => { setSelected(null); setActionError("") }, [key, featureId])
 
   const item = featureType === "poll"
     ? features?.polls.find(value => value.id === featureId)
@@ -42,15 +66,17 @@ const FeatureMessageCard: FC<Props> = ({ groupId, communityId, featureType, feat
       : features?.announcements.find(value => value.id === featureId)
 
   const act = async (payload: Record<string, unknown>) => {
-    if (busy) return
+    if (busy || inFlight.current) return
+    inFlight.current = true
     setBusy(true)
+    setActionError("")
     try {
       await axios.post(endpoint, payload)
       setSelected(null)
-      await load()
+      await feeds.refresh(key, true)
     } catch (e: any) {
-      setError(e?.response?.data?.message || "Unable to update this activity.")
-    } finally { setBusy(false) }
+      setActionError(e?.response?.data?.message || "Unable to update this activity.")
+    } finally { inFlight.current = false; setBusy(false) }
   }
 
   if (featureType === "announcement") {
@@ -61,6 +87,7 @@ const FeatureMessageCard: FC<Props> = ({ groupId, communityId, featureType, feat
     </div>
   }
 
+  if (!features && error) return <div role="status" className="mt-2 rounded-lg bg-black/10 px-3 py-2 text-xs"><p>{error}</p><button type="button" className="mt-2 underline" onClick={() => void feeds.refresh(key)}>Retry</button></div>
   if (!features) return <div className="mt-2 flex items-center gap-2 rounded-xl border border-white/10 bg-black/10 px-3 py-2 text-xs opacity-75"><Loader2 size={13} className="animate-spin"/> Loading activity…</div>
   if (!item) return <p className="mt-2 rounded-lg bg-black/10 px-3 py-2 text-xs opacity-70">{error || "This activity is no longer available."}</p>
 
