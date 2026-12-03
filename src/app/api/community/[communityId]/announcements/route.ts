@@ -7,6 +7,7 @@ import { rateLimit } from "@/lib/ratelimit"
 import { nanoid } from "nanoid"
 import { validateCommunityRequestId } from "@/lib/community-request-id"
 import { z } from "zod"
+import { attachmentKey, decryptCommunityAttachment, isCommunityEncryptedBlobUrl, MAX_COMMUNITY_ATTACHMENT_BYTES, storeCommunityAttachment, validateCommunityAttachment, type StoredCommunityAttachment } from "@/lib/community-attachment"
 
 export const dynamic = "force-dynamic"
 
@@ -35,6 +36,17 @@ for i, delivery in ipairs(deliveries) do
     if value and (not string.match(value, "^%d+$") or #value > 14) then return -1 end
   end
 end
+local attachment = ARGV[5] and cjson.decode(ARGV[5]) or nil
+if attachment then
+  local recordIndex = tonumber(ARGV[6])
+  local orphanIndex = tonumber(ARGV[7])
+  local expiryIndex = tonumber(ARGV[8])
+  if redis.call("TYPE", KEYS[recordIndex]).ok ~= "none" then return -1 end
+  if redis.call("TYPE", KEYS[orphanIndex]).ok ~= "zset" then return -1 end
+  if not redis.call("ZSCORE", KEYS[orphanIndex], attachment.blobUrl) then return -1 end
+  local expiryKind = redis.call("TYPE", KEYS[expiryIndex]).ok
+  if expiryKind ~= "none" and expiryKind ~= "zset" then return -1 end
+end
 redis.call("SET", KEYS[1], ARGV[2])
 for i, delivery in ipairs(deliveries) do
   local offset = 3 + (i - 1) * 3
@@ -47,6 +59,11 @@ for i, delivery in ipairs(deliveries) do
     redis.call("ZADD", KEYS[index], delivery.timestamp, delivery.notification)
   end
 end
+if attachment then
+  redis.call("SET", KEYS[tonumber(ARGV[6])], ARGV[5], "EX", 7776000)
+  redis.call("ZREM", KEYS[tonumber(ARGV[7])], attachment.blobUrl)
+  redis.call("ZADD", KEYS[tonumber(ARGV[8])], attachment.expiresAt, attachment.blobUrl)
+end
 redis.call("SET", KEYS[2], ARGV[4], "EX", 691200)
 return 1
 `
@@ -55,7 +72,7 @@ function decode<T>(raw: unknown): T {
   return (typeof raw === "string" ? JSON.parse(raw) : raw) as T
 }
 
-export async function GET(_req: Request, { params }: { params: Promise<{ communityId: string }> }) {
+export async function GET(req: Request, { params }: { params: Promise<{ communityId: string }> }) {
   const { communityId } = await params
   const session = await getServerSession(authOptions)
   const userId = session?.user?.id
@@ -65,10 +82,32 @@ export async function GET(_req: Request, { params }: { params: Promise<{ communi
   if (!raw) return Response.json({ message: "Community not found" }, { status: 404 })
   const community = decode<any>(raw)
   if (!(community.memberIds || []).includes(userId) && !isSuperAdmin) return Response.json({ message: "Not a community member" }, { status: 403 })
-  return Response.json({ announcements: (community.announcements || []).slice(-100).reverse() })
+  const attachmentId = new URL(req.url).searchParams.get("attachment")
+  if (attachmentId !== null) {
+    if (!/^[A-Za-z0-9_-]{16,64}$/.test(attachmentId)) return new Response("Not found", { status: 404 })
+    try {
+      const rawAttachment = await db.get(attachmentKey(communityId, attachmentId))
+      if (!rawAttachment) return new Response("Attachment expired or unavailable", { status: 404 })
+      const stored = decode<StoredCommunityAttachment>(rawAttachment)
+      if (stored.id !== attachmentId || stored.communityId !== communityId || stored.expiresAt <= Date.now() || !isCommunityEncryptedBlobUrl(stored.blobUrl)) return new Response("Not found", { status: 404 })
+      const quota = await rateLimit(userId, "community-attachment-download", { limit: 30, windowSeconds: 60 })
+      if (!quota.success) return new Response("Too many downloads", { status: 429 })
+      const encrypted = await fetch(stored.blobUrl, { redirect: "error", cache: "no-store", signal: AbortSignal.timeout(15000) })
+      if (!encrypted.ok) return new Response("Attachment unavailable", { status: 503 })
+      const length = Number(encrypted.headers.get("content-length"))
+      if (!Number.isSafeInteger(length) || length !== stored.fileSize + 28 || length > MAX_COMMUNITY_ATTACHMENT_BYTES + 28) return new Response("Attachment unavailable", { status: 503 })
+      const bytes = decryptCommunityAttachment(Buffer.from(await encrypted.arrayBuffer()), communityId, attachmentId)
+      if (bytes.length !== stored.fileSize) return new Response("Attachment unavailable", { status: 503 })
+      const filename = stored.fileName.replace(/[^a-zA-Z0-9._ -]/g, "_")
+      return new Response(new Uint8Array(bytes), { headers: { "Content-Type": "application/octet-stream", "Content-Disposition": 'attachment; filename="' + filename + '"', "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff" } })
+    } catch {
+      return new Response("Attachment unavailable", { status: 503 })
+    }
+  }
+  return Response.json({ announcements: (community.announcements || []).slice(-100).reverse() }, {headers: {"Cache-Control":"private, no-store"}})
 }
 
-const schema = z.object({ text: z.string().trim().min(1).max(2000), requestId: z.string().regex(/^[A-Za-z0-9_-]{8,128}$/).optional() })
+const schema = z.object({ text: z.string().trim().max(2000), requestId: z.string().regex(/^[A-Za-z0-9_-]{8,128}$/).optional() })
 
 export async function POST(req: Request, { params }: { params: Promise<{ communityId: string }> }) {
   const { communityId } = await params
@@ -76,8 +115,27 @@ export async function POST(req: Request, { params }: { params: Promise<{ communi
   const userId = session?.user?.id
   const isSuperAdmin = Boolean(session?.user?.isSuperAdmin)
   if (!userId) return Response.json({ message: "Unauthorized" }, { status: 401 })
-  const parsed = schema.safeParse(await req.json().catch(() => null))
-  if (!parsed.success) return Response.json({ message: "Announcement must contain 1–2000 characters" }, { status: 400 })
+  let input: unknown
+  let fileBytes: Buffer | undefined
+  let metadata: ReturnType<typeof validateCommunityAttachment> | undefined
+  try {
+    if (req.headers.get("content-type")?.startsWith("multipart/form-data")) {
+      const size = Number(req.headers.get("content-length"))
+      if (size > MAX_COMMUNITY_ATTACHMENT_BYTES + 65536) return Response.json({ message: "Attachment exceeds 3 MiB" }, { status: 413 })
+      const form = await req.formData()
+      input = { text: form.get("text"), requestId: form.get("requestId") }
+      const file = form.get("file")
+      if (!(file instanceof File) || file.size > MAX_COMMUNITY_ATTACHMENT_BYTES || !file.size) return Response.json({ message: "Select a file no larger than 3 MiB" }, { status: 400 })
+      fileBytes = Buffer.from(await file.arrayBuffer())
+      metadata = validateCommunityAttachment(file.name, fileBytes)
+    } else input = await req.json()
+  } catch {
+    return Response.json({ message: "Invalid attachment or announcement. Use PDF, PNG, JPEG or TXT up to 3 MiB." }, { status: 400 })
+  }
+  const parsed = schema.safeParse(input)
+  if (!parsed.success || (!parsed.data.text && !metadata)) return Response.json({ message: "Enter announcement text or attach a file" }, { status: 400 })
+  if (metadata && !parsed.data.requestId) return Response.json({ message: "Attachment request ID is required" }, { status: 400 })
+  let storedAttachment: StoredCommunityAttachment | undefined
 
   const requestId = parsed.data.requestId || `v1-${Date.now()}-${nanoid()}`
   const validity = parsed.data.requestId ? validateCommunityRequestId(requestId) : "valid"
@@ -96,7 +154,7 @@ export async function POST(req: Request, { params }: { params: Promise<{ communi
     const prior = await db.get(dedupeKey)
     if (prior) {
       const announcement = decode<any>(prior)
-      if (announcement.text !== parsed.data.text) return Response.json({ message: "Request ID already used" }, { status: 409 })
+      if (announcement.text !== parsed.data.text || (announcement.attachment?.digest || "") !== (metadata?.digest || "") || (announcement.attachment?.fileName || "") !== (metadata?.fileName || "")) return Response.json({ message: "Request ID already used" }, { status: 409 })
       return Response.json({ success: true, announcement })
     }
     const announcement = {
@@ -105,6 +163,15 @@ export async function POST(req: Request, { params }: { params: Promise<{ communi
       authorName: session.user.name || "Community admin",
       text: parsed.data.text,
       createdAt: Date.now(),
+      ...(metadata ? { attachment: { ...metadata, id: storedAttachment?.id || nanoid(24) } } : {}),
+    }
+    if (metadata && fileBytes && announcement.attachment && !storedAttachment) {
+      try {
+        storedAttachment = await storeCommunityAttachment(communityId, announcement.attachment.id, fileBytes, metadata)
+        await db.zadd("media:orphans", { score: Date.now(), member: storedAttachment.blobUrl })
+      } catch {
+        return Response.json({ message: "Encrypted attachment storage unavailable" }, { status: 503 })
+      }
     }
     const next = { ...community, announcements: [...(community.announcements || []), announcement].slice(-100), updatedAt: Date.now() }
     const groupIds = Array.from(new Set<string>(community.groupIds || []))
@@ -117,7 +184,7 @@ export async function POST(req: Request, { params }: { params: Promise<{ communi
       const group = decode<Group>(groupRaw)
       if (group.communityId !== communityId) return Response.json({ message: "Group linkage changed; refresh community" }, { status: 409 })
       const chatId = `group--${groupId}`
-      const message = { id: nanoid(), senderId: "system", receiverId: chatId, senderName: community.name || "Community", text: announcement.text, timestamp: announcement.createdAt, communityId, communityAnnouncementId: announcement.id }
+      const message = { id: nanoid(), senderId: "system", receiverId: chatId, senderName: community.name || "Community", text: announcement.text, timestamp: announcement.createdAt, communityId, communityAnnouncementId: announcement.id, ...(announcement.attachment ? { mediaType: "file", mediaUrl: `/api/community/${encodeURIComponent(communityId)}/announcements?attachment=${encodeURIComponent(announcement.attachment.id)}`, fileName: announcement.attachment.fileName, fileSize: announcement.attachment.fileSize } : {}) }
       const outbox = JSON.stringify({ event: "incoming-message", payload: message })
       keys.push(`group:${groupId}`, `chat:${chatId}:messages`, `chat:${chatId}:delivery:outbox`)
       deliveries.push({ chatId, expected: typeof groupRaw === "string" ? groupRaw : JSON.stringify(groupRaw), timestamp: announcement.createdAt, message: JSON.stringify(message), outbox, recipients: Array.from(new Set(group.memberIds || [])).filter(id => id !== userId), unreadKeys: [], notificationKeys: [], notification: JSON.stringify({ ...message, senderName: `${community.name || "Community"} (${group.name || "Group"})` }) })
@@ -142,7 +209,12 @@ export async function POST(req: Request, { params }: { params: Promise<{ communi
         delivery.notificationKeys.push(notificationIndex)
       }
     }
-    const result = await db.eval(appendAnnouncement, keys, [expected, JSON.stringify(next), JSON.stringify(deliveries), JSON.stringify(announcement)])
+    const args = [expected, JSON.stringify(next), JSON.stringify(deliveries), JSON.stringify(announcement)]
+    if (storedAttachment) {
+      keys.push(attachmentKey(communityId, storedAttachment.id), "media:orphans", "community:attachment-expiry")
+      args.push(JSON.stringify(storedAttachment), String(keys.length - 2), String(keys.length - 1), String(keys.length))
+    }
+    const result = await db.eval(appendAnnouncement, keys, args)
     if (Number(result) === 2) continue
     if (Number(result) === -1) return Response.json({ message: "Broadcast storage unavailable" }, { status: 503 })
     if (Number(result) === 1) {
