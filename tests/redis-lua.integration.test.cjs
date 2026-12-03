@@ -703,3 +703,33 @@ test("Redis Lua integration: community feature creation commits notifications an
   assert.equal(await redis(["ZCARD",keys[6]]),"1");
   assert.equal(await redis(["HGET",keys[5],"group--g1"]),"1");
 });
+
+test("Redis Lua integration: attachment claim is atomic with community broadcast and expiry registration", { skip: !enabled }, async () => {
+  const script=lua("src/app/api/community/[communityId]/announcements/route.ts","appendAnnouncement");
+  await redis(["FLUSHDB"]);
+  const community=JSON.stringify({id:"c1",groupIds:["g1"],announcements:[]});
+  const group=JSON.stringify({id:"g1",communityId:"c1"});
+  const attachment={id:"a1",communityId:"c1",blobUrl:"https://store.public.blob.vercel-storage.com/community-encrypted/a1.bin",expiresAt:Date.now()+90000,fileName:"notes.txt",fileSize:10};
+  const announcement=JSON.stringify({id:"n1",text:"Attachment",attachment:{id:"a1",fileName:"notes.txt",fileSize:10}});
+  const next=JSON.stringify({...JSON.parse(community),announcements:[JSON.parse(announcement)]});
+  const message=JSON.stringify({id:"m1",receiverId:"group--g1",mediaUrl:"/api/community/c1/announcements?attachment=a1"});
+  const deliveries=[{expected:group,chatId:"group--g1",timestamp:100,message,outbox:message}];
+  const keys=["community:c1","community:c1:broadcast:owner:req","group:g1","chat:group--g1:messages","chat:group--g1:delivery:outbox","community:c1:attachment:a1","media:orphans","community:attachment-expiry"];
+  const args=[community,next,JSON.stringify(deliveries),announcement,JSON.stringify(attachment),"6","7","8"];
+  await redis(["SET",keys[0],community]); await redis(["SET",keys[2],group]);
+  assert.equal(await evalLua(script,keys,args),"-1");
+  assert.equal(await redis(["GET",keys[0]]),community);
+  assert.equal(await redis(["ZCARD",keys[3]]),"0");
+  await redis(["ZADD",keys[6],"100",attachment.blobUrl]);
+  await redis(["SET",keys[7],"bad"]);
+  assert.equal(await evalLua(script,keys,args),"-1");
+  assert.equal(await redis(["EXISTS",keys[5]]),"0");
+  await redis(["DEL",keys[7]]);
+  assert.equal(await evalLua(script,keys,args),"1");
+  assert.deepEqual(JSON.parse(await redis(["GET",keys[5]])),attachment);
+  assert.equal(await redis(["ZCARD",keys[6]]),"0");
+  assert.equal(await redis(["ZCARD",keys[7]]),"1");
+  assert.equal(await redis(["ZCARD",keys[3]]),"1");
+  assert.equal(await evalLua(script,keys,[next,...args.slice(1)]),"2");
+  assert.equal(await redis(["ZCARD",keys[3]]),"1");
+});
