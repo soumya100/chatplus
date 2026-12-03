@@ -44,30 +44,6 @@ redis.call("DEL", KEYS[1])
 return 1
 `
 
-const disableTotpScript = `
--- disable-chatplus-totp-atomically-v1
-local raw = redis.call("GET", KEYS[1])
-if not raw then return 0 end
-local user = cjson.decode(raw)
-if type(user.security) ~= "table" or user.security.twoFactorEnabled ~= true then return 0 end
-if user.security.totpSecretEncrypted ~= ARGV[1] then return 0 end
-if user.id ~= ARGV[3] or user.suspendedAt then return 0 end
-local version = 0
-if type(user.auth) == "table" then version = tonumber(user.auth.sessionVersion) or 0 end
-if version ~= tonumber(ARGV[4]) then return 0 end
-local previous = tonumber(user.security.lastTotpCounter or -1) or -1
-if previous ~= tonumber(ARGV[2]) then return 0 end
-user.security.twoFactorEnabled = nil
-user.security.totpSecretEncrypted = nil
-user.security.totpEnabledAt = nil
-user.security.lastTotpCounter = nil
-user.security.recoveryCodeHashes = nil
-if type(user.auth) ~= "table" then user.auth = {} end
-user.auth.sessionVersion = (tonumber(user.auth.sessionVersion) or 0) + 1
-redis.call("SET", KEYS[1], cjson.encode(user))
-redis.call("DEL", KEYS[2])
-return 1
-`
 
 const json = (body: unknown, status = 200) => Response.json(body, { status })
 
@@ -93,7 +69,7 @@ export async function GET() {
     return json({
       twoFactorEnabled: Boolean(security.twoFactorEnabled && security.totpSecretEncrypted),
       totpEnabledAt: security.totpEnabledAt || null,
-      recoveryCodesRemaining: Array.isArray(security.recoveryCodeHashes) ? security.recoveryCodeHashes.length : 0,
+      recoveryCodesRemaining: (Array.isArray(security.recoveryCodeHashes) ? security.recoveryCodeHashes.length : 0) + (Array.isArray(security.legacyRecoveryCodeHashes) ? security.legacyRecoveryCodeHashes.length : 0),
       availableMethods: ["totp", "recovery_code"],
     })
   } catch {
@@ -167,25 +143,10 @@ export async function POST(req: Request) {
       const code = typeof body?.code === "string" ? body.code.trim() : ""
       const encrypted = user.security?.totpSecretEncrypted
       if (!user.security?.twoFactorEnabled || typeof encrypted !== "string") return json({ message: "Authenticator verification is not enabled." }, 409)
-      if (!await verifyUserSecondFactor(user.id, user, code)) {
+      if (!await verifyUserSecondFactor(user.id, user, code, undefined, true)) {
         return json({ message: "The authenticator or recovery code is incorrect or has already been used." }, 400)
       }
 
-      // Reload after consuming a TOTP/recovery code so the atomic disable
-      // operation compares against the latest replay counter and record.
-      const latestRaw = await db.get(`user:${user.id}`) as string | (User & Record<string, any>) | null
-      const latestUser = (typeof latestRaw === "string" ? JSON.parse(latestRaw) : latestRaw) as (User & Record<string, any>) | null
-      const latestEncrypted = latestUser?.security?.totpSecretEncrypted
-      if (!latestUser || latestUser.id !== user.id || !latestUser.security?.twoFactorEnabled || latestEncrypted !== encrypted || Number(latestUser.auth?.sessionVersion || 0) !== Number(user.auth?.sessionVersion || 0)) {
-        return json({ message: "Your security settings changed. Refresh and try again." }, 409)
-      }
-
-      const previousCounter = Number(latestUser.security.lastTotpCounter ?? -1)
-      const disabled = await db.eval(disableTotpScript, [
-        `user:${user.id}`,
-        `user:${user.id}:totp:pending`,
-      ], [encrypted, String(previousCounter), user.id, String(Number(user.auth?.sessionVersion || 0))])
-      if (Number(disabled) !== 1) return json({ message: "Your security settings changed. Refresh and try again." }, 409)
       return json({ success: true, twoFactorEnabled: false, message: "Two-step verification has been disabled." })
     }
 
