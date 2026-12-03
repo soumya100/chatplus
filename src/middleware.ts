@@ -3,45 +3,54 @@ import { withAuth } from "next-auth/middleware"
 import { NextResponse } from "next/server"
 
 export default withAuth(
-    async function middleware(req) {
-        const pathname = req.nextUrl.pathname
+  async function middleware(req) {
+    const pathname = req.nextUrl.pathname
+    const token = await getToken({ req })
+    const isAuthPage = pathname.startsWith("/login") || pathname.startsWith("/signup")
+    const isAuthenticated = Boolean(token?.id && typeof token.id === "string")
+    const isMfaPending = Boolean(token?.mfaPending)
+    const sensitiveRoutes = ["/dashboard"]
+    const isAccessingSensitiveRoute = sensitiveRoutes.some((route) => pathname.startsWith(route))
 
-        const isAuth = await getToken({ req })
-        const isAuthPage = pathname.startsWith('/login') || pathname.startsWith('/signup')
-
-        const sensitiveRoutes = ['/dashboard']
-        const isAccessingSensitiveRoute = sensitiveRoutes.some((route) => pathname.startsWith(route))
-
-        // If authenticated user visits login or signup, redirect them straight to dashboard
-        if (isAuthPage) {
-            if (isAuth) {
-                return NextResponse.redirect(new URL('/dashboard', req.url))
-            }
-            return NextResponse.next()
-        }
-
-        // If unauthenticated user tries to access sensitive dashboard routes, redirect to login
-        if (!isAuth && isAccessingSensitiveRoute) {
-            return NextResponse.redirect(new URL('/login', req.url))
-        }
-
-        // Root route handler
-        if (pathname === '/') {
-            if (isAuth) {
-                return NextResponse.redirect(new URL('/dashboard', req.url))
-            }
-            return NextResponse.redirect(new URL('/login', req.url))
-        }
-    },
-    {
-        callbacks: {
-            async authorized() {
-                return true
-            },
-        },
+    // A restricted MFA-pending JWT is not an authenticated application session.
+    // Only NextAuth's protocol endpoints may be reached until the second factor
+    // is verified; all other API routes are denied even if they only check for
+    // the presence of a session object.
+    if (isMfaPending) {
+      if (pathname.startsWith("/api/")) {
+        if (pathname.startsWith("/api/auth/")) return NextResponse.next()
+        return NextResponse.json({ message: "Complete two-step verification to continue." }, { status: 401 })
+      }
+      if (isAuthPage) return NextResponse.next()
+      if (pathname === "/" || isAccessingSensitiveRoute) {
+        return NextResponse.redirect(new URL("/login?mfa=1", req.url))
+      }
     }
+
+    if (isAuthPage) {
+      if (isAuthenticated) return NextResponse.redirect(new URL("/dashboard", req.url))
+      return NextResponse.next()
+    }
+
+    if (isAccessingSensitiveRoute && !isAuthenticated) {
+      return NextResponse.redirect(new URL("/login", req.url))
+    }
+
+    if (pathname === "/") {
+      return NextResponse.redirect(new URL(isAuthenticated ? "/dashboard" : "/login", req.url))
+    }
+
+    return NextResponse.next()
+  },
+  {
+    callbacks: {
+      async authorized() {
+        return true
+      },
+    },
+  }
 )
 
 export const config = {
-    matcher: ['/', '/login', '/signup', '/dashboard/:path*']
+  matcher: ["/", "/login", "/signup", "/dashboard/:path*", "/api/:path*"],
 }

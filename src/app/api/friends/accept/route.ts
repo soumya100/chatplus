@@ -1,5 +1,6 @@
 import { fetchRedis } from "@/helpers/redis"
 import { authOptions } from "@/lib/auth"
+import { toPublicUserProfile } from "@/lib/user-profile"
 import { db } from "@/lib/db"
 import { pusherServer } from "@/lib/pusher"
 import { toPusherKey } from "@/lib/utils"
@@ -15,7 +16,7 @@ export async function POST(req: Request) {
         const session = await getServerSession(authOptions)
 
         //checking if the user is logged in or not
-        if (!session) {
+        if (!session?.user?.id) {
             return new Response('UnAuthorized', { status: 401 })
         }
 
@@ -41,8 +42,9 @@ export async function POST(req: Request) {
             fetchRedis('get', `user:${idToAdd}`)
         ])) as [string, string]
 
-        const user = JSON.parse(userRaw) as User
-        const friend = JSON.parse(friendRaw) as User
+        const user = toPublicUserProfile(userRaw)
+        const friend = toPublicUserProfile(friendRaw)
+        if (!user || !friend) return new Response("User profile unavailable", { status: 404 })
 
         // Persist friendship and remove request in database first
         await Promise.all([
