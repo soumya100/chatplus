@@ -14,8 +14,7 @@ const schema = z.discriminatedUnion("action", [
   z.object({ action: z.literal("votePoll"), pollId: z.string().min(1), optionIds: z.array(z.string().min(1)).min(1).max(10) }),
   z.object({ action: z.literal("createEvent"), title: z.string().trim().min(3).max(120), description: z.string().max(1000).optional(), startsAt: z.number().int().positive(), timeOptions: z.array(z.number().int().positive()).min(2).max(6).refine(times => new Set(times).size === times.length, "Time options must be unique").optional(), location: z.string().max(200).optional() }),
   z.object({ action: z.literal("voteEvent"), eventId: z.string().min(1), optionIds: z.array(z.string().min(1)).min(1).max(6) }),
-  z.object({ action: z.literal("respondEvent"), eventId: z.string().min(1), response: z.enum(["going", "maybe", "not-going"]) }),
-  z.object({ action: z.literal("announce"), text: z.string().trim().min(1).max(2000) })
+  z.object({ action: z.literal("respondEvent"), eventId: z.string().min(1), response: z.enum(["going", "maybe", "not-going"]) })
 ])
 
 // The entire feature document is updated inside one Redis Lua execution.
@@ -92,10 +91,6 @@ elseif action == "voteEvent" then
     if selected[option.id] then table.insert(option.votes, userId) end
   end
   result = event
-elseif action == "announce" then
-  table.insert(features.announcements, 1, payload)
-  while #features.announcements > 100 do table.remove(features.announcements) end
-  result = payload
 else
   return cjson.encode({error = "Unsupported action"})
 end
@@ -114,9 +109,23 @@ local function normalizeFeatureArrays(encoded)
   return encoded
 end
 
+local deliveries = cjson.decode(ARGV[4])
+for i, delivery in ipairs(deliveries) do
+  local offset = 3 + (i - 1) * 3
+  if redis.call("GET", KEYS[offset]) ~= delivery.expected then return cjson.encode({error = "Community changed"}) end
+  for j = offset + 1, offset + 2 do
+    local kind = redis.call("TYPE", KEYS[j]).ok
+    if kind ~= "none" and kind ~= "zset" then return cjson.encode({error = "Delivery storage unavailable"}) end
+  end
+end
 local encodedFeatures = normalizeFeatureArrays(cjson.encode(features))
 local encodedResult = normalizeFeatureArrays(cjson.encode(result))
 redis.call("SET", KEYS[1], encodedFeatures)
+for i, delivery in ipairs(deliveries) do
+  local offset = 3 + (i - 1) * 3
+  redis.call("ZADD", KEYS[offset + 1], delivery.timestamp, delivery.message)
+  redis.call("ZADD", KEYS[offset + 2], delivery.timestamp, delivery.outbox)
+end
 return '{"features":' .. encodedFeatures .. ',"result":' .. encodedResult .. '}'
 `
 
@@ -144,7 +153,7 @@ export async function POST(req: Request, { params }: { params: Promise<{ communi
 
     const action = parsed.data.action
     const isAdmin = (group.adminIds || [group.ownerId]).includes(userId) || isSuperAdmin
-    if (["createPoll", "createEvent", "announce"].includes(action) && !isAdmin) return Response.json({ message: "Only community admins can publish" }, { status: 403 })
+    if (["createPoll", "createEvent"].includes(action) && !isAdmin) return Response.json({ message: "Only community admins can publish" }, { status: 403 })
     const quota = await rateLimit(userId, "community-feature", { limit: 30, windowSeconds: 60 })
     if (!quota.success) return Response.json({ message: "Too many requests" }, { status: 429 })
 
@@ -156,8 +165,6 @@ export async function POST(req: Request, { params }: { params: Promise<{ communi
       if (parsed.data.startsAt < now || (parsed.data.timeOptions || []).some(time => time < now)) return Response.json({ message: "Event times must be in the future" }, { status: 400 })
       const { action: _action, timeOptions, ...eventData } = parsed.data
       payload = { id: nanoid(), ...eventData, timeOptions: (timeOptions || []).map(startsAt => ({ id: nanoid(), startsAt, votes: [] })), createdBy: userId, createdAt: now, responses: { going: [], maybe: [], "not-going": [] } }
-    } else if (parsed.data.action === "announce") {
-      payload = { id: nanoid(), text: parsed.data.text, createdBy: userId, createdAt: now }
     } else if (parsed.data.action === "votePoll") {
       payload = { pollId: parsed.data.pollId, optionIds: Array.from(new Set(parsed.data.optionIds)) }
     } else if (parsed.data.action === "voteEvent") {
@@ -167,16 +174,39 @@ export async function POST(req: Request, { params }: { params: Promise<{ communi
     }
 
     const key = `community:${communityId}:features`
-    const rawResult = await db.eval(atomicFeatureUpdate, [key, `community:${communityId}`], [userId, action, JSON.stringify(payload), "", typeof rawCommunity === "string" ? rawCommunity : JSON.stringify(rawCommunity)])
+    const keys = [key, `community:${communityId}`]
+    const deliveries: { chatId: string; expected: string; timestamp: number; message: string; outbox: string }[] = []
+    const groupIds = Array.from(new Set(group.groupIds || []))
+    if (groupIds.length > 20) return Response.json({ message: "Too many linked groups" }, { status: 409 })
+    if (action === "createPoll" || action === "createEvent") {
+      for (const groupId of groupIds) {
+        const raw = await db.get(`group:${groupId}`)
+        if (!raw) return Response.json({ message: "Community changed" }, { status: 409 })
+        const linked = (typeof raw === "string" ? JSON.parse(raw) : raw) as Group
+        if (linked.communityId !== communityId) return Response.json({ message: "Community changed" }, { status: 409 })
+        const chatId = `group--${groupId}`
+        const featureType = action === "createPoll" ? "poll" : "event"
+        const message = { id: nanoid(), senderId: userId, senderName: session.user.name || "Community admin", receiverId: chatId, timestamp: now, text: featureType === "poll" ? `Community poll: ${payload.question}` : `Community event: ${payload.title}`, featureType, featureId: payload.id, communityId }
+        keys.push(`group:${groupId}`, `chat:${chatId}:messages`, `chat:${chatId}:delivery:outbox`)
+        deliveries.push({ chatId, expected: typeof raw === "string" ? raw : JSON.stringify(raw), timestamp: now, message: JSON.stringify(message), outbox: JSON.stringify({ event: "incoming-message", payload: message }) })
+      }
+    }
+    const rawResult = await db.eval(atomicFeatureUpdate, keys, [userId, action, JSON.stringify(payload), JSON.stringify(deliveries), typeof rawCommunity === "string" ? rawCommunity : JSON.stringify(rawCommunity)])
     const updated = typeof rawResult === "string" ? JSON.parse(rawResult) : rawResult as any
     if (updated?.error) {
-      const status = updated.error === "Community changed" ? 409 : updated.error === "Poll is unavailable" || updated.error === "Event not found" ? 404 : 400
+      const status = updated.error === "Delivery storage unavailable" ? 503 : updated.error === "Community changed" ? 409 : updated.error === "Poll is unavailable" || updated.error === "Event not found" ? 404 : 400
       return Response.json({ message: updated.error }, { status })
     }
 
-    await Promise.allSettled((group.memberIds || []).map(memberId =>
-      pusherServer.trigger(toPusherKey(`private-user:${memberId}:communities`), "community_feature_updated", { communityId, action, featureId: updated.result.id })
-    ))
+    await Promise.allSettled(deliveries.map(async delivery => {
+      await pusherServer.trigger(toPusherKey(`private-chat:${delivery.chatId}`), "incoming-message", JSON.parse(delivery.message))
+      await db.zrem(`chat:${delivery.chatId}:delivery:outbox`, delivery.outbox)
+    }))
+    const channels = groupIds.map(id => toPusherKey(`private-chat:group--${id}`))
+    if (channels.length) {
+      try { await pusherServer.trigger(channels, "community_feature_updated", { communityId, action, featureId: updated.result.id }) }
+      catch { console.warn("[community-features] realtime refresh failed") }
+    }
     return Response.json({ success: true, result: updated.result, features: updated.features })
   } catch (error) {
     console.error("Community feature action failed:", error)
