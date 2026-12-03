@@ -9,7 +9,7 @@ import { randomUUID } from "node:crypto"
 import { validateCommunityRequestId } from "@/lib/community-request-id"
 import { z } from "zod"
 import { del } from "@vercel/blob"
-import { attachmentKey, decryptCommunityAttachment, isCommunityEncryptedBlobUrl, MAX_COMMUNITY_ATTACHMENT_BYTES, storeCommunityAttachment, validateCommunityAttachment, type StoredCommunityAttachment } from "@/lib/community-attachment"
+import { attachmentKey, CommunityBodyTooLarge, readBoundedCommunityBody, decryptCommunityAttachment, isCommunityEncryptedBlobUrl, MAX_COMMUNITY_ATTACHMENT_BYTES, storeCommunityAttachment, validateCommunityAttachment, type StoredCommunityAttachment } from "@/lib/community-attachment"
 
 export const dynamic = "force-dynamic"
 
@@ -138,16 +138,16 @@ export async function POST(req: Request, { params }: { params: Promise<{ communi
   let metadata: ReturnType<typeof validateCommunityAttachment> | undefined
   try {
     if (req.headers.get("content-type")?.startsWith("multipart/form-data")) {
-      const size = Number(req.headers.get("content-length"))
-      if (size > MAX_COMMUNITY_ATTACHMENT_BYTES + 65536) return Response.json({ message: "Attachment exceeds 3 MiB" }, { status: 413 })
-      const form = await req.formData()
+      const body = await readBoundedCommunityBody(req, MAX_COMMUNITY_ATTACHMENT_BYTES + 65536)
+      const form = await new Response(new Uint8Array(body), { headers: { "content-type": req.headers.get("content-type")! } }).formData()
       input = { text: form.get("text"), requestId: form.get("requestId") }
       const file = form.get("file")
       if (!(file instanceof File) || file.size > MAX_COMMUNITY_ATTACHMENT_BYTES || !file.size) return Response.json({ message: "Select a file no larger than 3 MiB" }, { status: 400 })
       fileBytes = Buffer.from(await file.arrayBuffer())
       metadata = validateCommunityAttachment(file.name, fileBytes)
-    } else input = await req.json()
-  } catch {
+    } else input = JSON.parse(new TextDecoder().decode(await readBoundedCommunityBody(req, 32768)))
+  } catch (error) {
+    if (error instanceof CommunityBodyTooLarge) return Response.json({ message: "Announcement request exceeds the allowed size" }, { status: 413 })
     return Response.json({ message: "Invalid attachment or announcement. Use PDF, PNG, JPEG or TXT up to 3 MiB." }, { status: 400 })
   }
   const parsed = schema.safeParse(input)
