@@ -141,3 +141,24 @@ test("media cleanup: retries deleted-message jobs and aged abandoned uploads", a
   assert.equal(h.getZset("media:cleanup").length, 0);
   assert.equal((await h.db.zrange("media:orphans", 0, -1)).length, 0);
 });
+
+test("community attachment expiry cleanup: retry storage failures, skip future objects and reject foreign URLs", async () => {
+  h.reset();
+  const expired="https://bucket.public.blob.vercel-storage.com/community-encrypted/expired.bin";
+  const future="https://bucket.public.blob.vercel-storage.com/community-encrypted/future.bin";
+  const foreign="https://evil.example/community-encrypted/forged.bin";
+  for (const [url,score] of [[expired,Date.now()-1000],[future,Date.now()+60000],[foreign,Date.now()-1000]]) {
+    await h.db.zadd("community:attachment-expiry",{score,member:url});
+  }
+  const run=()=>cleanup.GET(new Request("http://localhost/api/maintenance/media-cleanup",{headers:{authorization:"Bearer test-cron-secret"}}));
+  h.setBlobFailure(true);
+  const failure=await responseData(await run());
+  assert.equal(failure.data.failed,1);
+  assert.deepEqual(h.blobCalls,[expired]);
+  assert.deepEqual((await h.db.zrange("community:attachment-expiry",0,-1)).sort(),[expired,future].sort());
+  h.setBlobFailure(false);
+  const retry=await responseData(await run());
+  assert.equal(retry.data.deleted,1);
+  assert.equal(retry.data.failed,0);
+  assert.deepEqual(await h.db.zrange("community:attachment-expiry",0,-1),[future]);
+});
