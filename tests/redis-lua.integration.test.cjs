@@ -286,8 +286,9 @@ test("Redis Lua integration: community broadcast checks linkage, deduplicates an
   const deliveries = ["g1", "g2"].map(id => {
     keys.push("group:"+id, "chat:group--"+id+":messages", "chat:group--"+id+":delivery:outbox");
     const message = JSON.stringify({ id: "a1-"+id, text: "Release", timestamp: 100 });
-    return { expected: JSON.stringify({ id, communityId: "c1" }), timestamp: 100, message, outbox: JSON.stringify({event:"incoming-message",payload:JSON.parse(message)}) };
+    return { chatId: "group--"+id, unreadKeys: [9], expected: JSON.stringify({ id, communityId: "c1" }), timestamp: 100, message, outbox: JSON.stringify({event:"incoming-message",payload:JSON.parse(message)}) };
   });
+  keys.push("user:member:unread");
   await redis(["SET", key, before]);
   await redis(["SET", keys[2], deliveries[0].expected]);
   await redis(["SET", keys[5], JSON.stringify({id:"g2",communityId:"other"})]);
@@ -301,12 +302,18 @@ test("Redis Lua integration: community broadcast checks linkage, deduplicates an
   assert.equal(await redis(["GET", key]), before);
   assert.equal(await redis(["ZCARD", keys[3]]), "0");
   await redis(["DEL", keys[6]]);
+  await redis(["HSET", keys[8], "group--g2", "invalid"]);
+  assert.equal(await evalLua(script, keys, args), "-1");
+  assert.equal(await redis(["GET", key]), before);
+  assert.equal(await redis(["ZCARD", keys[3]]), "0");
+  await redis(["DEL", keys[8]]);
   assert.equal(await evalLua(script, keys, args), "1");
   assert.equal(await redis(["GET", key]), after);
   assert.equal(await redis(["GET", dedupe]), announcement);
   for (const index of [3,4,6,7]) assert.equal(await redis(["ZCARD", keys[index]]), "1");
   assert.equal(await evalLua(script, keys, args), "0");
   assert.equal(await evalLua(script, keys, [after, after, args[2], announcement]), "2");
+  for (const id of ["g1","g2"]) assert.equal(await redis(["HGET", keys[8], "group--"+id]), "1");
   for (const index of [3,4,6,7]) assert.equal(await redis(["ZCARD", keys[index]]), "1");
 });
 
