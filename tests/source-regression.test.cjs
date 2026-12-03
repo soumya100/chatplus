@@ -27,6 +27,7 @@ test("the API route inventory is complete and every route exports an HTTP handle
 test("protected API routes have an explicit authentication boundary", () => {
   const apiRoot = path.join(root, "src/app/api");
   const routes = walk(apiRoot).filter(file => /route\.(ts|js)$/.test(file));
+  const retiredRoutes = new Set(["totp/enroll", "totp/verify", "totp/disable", "totp/status", "login/primary", "login-otp", "login-otp/verify"].map(endpoint => `auth/${endpoint}/route.ts`));
   const publicProtocolRoutes = new Set([
     "auth/[...nextauth]/route.ts",
     "auth/register/route.ts",
@@ -41,6 +42,11 @@ test("protected API routes have an explicit authentication boundary", () => {
     const relative = path.relative(apiRoot, file).replaceAll(path.sep, "/");
     if (publicProtocolRoutes.has(relative)) continue;
     const source = fs.readFileSync(file, "utf8");
+    if (retiredRoutes.has(relative)) {
+      assert.match(source, /status: 410/);
+      assert.doesNotMatch(source, /db\.|fetchRedis|bcrypt|signIn\(/);
+      continue;
+    }
     assert.match(
       source,
       /getServerSession|getToken|CRON_SECRET|Authorization|authorization|authOptions/,
@@ -647,12 +653,13 @@ test("TOTP enrollment encrypts secrets and issues one-time recovery code hashes"
   assert.match(totp, /consume-chatplus-recovery-code-v1/);
   assert.match(route, /hasRecentAuthentication/);
   assert.match(route, /enable-chatplus-totp-atomically-v1/);
-  assert.match(route, /disable-chatplus-totp-atomically-v1/);
+  assert.match(route, /verifyUserSecondFactor\(user.id, user, code, undefined, true\)/);
+  assert.match(totp, /user.auth.sessionVersion = version \+ 1/);
   assert.match(route, /verifyUserSecondFactor/);
   assert.match(route, /recoveryCodes\.map\(hashRecoveryCode\)/);
   assert.match(route, /String\(matchedCounter\)/);
   assert.match(route, /user\.security\.lastTotpCounter = tonumber\(ARGV\[3\]\)/);
-  assert.match(route, /user\.security\.totpSecretEncrypted = nil/);
+  assert.match(totp, /user\.security\.totpSecretEncrypted = nil/);
   const statusHandler = route.slice(route.indexOf("export async function GET"), route.indexOf("export async function POST"));
   assert.doesNotMatch(statusHandler, /totpSecretEncrypted:/);
 });
@@ -665,6 +672,8 @@ test("MFA-pending JWTs cannot access application APIs or dashboard pages", () =>
   assert.match(auth, /trigger === "update"/);
   assert.match(auth, /verifyUserSecondFactor/);
   assert.match(middleware, /if \(isMfaPending\)/);
+  assert.match(middleware, /pendingProtocol.has\(pathname\)/);
+  assert.doesNotMatch(middleware, /if \(pathname.startsWith\("\/api\/auth\/"\)\) return NextResponse.next/);
   assert.match(middleware, /Complete two-step verification to continue/);
   assert.match(middleware, /"\/api\/:path\*"/);
   assert.match(dashboardLayout, /session\?\.user\?\.id/);
