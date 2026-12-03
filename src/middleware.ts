@@ -7,9 +7,9 @@ export default withAuth(
     const pathname = req.nextUrl.pathname
     const token = await getToken({ req })
     const isAuthPage = pathname.startsWith("/login") || pathname.startsWith("/signup")
-    const isAuthenticated = Boolean(token?.id && typeof token.id === "string")
+    const isAuthenticated = Boolean(token?.id && typeof token.id === "string" && !token.mfaPending)
     const isMfaPending = Boolean(token?.mfaPending)
-    const sensitiveRoutes = ["/dashboard"]
+    const sensitiveRoutes = ["/dashboard", "/settings"]
     const isAccessingSensitiveRoute = sensitiveRoutes.some((route) => pathname.startsWith(route))
 
     // A restricted MFA-pending JWT is not an authenticated application session.
@@ -18,7 +18,8 @@ export default withAuth(
     // the presence of a session object.
     if (isMfaPending) {
       if (pathname.startsWith("/api/")) {
-        if (pathname.startsWith("/api/auth/")) return NextResponse.next()
+        const pendingProtocol = new Set(["/api/auth/session", "/api/auth/csrf", "/api/auth/signout", "/api/auth/providers"])
+        if (pendingProtocol.has(pathname)) return NextResponse.next()
         return NextResponse.json({ message: "Complete two-step verification to continue." }, { status: 401 })
       }
       if (isAuthPage) return NextResponse.next()
@@ -52,5 +53,5 @@ export default withAuth(
 )
 
 export const config = {
-  matcher: ["/", "/login", "/signup", "/dashboard/:path*", "/api/:path*"],
+  matcher: ["/", "/login", "/signup", "/dashboard/:path*", "/settings/:path*", "/api/:path*"],
 }
