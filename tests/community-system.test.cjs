@@ -369,3 +369,23 @@ test("Redis harness score deletion follows inclusive, exclusive and infinite bou
   assert.equal(await h.db.zremrangebyscore("qa:score-range",10,"+inf"),2);
   assert.deepEqual(await h.db.zrange("qa:score-range",0,-1),["0"]);
 });
+
+test("community notifications: full page uses one authorization pipeline and removes all muted alerts", async () => {
+  h.reset({group:{communityId:"c1",memberIds:["owner","member"]}});
+  h.seedKv("community:c1",{id:"c1",memberIds:["owner","member"]});
+  for(let i=0;i<50;i++) seedNotification("owner",{id:"page-"+i});
+  const original=h.db.pipeline;
+  let pipelines=0;
+  h.db.pipeline=function(...args){pipelines++;return original.apply(this,args);};
+  try {
+    const result=await status(await notificationInbox.GET());
+    assert.equal(result.status,200);
+    assert.equal(result.data.notifications.length,50);
+    assert.equal(pipelines,1);
+    h.seedKv("user:owner:group-preferences:g1",{notifications:"muted"});
+    const muted=await status(await notificationInbox.GET());
+    assert.equal(muted.status,200);
+    assert.equal(muted.data.notifications.length,0);
+    assert.equal(h.getZset("user:owner:community-notifications").length,0);
+  } finally {h.db.pipeline=original;}
+});
