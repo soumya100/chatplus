@@ -120,6 +120,26 @@ const ChatList: FC<ChatListProps> = ({ friends, sessionId, initialUnreadCounts =
       })
     }
 
+    let groupRefreshSequence = 0
+    let groupSubscriptionDisposed = false
+    const groupUpdatedHandler = (updated: Group | { id: string; refresh: true }) => {
+      if ("refresh" in updated) {
+        const sequence = ++groupRefreshSequence
+        void axios.get<Group[]>("/api/group/list").then(({ data }) => {
+          if (groupSubscriptionDisposed || sequence !== groupRefreshSequence) return
+          const group = data.find(item => item.id === updated.id)
+          if (group) setGroups(prev => prev.map(item => item.id === group.id ? group : item))
+        }).catch(error => console.error("Failed to refresh group:", error))
+      } else {
+        groupRefreshSequence++
+        setGroups(prev => prev.map(item => item.id === updated.id ? updated : item))
+      }
+    }
+    const groupRemovedHandler = ({ groupId }: { groupId: string }) => {
+      groupRefreshSequence++
+      setGroups(prev => prev.filter(item => item.id !== groupId))
+    }
+
     const chatHandler = (message: ExtendedMessage) => {
       const isGroup = message.receiverId?.startsWith('group--')
       const chatId = isGroup ? message.receiverId : chatHrefConstructor(sessionId, message.senderId)
@@ -179,6 +199,8 @@ const ChatList: FC<ChatListProps> = ({ friends, sessionId, initialUnreadCounts =
     pusherClient.bind('new_message', chatHandler)
     pusherClient.bind('new_friend', newFriendHandler)
     pusherClient.bind('new_group', newGroupHandler)
+    pusherClient.bind('group_updated', groupUpdatedHandler)
+    pusherClient.bind('group_removed', groupRemovedHandler)
 
     // 2. Global presence channel for active status
     const presenceChannelKey = toPusherKey('presence-online-users')
@@ -213,7 +235,10 @@ const ChatList: FC<ChatListProps> = ({ friends, sessionId, initialUnreadCounts =
       pusherClient.unsubscribe(presenceChannelKey)
       pusherClient.unbind('new_message', chatHandler)
       pusherClient.unbind('new_friend', newFriendHandler)
+      groupSubscriptionDisposed = true
       pusherClient.unbind('new_group', newGroupHandler)
+      pusherClient.unbind('group_updated', groupUpdatedHandler)
+      pusherClient.unbind('group_removed', groupRemovedHandler)
     }
   }, [pathName, sessionId, router])
 
