@@ -21,7 +21,9 @@ export async function GET() {
     const quota = await rateLimit(userId, "community-notification-read", { limit: 60, windowSeconds: 60 })
     if (!quota.success) return response({ message: "Too many requests" }, 429)
     const key = `user:${userId}:community-notifications`
+    await db.zremrangebyscore(key, "-inf", Date.now() - 30 * 86400000)
     const rows = await db.zrange(key, 0, 49) as unknown[]
+    const communityMembership = new Map<string, boolean>()
     const notifications = []
     for (const row of rows) {
       const receipt = typeof row === "string" ? row : JSON.stringify(row)
@@ -34,6 +36,17 @@ export async function GET() {
       const raw = await db.get(`group:${groupId}`)
       const group = raw ? (typeof raw === "string" ? JSON.parse(raw) : raw) as Group : null
       if (!group || group.communityId !== message.communityId || !group.memberIds.includes(userId)) {
+        await db.zrem(key, receipt)
+        continue
+      }
+      let belongs = communityMembership.get(message.communityId)
+      if (belongs === undefined) {
+        const communityRaw = await db.get(`community:${message.communityId}`)
+        const community = communityRaw ? (typeof communityRaw === "string" ? JSON.parse(communityRaw) : communityRaw) as { memberIds?: string[] } : null
+        belongs = Boolean(community?.memberIds?.includes(userId))
+        communityMembership.set(message.communityId, belongs)
+      }
+      if (!belongs) {
         await db.zrem(key, receipt)
         continue
       }
