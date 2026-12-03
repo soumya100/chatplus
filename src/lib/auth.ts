@@ -149,6 +149,7 @@ export const authOptions: NextAuthOptions = {
                 token.mfaUserId = mfaPending ? user.id : undefined
                 token.mfaChallengeIssuedAt = mfaPending ? Date.now() : undefined
                 token.authenticatedAt = Date.now()
+                token.authVersion = Number(persisted.auth?.sessionVersion || 0)
                 token.email = user.email
                 token.name = user.name
                 token.picture = user.image
@@ -170,6 +171,7 @@ export const authOptions: NextAuthOptions = {
                         const raw = await db.get(`user:${pendingUserId}`) as string | (User & Record<string, any>) | null
                         const pendingUser = (typeof raw === "string" ? JSON.parse(raw) : raw) as (User & Record<string, any>) | null
                         if (pendingUser && pendingUser.id === pendingUserId && !pendingUser.suspendedAt && !pendingUser.auth?.totp?.enabled &&
+                            Number(token.authVersion || 0) === Number(pendingUser.auth?.sessionVersion || 0) &&
                             !(pendingUser.passwordChangedAt && Number(token.mfaChallengeIssuedAt || 0) < Number(pendingUser.passwordChangedAt)) &&
                             await verifyUserSecondFactor(pendingUserId, pendingUser, String((session as any).mfaCode))) {
                             token.id = pendingUserId
@@ -198,6 +200,7 @@ export const authOptions: NextAuthOptions = {
             }
 
             const dbUser = (typeof dbUserResult === "string" ? JSON.parse(dbUserResult) : dbUserResult) as User & { passwordChangedAt?: number }
+            if (Number(token.authVersion || 0) !== Number(dbUser.auth?.sessionVersion || 0)) return { ...token, id: "", exp: 0 }
             if (dbUser.auth?.totp?.enabled || (dbUser as any)?.suspendedAt) return { ...token, id: "", exp: 0 }
             if (dbUser.passwordChangedAt && (!token.iat || Number(token.iat) * 1000 < Number(dbUser.passwordChangedAt))) return { ...token, id: "", exp: 0 }
             if (!dbUser?.id || dbUser.id !== token.id) {
