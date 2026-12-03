@@ -21,7 +21,7 @@ const Dashboard: FC<DashboardProps> = ({ friendsWithLastMsg, userId }) => {
         <h1 className='font-bold text-4xl text-slate-800 dark:text-slate-100 tracking-tight'>
           Recent Chats
         </h1>
-        <Link href='/settings/security' className='inline-flex items-center gap-2 rounded-xl border border-slate-200 dark:border-slate-700 px-4 py-2 text-sm font-medium text-slate-700 dark:text-slate-200 hover:border-indigo-400 hover:text-indigo-600 dark:hover:text-indigo-300 transition'>
+        <Link href='/dashboard/security' className='inline-flex items-center gap-2 rounded-xl border border-slate-200 dark:border-slate-700 px-4 py-2 text-sm font-medium text-slate-700 dark:text-slate-200 hover:border-indigo-400 hover:text-indigo-600 dark:hover:text-indigo-300 transition'>
           Security &amp; Login
         </Link>
       </div>
