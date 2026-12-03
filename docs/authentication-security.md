@@ -35,15 +35,24 @@ The enrollment screen uses manual secret entry in this phase; it does not send t
 
 - Email/password and email OTP are primary sign-in methods.
 - If two-step verification is enabled, NextAuth issues a restricted MFA-pending JWT rather than an application session.
-- The user must submit a valid TOTP or unused recovery code to complete the session. TOTP time steps are consumed atomically so a successfully used code cannot be replayed.
-- Middleware blocks application API routes and dashboard pages while MFA is pending. Authentication-namespace endpoints remain reachable; user-protected TOTP settings endpoints still require a fully authenticated session.
+- The user must submit a valid TOTP or unused recovery code to complete the session. TOTP time steps or recovery hashes and the five-minute server-side login challenge are consumed in one Redis transaction.
+- Middleware blocks application API routes and dashboard pages while MFA is pending. Only the explicit NextAuth session, csrf, signout and providers endpoints remain reachable while MFA is pending.
 - Recovery codes are stored as SHA-256 hashes and consumed atomically.
 - TOTP secrets are encrypted with AES-256-GCM.
 
 ## Operational notes
 
 - The authenticator encryption key must be configured before enabling TOTP for real users. Keep it stable for as long as encrypted TOTP secrets exist.
-- Security-setting changes require a session authenticated within the previous 10 minutes. Existing active sessions remain active after enabling 2FA; subsequent sign-ins require the second factor.
+- Security-setting changes require a session authenticated within the previous 10 minutes. Enabling or disabling MFA increments the account session version; previous JWTs are rejected by the server-side JWT callback.
 - Disabling TOTP requires a current authenticator code or an unused recovery code.
 - Existing sessions created before the MFA implementation do not contain the new authentication timestamp; users should sign out and sign in again before changing security settings.
 - Passkeys, magic links, trusted devices, login history, and QR rendering are not part of this phase.
+
+## Legacy migration and deployment gate
+
+- Preserve the original `AUTH_ENCRYPTION_KEY`, `CHATPLUS_TOTP_ENCRYPTION_KEY` and `NEXTAUTH_SECRET` for existing records. Legacy recovery hashes depend on the original NextAuth secret.
+- Legacy MFA migration is attempted after primary authentication; conflicting records or failed decryption deny login. Migration conservatively blocks the current TOTP drift window.
+- Retired authentication endpoints return HTTP 410. The canonical settings endpoint is `/api/auth/totp` and email sign-in uses `/api/auth/email-login`.
+- Use isolated staging Redis data and a distinct namespace; never run disposable Redis integration tests on shared data.
+- Validate migration, session revocation, concurrent factor consumption and recovery-code handling before production rollout. These checks are release gates, not claims of completed validation.
+- Do not remove the legacy key until migration completeness and rollback requirements are verified.
