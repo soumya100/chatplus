@@ -641,3 +641,38 @@ test("Redis Lua integration: email OTP attempts and single-use consumption are a
   assert.equal(await evalLua(script, [key], [token, validHash, String(now)]), "0");
   assert.equal(await redis(["EXISTS", key]), "0", "expired challenges are removed");
 });
+
+test("Redis Lua integration: community poll and event fanout share votes and fail closed on unlink", { skip: !enabled }, async () => {
+  const script = lua("src/app/api/community/[communityId]/features/route.ts", "atomicFeatureUpdate");
+  await redis(["FLUSHDB"]);
+  const community = JSON.stringify({id:"c1",groupIds:["g1","g2"],memberIds:["owner","member"]});
+  const keys = ["community:c1:features","community:c1"];
+  await redis(["SET",keys[1],community]);
+  const deliveries = ["g1","g2"].map(id => {
+    const expected = JSON.stringify({id,communityId:"c1"});
+    const message = JSON.stringify({id:"m-"+id,featureId:"poll1",communityId:"c1",timestamp:100});
+    keys.push("group:"+id,"chat:group--"+id+":messages","chat:group--"+id+":delivery:outbox");
+    return {expected,timestamp:100,message,outbox:JSON.stringify({event:"incoming-message",payload:JSON.parse(message)})};
+  });
+  await redis(["SET",keys[2],deliveries[0].expected]);
+  await redis(["SET",keys[5],JSON.stringify({id:"g2",communityId:"other"})]);
+  const poll = {id:"poll1",question:"Choose?",multiple:false,options:[{id:"a",label:"A",votes:[]},{id:"b",label:"B",votes:[]}]};
+  const create = () => evalLua(script,keys,["owner","createPoll",JSON.stringify(poll),JSON.stringify(deliveries),community]).then(JSON.parse);
+  assert.equal((await create()).error,"Community changed");
+  assert.equal(await redis(["EXISTS",keys[0]]),"0");
+  await redis(["SET",keys[5],deliveries[1].expected]);
+  assert.equal((await create()).result.id,"poll1");
+  for (const i of [3,4,6,7]) assert.equal(await redis(["ZCARD",keys[i]]),"1");
+  const update = (user,action,payload) => evalLua(script,keys.slice(0,2),[user,action,JSON.stringify(payload),"[]",community]).then(JSON.parse);
+  await update("member","votePoll",{pollId:"poll1",optionIds:["a"]});
+  const changed = await update("member","votePoll",{pollId:"poll1",optionIds:["b"]});
+  assert.deepEqual(changed.result.options.map(o=>o.votes),[[],["member"]]);
+  assert.equal((await update("member","votePoll",{pollId:"poll1",optionIds:["invalid"]})).error,"Invalid poll selection");
+  const event = {id:"event1",title:"Planning",startsAt:Date.now()+60000,timeOptions:[],responses:{going:[],maybe:[],"not-going":[]}};
+  await update("owner","createEvent",event);
+  await update("member","respondEvent",{eventId:"event1",response:"going"});
+  const attendance = await update("member","respondEvent",{eventId:"event1",response:"maybe"});
+  assert.deepEqual(attendance.result.responses,{going:[],maybe:["member"],"not-going":[]});
+  await redis(["SET",keys[1],JSON.stringify({id:"c1",memberIds:["owner"]})]);
+  assert.equal((await update("member","votePoll",{pollId:"poll1",optionIds:["a"]})).error,"Community changed");
+});
