@@ -1,6 +1,7 @@
 const assert = require("node:assert/strict");
 
-const baseUrl = (process.env.CHATAPP_STAGING_URL || "").replace(/\/$/, "");
+const { validateStagingOrigin, protectionHeaders, assertCredentialsOrigin } = require("./staging-target.cjs");
+const baseUrl = validateStagingOrigin();
 const groupId = process.env.CHATAPP_TEST_GROUP_ID;
 const communityId = process.env.CHATAPP_TEST_COMMUNITY_ID;
 const soakSeconds = Math.min(Math.max(Number(process.env.CHATAPP_SOAK_SECONDS || 180), 30), 600);
@@ -31,6 +32,7 @@ async function request(account, path, options = {}) {
     ...options,
     redirect: "manual",
     headers: {
+      ...protectionHeaders(),
       ...(options.headers || {}),
       ...(account.jar.size ? { cookie: cookieHeader(account.jar) } : {}),
     },
@@ -41,6 +43,7 @@ async function request(account, path, options = {}) {
 
 async function login(label, email, password) {
   const account = { label, jar: new Map(), id: "" };
+  await assertCredentialsOrigin(baseUrl, await request(account, "/api/auth/providers"));
   const csrfResponse = await request(account, "/api/auth/csrf");
   assert.equal(csrfResponse.status, 200, `${label}: CSRF endpoint must respond`);
   const { csrfToken } = await csrfResponse.json();
@@ -63,7 +66,7 @@ async function login(label, email, password) {
   const sessionResponse = await request(account, "/api/auth/session");
   assert.equal(sessionResponse.status, 200, `${label}: session endpoint must respond`);
   const session = await sessionResponse.json();
-  assert.ok(session?.user?.id, `${label}: credentials sign-in did not establish a session`);
+  assert.ok(session?.user?.id && !session.user.mfaPending, `${label}: credentials sign-in did not establish a session`);
   account.id = session.user.id;
   console.log(`Authenticated ${label} test account.`);
   return account;
