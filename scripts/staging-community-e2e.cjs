@@ -3,7 +3,8 @@ const { randomUUID } = require("node:crypto");
 const { chromium } = require("playwright");
 const base = (process.env.CHATAPP_STAGING_URL || "").replace(/\/$/,"");
 const communityId = process.env.CHATAPP_TEST_COMMUNITY_ID;
-const groupIds = [process.env.CHATAPP_TEST_GROUP_ID,process.env.CHATAPP_TEST_SECOND_GROUP_ID];
+const firstGroupId = process.env.CHATAPP_TEST_GROUP_ID;
+const configuredSecondGroupId = process.env.CHATAPP_TEST_SECOND_GROUP_ID;
 const required = key => { assert.ok(process.env[key], "Missing staging setting: "+key); return process.env[key]; };
 const requestId = () => "v1-"+Date.now()+"-"+randomUUID();
 const api = async (page,path,expected=200,data) => {
@@ -42,7 +43,8 @@ async function main() {
   assert.equal(new URL(base).protocol,"https:");
   assert.notEqual(new URL(base).hostname,"chatplus-delta.vercel.app");
   assert.ok(!/^(main|production)$/i.test(process.env.GITHUB_REF_NAME||""));
-  assert.ok(communityId && groupIds.every(Boolean) && groupIds[0]!==groupIds[1],"Configure two dedicated linked staging groups.");
+  assert.ok(communityId && firstGroupId,"Configure the dedicated staging community and first fixture group.");
+  assert.ok(!configuredSecondGroupId || firstGroupId !== configuredSecondGroupId,"Fixture groups must be distinct.");
   const browser = await chromium.launch({headless:true,args:["--no-sandbox"]});
   try {
     const admin = await login(browser,"ADMIN");
@@ -53,8 +55,21 @@ async function main() {
     const listing = await api(admin.page,"/api/community");
     const community = listing.communities.find(c=>c.id===communityId);
     assert.ok(community?.isAdmin,"Fixture admin must administer this community");
-    assert.deepEqual([...community.groupIds].sort(),[...groupIds].sort(),"Only the two dedicated fixture groups may receive test broadcasts");
     assert.ok(community.memberIds.includes(member.id) && !community.memberIds.includes(outsider.id));
+    assert.ok(community.groupIds.includes(firstGroupId),"The first fixture group must already be linked");
+    assert.ok(community.groupIds.length <= 2,"Refusing to broadcast to a community with unexpected extra groups");
+    const firstMembers = await api(admin.page,"/api/group/"+encodeURIComponent(firstGroupId)+"/members");
+    assert.ok(firstMembers.adminIds.includes(admin.id),"Fixture admin must administer the first group");
+    const allowedFixtureMembers = new Set([admin.id,member.id]);
+    assert.ok(community.memberIds.every(id=>allowedFixtureMembers.has(id)),"Refusing writes: staging community contains accounts outside the dedicated fixtures");
+    let secondGroupId = configuredSecondGroupId || community.groupIds.find(id=>id!==firstGroupId);
+    if (!secondGroupId) {
+      const created = await api(admin.page,"/api/community/"+encodeURIComponent(communityId)+"/groups",201,{name:"QA cross-group fixture",description:"Dedicated authenticated community regression group",memberIds:[member.id]});
+      secondGroupId = created.group.id;
+      community.groupIds = created.community.groupIds;
+    }
+    const groupIds = [firstGroupId,secondGroupId];
+    assert.deepEqual([...community.groupIds].sort(),[...groupIds].sort(),"Only the two dedicated fixture groups may receive test broadcasts");
     for (const groupId of groupIds) {
       for (const account of [admin,member]) {
         const groups = await api(account.page,"/api/group/list");
