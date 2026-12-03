@@ -228,34 +228,63 @@ test("authentication redirects reject malformed and cross-origin URLs safely", (
 });
 
 
-test("TOTP enrollment consumes its first counter and commits user/recovery state atomically", () => {
-  const verify = read("src/app/api/auth/totp/verify/route.ts");
-  assert.match(verify, /auth:totp:used:\$\{userId\}:\$\{counter\}/);
-  assert.match(verify, /COMPLETE_ENROLLMENT/);
-  assert.match(verify, /redis\.call\("SET", KEYS\[1\], "1", "NX", "EX", 90\)/);
-  assert.match(verify, /redis\.call\("SADD", KEYS\[2\], ARGV\[i\]\)/);
-  assert.match(verify, /redis\.call\("SET", KEYS\[3\], ARGV\[#ARGV\]\)/);
-  assert.match(verify, /redis\.call\("DEL", KEYS\[4\]\)/);
-  assert.doesNotMatch(verify, /pipeline\(\)/);
+test("canonical enrollment consumes its first counter and commits security state atomically", () => {
+  const route = read("src/app/api/auth/totp/route.ts");
+  assert.match(route, /enableTotpScript/);
+  assert.match(route, /user.security.lastTotpCounter = tonumber\(ARGV\[3\]\)/);
+  assert.match(route, /user.security.recoveryCodeHashes = cjson.decode\(ARGV\[4\]\)/);
+  assert.match(route, /redis.call\("SET", KEYS\[2\], cjson.encode\(user\)\)/);
+  assert.match(route, /redis.call\("DEL", KEYS\[1\]\)/);
+  assert.match(route, /version ~= tonumber\(ARGV\[6\]\)/);
+  assert.doesNotMatch(route, /pipeline\(\)/);
 });
 
-test("TOTP can be disabled with a password and a single-use recovery code", () => {
-  const disable = read("src/app/api/auth/totp/disable/route.ts");
-  assert.match(disable, /mode = "recovery"/);
-  assert.match(disable, /SREM/);
-  assert.match(disable, /DISABLE_TOTP/);
-  assert.match(disable, /bcrypt\.compare\(password, user\.password\)/);
-  const settings = read("src/components/security/AuthenticatorSettings.tsx");
-  assert.match(settings, /Authenticator or recovery code/);
-  assert.match(settings, /XXXX-XXXX-XXXX-XXXX/);
+test("MFA disabling requires recent authentication and atomically consumes a valid factor", () => {
+  const route = read("src/app/api/auth/totp/route.ts");
+  const factor = read("src/lib/totp.ts");
+  assert.match(route, /!hasRecentAuthentication\(session\)/);
+  assert.match(route, /verifyUserSecondFactor\(user.id, user, code, undefined, true\)/);
+  assert.match(factor, /table.remove\(hashes, index\)/);
+  assert.match(factor, /user.security.legacyRecoveryCodeHashes = nil/);
+  assert.match(factor, /user.security.twoFactorEnabled = nil/);
+  assert.match(factor, /user.auth.sessionVersion = version \+ 1/);
 });
 
-test("changing authenticator settings revokes JWTs minted under the previous security version", () => {
+test("changing authenticator settings revokes previous security versions", () => {
   const auth = read("src/lib/auth.ts");
-  const verify = read("src/app/api/auth/totp/verify/route.ts");
-  const disable = read("src/app/api/auth/totp/disable/route.ts");
-  assert.match(auth, /token\.authVersion = Number\(persisted\?\.auth\?\.sessionVersion/);
+  const route = read("src/app/api/auth/totp/route.ts");
+  const factor = read("src/lib/totp.ts");
+  assert.match(auth, /token\.authVersion = Number\(persisted\.auth\?\.sessionVersion/);
   assert.match(auth, /Number\(token\.authVersion \|\| 0\) !== Number\(dbUser\.auth\?\.sessionVersion \|\| 0\)/);
-  assert.match(verify, /sessionVersion: Number\(user\.auth\?\.sessionVersion \|\| 0\) \+ 1/);
-  assert.match(disable, /sessionVersion: Number\(user\.auth\?\.sessionVersion \|\| 0\) \+ 1/);
+  assert.match(route, /user.auth.sessionVersion = \(tonumber\(user.auth.sessionVersion\) or 0\) \+ 1/);
+  assert.match(factor, /user.auth.sessionVersion = version \+ 1/);
+});
+
+test("retired authentication endpoints cannot mutate security state", () => {
+  for (const endpoint of ["totp/enroll", "totp/verify", "totp/disable", "totp/status", "login/primary", "login-otp", "login-otp/verify"]) {
+    const source = read("src/app/api/auth/" + endpoint + "/route.ts");
+    assert.match(source, /status: 410/);
+    assert.doesNotMatch(source, /db\.|fetchRedis|bcrypt|signIn\(/);
+  }
+});
+
+test("MFA challenge and factor are consumed together", () => {
+  const auth = read("src/lib/auth.ts");
+  const factor = read("src/lib/totp.ts");
+  assert.match(auth, /randomBytes\(32\)/);
+  assert.match(auth, /ex: 300/);
+  assert.match(auth, /mfaCode\), challengeId\)/);
+  assert.match(factor, /redis.call\("GET", KEYS\[2\]\) ~= ARGV\[4\]/);
+  assert.match(factor, /redis.call\("DEL", KEYS\[2\]\)/);
+});
+
+test("legacy MFA migration preserves recovery hashes and rejects conflicting enrollment", () => {
+  const migration = read("src/lib/migrate-legacy-mfa.ts");
+  const auth = read("src/lib/auth.ts");
+  assert.match(migration, /decryptLegacy\(legacy.encryptedSecret\)/);
+  assert.match(migration, /encryptTotpSecret\(secret\)/);
+  assert.match(migration, /redis.call\("SMEMBERS", KEYS\[2\]\)/);
+  assert.match(migration, /user.security.legacyRecoveryCodeHashes = hashes/);
+  assert.match(migration, /user.security.twoFactorEnabled then return -1/);
+  assert.match(auth, /await migrateLegacyMfa\(user.id, persisted\)/);
 });
