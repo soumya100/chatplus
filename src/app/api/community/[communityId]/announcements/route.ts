@@ -7,6 +7,7 @@ import { rateLimit } from "@/lib/ratelimit"
 import { nanoid } from "nanoid"
 import { validateCommunityRequestId } from "@/lib/community-request-id"
 import { z } from "zod"
+import { del } from "@vercel/blob"
 import { attachmentKey, decryptCommunityAttachment, isCommunityEncryptedBlobUrl, MAX_COMMUNITY_ATTACHMENT_BYTES, storeCommunityAttachment, validateCommunityAttachment, type StoredCommunityAttachment } from "@/lib/community-attachment"
 
 export const dynamic = "force-dynamic"
@@ -170,6 +171,7 @@ export async function POST(req: Request, { params }: { params: Promise<{ communi
         storedAttachment = await storeCommunityAttachment(communityId, announcement.attachment.id, fileBytes, metadata)
         await db.zadd("media:orphans", { score: Date.now(), member: storedAttachment.blobUrl })
       } catch {
+        if (storedAttachment) await del(storedAttachment.blobUrl).catch(() => { console.warn("[community-attachment] failed to clean unregistered encrypted object") })
         return Response.json({ message: "Encrypted attachment storage unavailable" }, { status: 503 })
       }
     }
@@ -187,7 +189,7 @@ export async function POST(req: Request, { params }: { params: Promise<{ communi
       const message = { id: nanoid(), senderId: "system", receiverId: chatId, senderName: community.name || "Community", text: announcement.text, timestamp: announcement.createdAt, communityId, communityAnnouncementId: announcement.id, ...(announcement.attachment ? { mediaType: "file", mediaUrl: `/api/community/${encodeURIComponent(communityId)}/announcements?attachment=${encodeURIComponent(announcement.attachment.id)}`, fileName: announcement.attachment.fileName, fileSize: announcement.attachment.fileSize } : {}) }
       const outbox = JSON.stringify({ event: "incoming-message", payload: message })
       keys.push(`group:${groupId}`, `chat:${chatId}:messages`, `chat:${chatId}:delivery:outbox`)
-      deliveries.push({ chatId, expected: typeof groupRaw === "string" ? groupRaw : JSON.stringify(groupRaw), timestamp: announcement.createdAt, message: JSON.stringify(message), outbox, recipients: Array.from(new Set(group.memberIds || [])).filter(id => id !== userId), unreadKeys: [], notificationKeys: [], notification: JSON.stringify({ ...message, senderName: `${community.name || "Community"} (${group.name || "Group"})` }) })
+      deliveries.push({ chatId, expected: typeof groupRaw === "string" ? groupRaw : JSON.stringify(groupRaw), timestamp: announcement.createdAt, message: JSON.stringify(message), outbox, recipients: Array.from(new Set(group.memberIds || [])).filter(id => id !== userId), unreadKeys: [], notificationKeys: [], notification: JSON.stringify({ ...message, text: message.text || (announcement.attachment ? `Attachment: ${announcement.attachment.fileName}` : ""), senderName: `${community.name || "Community"} (${group.name || "Group"})` }) })
     }
     const unreadIndexes = new Map<string, number>()
     const notificationIndexes = new Map<string, number>()
