@@ -5,7 +5,7 @@ import { useFieldArray, useForm } from "react-hook-form"
 import { zodResolver } from "@hookform/resolvers/zod"
 import { z } from "zod"
 import axios from "axios"
-import { nanoid } from "nanoid"
+import { reserveCommunityRequest, completeCommunityRequest } from "@/lib/community-pending-request"
 import toast from "react-hot-toast"
 import { Dialog } from "@headlessui/react"
 import { CalendarDays, Check, Loader2, Megaphone, X, Users, ChevronLeft, ChevronRight } from "lucide-react"
@@ -13,13 +13,13 @@ import { pusherClient } from "@/lib/pusher"
 import { toPusherKey } from "@/lib/utils"
 import DateTimePicker from "@/components/Chat/DateTimePicker"
 
-interface Props { isOpen: boolean; onClose: () => void; groupId: string; isAdmin: boolean; communityId?: string }
+interface Props { isOpen: boolean; onClose: () => void; groupId: string; isAdmin: boolean; communityId?: string; sessionId?: string }
 const pollSchema = z.object({ question: z.string().trim().min(3, "Enter a question with at least 3 characters").max(240), options: z.array(z.object({ value: z.string().trim().min(1, "Enter an option").max(100) })).min(2, "Add at least two options").max(10), multiple: z.boolean() })
 const eventSchema = z.object({ title: z.string().trim().min(3, "Event title must be at least 3 characters").max(120), description: z.string().max(1000), startsAt: z.string().min(1, "Choose an event date and start time"), timeOptions: z.array(z.object({ value: z.string() })).max(6).refine(values => values.filter(option => option.value.trim()).length !== 1, "Add at least two alternative times, or clear the alternatives to use a fixed time") })
 type PollFormValues = z.infer<typeof pollSchema>
 type FeatureData = { polls: any[]; events: any[]; announcements: any[] }
 
-const GroupFeaturesPanel: FC<Props> = ({ isOpen, onClose, groupId, isAdmin, communityId }) => {
+const GroupFeaturesPanel: FC<Props> = ({ isOpen, onClose, groupId, isAdmin, communityId, sessionId }) => {
   const [features, setFeatures] = useState<FeatureData>({ polls: [], events: [], announcements: [] })
   const [loading, setLoading] = useState(false)
   const pollForm = useForm<PollFormValues>({ resolver: zodResolver(pollSchema), defaultValues: { question: "", options: [{ value: "" }, { value: "" }], multiple: false } })
@@ -32,7 +32,6 @@ const GroupFeaturesPanel: FC<Props> = ({ isOpen, onClose, groupId, isAdmin, comm
   const [calendarMonth, setCalendarMonth] = useState(() => new Date())
   const [selectedCalendarDay, setSelectedCalendarDay] = useState<Date | null>(null)
   const [busy, setBusy] = useState(false)
-  const creationRequests = useRef(new Map<string, string>())
   const actionInFlight = useRef(false)
   const [pollSelections, setPollSelections] = useState<Record<string, string[]>>({})
 
@@ -51,12 +50,17 @@ const GroupFeaturesPanel: FC<Props> = ({ isOpen, onClose, groupId, isAdmin, comm
     if (actionInFlight.current) return false
     actionInFlight.current = true
     const creation = Boolean(communityId && ["createPoll", "createEvent"].includes(payload.action))
-    const signature = JSON.stringify([endpoint, payload])
-    if (creation && !creationRequests.current.has(signature)) creationRequests.current.set(signature, nanoid())
-    const request = creation ? { ...payload, requestId: creationRequests.current.get(signature) } : payload
     setBusy(true)
-    try { await axios.post(endpoint, request); if (creation) creationRequests.current.delete(signature); await load(false); toast.success(communityId ? "Community updated" : "Group updated"); return true }
-    catch (error: any) { toast.error(error?.response?.data?.message || "Action failed"); return false }
+    try {
+      if (creation && !sessionId) throw new Error("Your session is unavailable. Sign in again before publishing.")
+      const pending = creation ? await reserveCommunityRequest(JSON.stringify([sessionId, endpoint]), payload) : null
+      await axios.post(endpoint, pending ? { ...payload, requestId: pending.requestId } : payload)
+      if (pending) await completeCommunityRequest(pending).catch(() => { toast.error("Published, but the local retry record could not be cleared.") })
+      await load(false)
+      toast.success(communityId ? "Community updated" : "Group updated")
+      return true
+    }
+    catch (error: any) { toast.error(error?.response?.data?.message || error?.message || "Action failed"); return false }
     finally { actionInFlight.current = false; setBusy(false) }
   }
 
