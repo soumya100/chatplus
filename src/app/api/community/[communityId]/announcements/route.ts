@@ -80,7 +80,7 @@ export async function POST(req: Request, { params }: { params: Promise<{ communi
   if (!parsed.success) return Response.json({ message: "Announcement must contain 1–2000 characters" }, { status: 400 })
 
   const requestId = parsed.data.requestId || `v1-${Date.now()}-${nanoid()}`
-  const validity = validateCommunityRequestId(requestId)
+  const validity = parsed.data.requestId ? validateCommunityRequestId(requestId) : "valid"
   if (validity !== "valid") return Response.json({ message: validity === "expired" ? "Request expired; check community history before resubmitting" : "Invalid request ID" }, { status: validity === "expired" ? 409 : 400 })
   const dedupeKey = `community:${communityId}:broadcast:${userId}:${requestId}`
   const quota = await rateLimit(userId, "community-broadcast", { limit: 10, windowSeconds: 60 })
