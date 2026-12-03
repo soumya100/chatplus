@@ -292,8 +292,11 @@ const db = {
   async get(key) {
     return readRaw(key);
   },
-  async set(key, value) {
+  async set(key, value, options = {}) {
+    if (options.nx && keyExists(key)) return null;
+    if (options.xx && !keyExists(key)) return null;
     writeRaw(key, value);
+    if (options.ex !== undefined) applyExpire(key, Number(options.ex));
     return "OK";
   },
   async del(key) {
@@ -373,6 +376,11 @@ const db = {
   async zrange(key, start, end, options) { return zrange(key, start, end, options); },
   async eval(script, keys, args) {
     if (scriptRaceHook) scriptRaceHook(script, keys, args);
+    if (script.includes("community-attachment-lease-release-v1")) {
+      if (readRaw(keys[0]) !== args[0]) return 0;
+      deleteRaw(keys[0]);
+      return 1;
+    }
     if (script.includes("create-community-group-cas-v1")) {
       if (forcedConflicts > 0) { forcedConflicts -= 1; return 0; }
       const current = readRaw(keys[0]);
