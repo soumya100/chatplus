@@ -67,8 +67,9 @@ async function main() {
     const question = marker+" shared poll?";
     await openPollComposer(admin.page,community.name,question);
     let firstPayload, firstResult;
-    const firstSent = new Promise((resolve,reject)=>{
-      admin.page.route("**"+endpoint,async route=>{
+    let resolveFirst, rejectFirst;
+    const firstSent = new Promise((resolve,reject)=>{ resolveFirst=resolve; rejectFirst=reject; });
+    await admin.page.route("**"+endpoint,async route=>{
         if(route.request().method()!=="POST") return route.continue();
         try {
           firstPayload = route.request().postDataJSON();
@@ -77,9 +78,8 @@ async function main() {
           firstResult = await response.json();
           assert.ok(firstResult.result?.id);
           await route.abort("failed");
-          resolve();
-        } catch(error) { await route.abort().catch(()=>{}); reject(error); }
-      }).catch(reject);
+          resolveFirst();
+        } catch(error) { await route.abort().catch(()=>{}); rejectFirst(error); }
     });
     await admin.page.getByRole("button",{name:"Create poll",exact:true}).click();
     await Promise.race([firstSent,new Promise((_,reject)=>setTimeout(()=>reject(new Error("Lost-response test did not submit")),30000))]);
