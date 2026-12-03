@@ -18,6 +18,7 @@ async function login(browser, role) {
   await prepareBrowserContext(context, base);
   const page = await context.newPage();
   await page.goto(base+"/login",{waitUntil:"networkidle"});
+  assert.equal(new URL(page.url()).origin, base, "Refusing to enter credentials after a cross-origin redirect");
   await page.locator("#login-email").fill(required("CHATAPP_TEST_"+role+"_EMAIL"));
   await page.locator("#login-password").fill(required("CHATAPP_TEST_"+role+"_PASSWORD"));
   await page.getByRole("button",{name:"Sign In with Password",exact:true}).click();
