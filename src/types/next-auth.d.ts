@@ -1,22 +1,26 @@
-import type { Session, User } from 'next-auth'
-import type { JWT } from 'next-auth/jwt'
-
-
+import type { Session, User } from "next-auth"
+import type { JWT } from "next-auth/jwt"
 
 type UserId = string
 
-declare module 'next-auth/jwt' {
-    interface JWT {
-        id: UserId
-        isSuperAdmin: boolean
-    }
+declare module "next-auth/jwt" {
+  interface JWT {
+    id: UserId
+    isSuperAdmin: boolean
+    mfaPending?: boolean
+    mfaUserId?: string
+    mfaChallengeIssuedAt?: number
+    authenticatedAt?: number
+  }
 }
 
-declare module 'next-auth' {
-    interface Session {
-        user: User & {
-            id: UserId
-            isSuperAdmin: boolean
-        }
+declare module "next-auth" {
+  interface Session {
+    user: User & {
+      id: UserId
+      isSuperAdmin: boolean
+      mfaPending?: boolean
+      authenticatedAt?: number
     }
+  }
 }

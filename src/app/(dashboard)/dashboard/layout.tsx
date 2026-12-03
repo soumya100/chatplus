@@ -3,7 +3,7 @@ import { getFriendsByUserId } from '@/helpers/getFriendsByUserId';
 import { authOptions } from '@/lib/auth';
 import { db } from '@/lib/db';
 import { getServerSession } from 'next-auth';
-import { notFound } from 'next/navigation';
+import { redirect } from 'next/navigation';
 import { isSuperAdminEmail } from '@/lib/superadmin';
 import { ReactNode } from 'react';
 
@@ -13,7 +13,7 @@ interface LayoutProps {
 
 const Layout = async ({ children }: LayoutProps) => {
     const session = await getServerSession(authOptions)
-    if (!session) notFound()
+    if (!session?.user?.id) redirect(session?.user?.mfaPending ? '/login?mfa=1' : '/login')
 
     // Batch fetch incoming requests count, unread counts, and friends in parallel
     const [incomingRequests, initialUnreadCounts, friends] = await Promise.all([

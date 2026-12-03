@@ -1,4 +1,5 @@
 import { db } from "@/lib/db"
+import { toPublicUserProfile } from "@/lib/user-profile"
 
 export const getFriendsByUserId = async (userId: string): Promise<User[]> => {
     // 1. Get friend IDs set
@@ -19,10 +20,8 @@ export const getFriendsByUserId = async (userId: string): Promise<User[]> => {
     for (const raw of rawFriends) {
         if (!raw) continue
         try {
-            const user = (typeof raw === 'string' ? JSON.parse(raw) : raw) as User
-            if (user && user.id) {
-                friends.push(user)
-            }
+            const user = toPublicUserProfile(raw)
+            if (user) friends.push(user)
         } catch {
             // Skip corrupted user profile JSON
         }
