@@ -2,6 +2,7 @@
 
 import { FC, useState } from "react"
 import axios from "axios"
+import { Avatar } from "@/common"
 import toast from "react-hot-toast"
 import { Dialog } from "@headlessui/react"
 import Button from "@/common/Button"
@@ -57,12 +58,14 @@ const GroupSettingsModal: FC<Props> = ({ isOpen, onClose, group, sessionId, onGr
   const isAdmin = resolveAdminIds(group).includes(sessionId)
   const [activeTab, setActiveTab] = useState<SettingsTab>("general")
   const [name, setName] = useState(group.name)
+  const [image, setImage] = useState(group.image || "")
+  const [photoBusy, setPhotoBusy] = useState(false)
   const [description, setDescription] = useState(group.description || "")
   const [settings, setSettings] = useState<GroupSettings>({ ...defaults, ...group.settings })
   const [isSaving, setIsSaving] = useState(false)
   const [isLeaving, setIsLeaving] = useState(false)
   const updateSettings = (patch: Partial<GroupSettings>) => setSettings(prev => ({ ...prev, ...patch }))
-  const canSave = isAdmin && !isSaving && name.trim().length >= 2
+  const canSave = isAdmin && !isSaving && !photoBusy && name.trim().length >= 2
 
   // The draft resets when the dialog opens — and only then. Realtime
   // `group_updated` events swap the group object while the dialog is open;
@@ -75,6 +78,7 @@ const GroupSettingsModal: FC<Props> = ({ isOpen, onClose, group, sessionId, onGr
     if (isOpen) {
       setActiveTab("general")
       setName(group.name)
+      setImage(group.image || "")
       setDescription(group.description || "")
       setSettings({ ...defaults, ...group.settings })
     }
@@ -88,6 +92,7 @@ const GroupSettingsModal: FC<Props> = ({ isOpen, onClose, group, sessionId, onGr
         action: "update",
         name: name.trim(),
         description: description.trim(),
+        ...(image !== (group.image || "") ? { image } : {}),
         settings,
       })
       onGroupUpdated(response.data.group)
@@ -154,6 +159,10 @@ const GroupSettingsModal: FC<Props> = ({ isOpen, onClose, group, sessionId, onGr
                 isAdmin={isAdmin}
                 name={name}
                 onNameChange={setName}
+                image={image}
+                onImageChange={setImage}
+                photoBusy={photoBusy}
+                onPhotoBusy={setPhotoBusy}
                 description={description}
                 onDescriptionChange={setDescription}
                 settings={settings}
@@ -203,18 +212,52 @@ interface GeneralTabProps {
   isAdmin: boolean
   name: string
   onNameChange: (value: string) => void
+  image: string
+  onImageChange: (value: string) => void
+  photoBusy: boolean
+  onPhotoBusy: (value: boolean) => void
   description: string
   onDescriptionChange: (value: string) => void
   settings: GroupSettings
   onSettingsChange: (patch: Partial<GroupSettings>) => void
 }
 
-const GeneralTab: FC<GeneralTabProps> = ({ group, isAdmin, name, onNameChange, description, onDescriptionChange, settings, onSettingsChange }) => (
+const GeneralTab: FC<GeneralTabProps> = ({ group, isAdmin, name, onNameChange, image, onImageChange, photoBusy, onPhotoBusy, description, onDescriptionChange, settings, onSettingsChange }) => (
   <div className="mx-auto max-w-2xl space-y-5">
     <div>
       <div className="mb-3 flex items-center gap-2 text-sm font-semibold"><Info size={16} className="text-indigo-500" /> Group information</div>
       {isAdmin ? (
         <div className="space-y-4 rounded-2xl border border-slate-200 p-4 dark:border-white/10 sm:p-5">
+          <div className="flex flex-wrap items-center gap-4">
+            <Avatar src={image} name={name} sizeClassName="w-16 h-16" />
+            <div className="min-w-0 flex-1 space-y-2">
+              <label className="block text-xs font-semibold">Group photo
+                <input type="file" accept="image/png,image/jpeg,image/webp" disabled={photoBusy} className="mt-2 block w-full text-xs" onChange={async e => {
+                  const file = e.target.files?.[0]
+                  e.target.value = ""
+                  if (!file) return
+                  if (!["image/png", "image/jpeg", "image/webp"].includes(file.type) || file.size > 5 * 1024 * 1024) { toast.error("Choose a PNG, JPEG or WebP image under 5 MB"); return }
+                  onPhotoBusy(true)
+                  try {
+                    const bitmap = await createImageBitmap(file)
+                    try {
+                      const canvas = document.createElement("canvas")
+                      canvas.width = canvas.height = 256
+                      const side = Math.min(bitmap.width, bitmap.height)
+                      const ctx = canvas.getContext("2d")
+                      if (!ctx) throw new Error("Image processing unavailable")
+                      ctx.drawImage(bitmap, (bitmap.width-side)/2, (bitmap.height-side)/2, side, side, 0, 0, 256, 256)
+                      const photo = canvas.toDataURL("image/webp", 0.75)
+                      if (photo.length > 90000) throw new Error("Photo is too large after compression")
+                      onImageChange(photo)
+                    } finally { bitmap.close() }
+                  } catch { toast.error("Unable to process this photo") } finally { onPhotoBusy(false) }
+                }} />
+              </label>
+              <button type="button" disabled={photoBusy} onClick={() => onImageChange("")} className="text-xs font-medium text-indigo-600 dark:text-indigo-300">Remove photo</button>
+              <p className="text-xs text-slate-500">PNG, JPEG or WebP, up to 5 MB. Save changes to apply.</p>
+            </div>
+          </div>
           <label className="block">
             <span className="mb-1.5 block text-xs font-semibold text-slate-600 dark:text-slate-300">Group name</span>
             <input value={name} onChange={e => onNameChange(e.target.value)} maxLength={50} className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-3 text-sm outline-none transition placeholder:text-slate-400 focus:border-indigo-400 focus:bg-white focus:ring-4 focus:ring-indigo-500/10 dark:border-white/10 dark:bg-white/[0.04] dark:focus:bg-white/[0.07]" placeholder="Give your group a name" />
