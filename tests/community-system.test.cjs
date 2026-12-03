@@ -293,3 +293,51 @@ test("community listing marks the owner separately from community admins", async
   assert.equal(memberListing.data.communities[0].isOwner, false);
   assert.equal(memberListing.data.communities[0].isAdmin, false);
 });
+
+const notificationInbox = h.loadRoute("src/app/api/community/notifications/route.ts");
+function seedNotification(userId, overrides = {}) {
+  const message = { id: "notification-1", senderId: "system", receiverId: "group--g1", senderName: "Community (Team)", text: "Release", timestamp: 100, communityId: "c1", ...overrides };
+  const receipt = JSON.stringify(message);
+  h.seedZsetEntry("user:"+userId+":community-notifications", message.timestamp, receipt);
+  return receipt;
+}
+test("community notifications: authenticated read, retry before ACK, idempotent ACK and user isolation", async () => {
+  h.reset({session:null});
+  assert.equal((await notificationInbox.GET()).status,401);
+  assert.equal((await notificationInbox.POST(h.request({receipts:["x"]}))).status,401);
+  h.reset({group:{communityId:"c1",memberIds:["owner","member"]}});
+  const receipt = seedNotification("owner");
+  seedNotification("member");
+  const first = await status(await notificationInbox.GET());
+  assert.equal(first.status,200);
+  assert.equal(first.data.notifications.length,1);
+  assert.equal(first.data.notifications[0].receipt,receipt);
+  assert.equal((await status(await notificationInbox.GET())).data.notifications.length,1);
+  assert.equal((await notificationInbox.POST(h.request({receipts:[receipt]}))).status,200);
+  assert.equal((await notificationInbox.POST(h.request({receipts:[receipt]}))).status,200);
+  assert.equal((await status(await notificationInbox.GET())).data.notifications.length,0);
+  h.setSession("member");
+  assert.equal((await status(await notificationInbox.GET())).data.notifications.length,1);
+});
+test("community notifications: muted, corrupt preference and revoked membership suppress queued alerts", async () => {
+  for (const preference of [{notifications:"muted"}, "invalid-json"]) {
+    h.reset({group:{communityId:"c1",memberIds:["owner","member"]}});
+    seedNotification("owner");
+    h.seedKv("user:owner:group-preferences:g1",preference);
+    assert.equal((await status(await notificationInbox.GET())).data.notifications.length,0);
+    assert.equal(h.getZset("user:owner:community-notifications").length,0);
+  }
+  h.reset({group:{communityId:"other",memberIds:["owner"]}});
+  seedNotification("owner");
+  assert.equal((await status(await notificationInbox.GET())).data.notifications.length,0);
+  h.reset({group:{communityId:"c1",memberIds:["member"]}});
+  seedNotification("owner");
+  assert.equal((await status(await notificationInbox.GET())).data.notifications.length,0);
+});
+test("community notifications: invalid acknowledgement is rejected without deleting queue", async () => {
+  h.reset({group:{communityId:"c1",memberIds:["owner"]}});
+  seedNotification("owner");
+  assert.equal((await notificationInbox.POST(h.request({receipts:[]}))).status,400);
+  assert.equal((await notificationInbox.POST(h.request({receipts:Array(51).fill("x")}))).status,400);
+  assert.equal(h.getZset("user:owner:community-notifications").length,1);
+});
