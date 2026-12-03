@@ -2,27 +2,38 @@
 
 import { FC, useCallback, useEffect, useState } from "react"
 import axios from "axios"
+import { pusherClient } from "@/lib/pusher"
+import { toPusherKey } from "@/lib/utils"
 import { CalendarDays, Check, Clock3, Loader2, Megaphone, Vote } from "lucide-react"
 
-type Props = { groupId: string; featureType: "poll" | "event" | "announcement"; featureId: string }
+type Props = { groupId: string; communityId?: string; featureType: "poll" | "event" | "announcement"; featureId: string }
 type FeatureState = { polls: any[]; events: any[]; announcements: any[] }
 
-const FeatureMessageCard: FC<Props> = ({ groupId, featureType, featureId }) => {
+const FeatureMessageCard: FC<Props> = ({ groupId, communityId, featureType, featureId }) => {
   const [features, setFeatures] = useState<FeatureState | null>(null)
   const [busy, setBusy] = useState(false)
   const [selected, setSelected] = useState<string[]>([])
   const [error, setError] = useState("")
 
+  const endpoint = communityId ? `/api/community/${encodeURIComponent(communityId)}/features` : `/api/group/${encodeURIComponent(groupId)}/features`
   const load = useCallback(async () => {
     try {
-      const response = await axios.get(`/api/group/${groupId}/features`)
+      const response = await axios.get(endpoint)
       setFeatures(response.data.features)
       setError("")
     } catch {
       setError("Activity details are temporarily unavailable.")
     }
-  }, [groupId])
-  useEffect(() => { void load() }, [load, featureId])
+  }, [endpoint])
+  useEffect(() => {
+    void load()
+    const channel = pusherClient.subscribe(toPusherKey(`private-chat:group--${groupId}`))
+    const event = communityId ? "community_feature_updated" : "group_feature_updated"
+    const refresh = () => { void load() }
+    channel.bind(event, refresh)
+    const timer = window.setInterval(refresh, 30000)
+    return () => { channel.unbind(event, refresh); window.clearInterval(timer) }
+  }, [load, featureId, groupId, communityId])
 
   const item = featureType === "poll"
     ? features?.polls.find(value => value.id === featureId)
@@ -34,7 +45,7 @@ const FeatureMessageCard: FC<Props> = ({ groupId, featureType, featureId }) => {
     if (busy) return
     setBusy(true)
     try {
-      await axios.post(`/api/group/${groupId}/features`, payload)
+      await axios.post(endpoint, payload)
       await load()
     } catch (e: any) {
       setError(e?.response?.data?.message || "Unable to update this activity.")
@@ -57,7 +68,7 @@ const FeatureMessageCard: FC<Props> = ({ groupId, featureType, featureId }) => {
     const myVotes: string[] = selected.length ? selected : poll.myOptionIds || []
     const total = poll.options.reduce((sum: number, option: any) => sum + (option.votes?.length || 0), 0)
     return <div className="mt-2 w-[min(20rem,72vw)] rounded-xl border border-indigo-200/40 bg-slate-950/10 p-3 shadow-sm dark:border-indigo-300/15 dark:bg-slate-950/25">
-      <div className="mb-2 flex items-center gap-2 text-[11px] font-semibold uppercase tracking-wider opacity-80"><Vote size={14}/> Group poll</div>
+      <div className="mb-2 flex items-center gap-2 text-[11px] font-semibold uppercase tracking-wider opacity-80"><Vote size={14}/> {communityId ? "Community poll" : "Group poll"}</div>
       <p className="mb-3 text-sm font-semibold">{poll.question}</p>
       <div className="space-y-2">{poll.options.map((option: any) => {
         const count = option.votes?.length || 0
@@ -80,7 +91,7 @@ const FeatureMessageCard: FC<Props> = ({ groupId, featureType, featureId }) => {
   const event = item
   const response = event.myResponse
   return <div className="mt-2 w-[min(20rem,72vw)] rounded-xl border border-sky-200/40 bg-slate-950/10 p-3 shadow-sm dark:border-sky-300/15 dark:bg-slate-950/25">
-    <div className="mb-2 flex items-center gap-2 text-[11px] font-semibold uppercase tracking-wider opacity-80"><CalendarDays size={14}/> Group event</div>
+    <div className="mb-2 flex items-center gap-2 text-[11px] font-semibold uppercase tracking-wider opacity-80"><CalendarDays size={14}/> {communityId ? "Community event" : "Group event"}</div>
     <p className="text-sm font-semibold">{event.title}</p>
     <p className="mt-1 flex items-center gap-1.5 text-xs opacity-75"><Clock3 size={12}/>{new Date(event.startsAt).toLocaleString()}</p>
     {event.description && <p className="mt-2 whitespace-pre-wrap text-xs opacity-80">{event.description}</p>}
