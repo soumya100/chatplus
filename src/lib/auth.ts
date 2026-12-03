@@ -3,7 +3,7 @@ import { NextAuthOptions } from "next-auth"
 import CredentialsProvider from "next-auth/providers/credentials"
 import GoogleProvider from "next-auth/providers/google"
 import bcrypt from "bcryptjs"
-import { createHash } from "crypto"
+import { createHash, randomBytes } from "crypto"
 import { isIP } from "node:net"
 import { db } from "./db"
 import { fetchRedis } from "@/helpers/redis"
@@ -155,6 +155,10 @@ export const authOptions: NextAuthOptions = {
                 token.mfaPending = mfaPending
                 token.mfaUserId = mfaPending ? user.id : undefined
                 token.mfaChallengeIssuedAt = mfaPending ? Date.now() : undefined
+                token.mfaChallengeId = mfaPending ? randomBytes(32).toString("hex") : undefined
+                if (token.mfaChallengeId) {
+                    await db.set(`auth:mfa:challenge:${token.mfaChallengeId}`, user.id, { ex: 300 })
+                }
                 token.authenticatedAt = Date.now()
                 token.authVersion = Number(persisted.auth?.sessionVersion || 0)
                 token.email = user.email
@@ -168,7 +172,8 @@ export const authOptions: NextAuthOptions = {
 
             if (token?.mfaPending) {
                 const pendingUserId = typeof token.mfaUserId === "string" ? token.mfaUserId : ""
-                if (!pendingUserId || Date.now() - Number(token.mfaChallengeIssuedAt || 0) > 5 * 60 * 1000) {
+                const challengeId = typeof token.mfaChallengeId === "string" ? token.mfaChallengeId : ""
+                if (!/^[a-f0-9]{64}$/.test(challengeId) || !pendingUserId || Date.now() - Number(token.mfaChallengeIssuedAt || 0) > 5 * 60 * 1000) {
                     return { ...token, id: "", mfaPending: false, mfaUserId: undefined, exp: 0 }
                 }
 
@@ -181,6 +186,13 @@ export const authOptions: NextAuthOptions = {
                             Number(token.authVersion || 0) === Number(pendingUser.auth?.sessionVersion || 0) &&
                             !(pendingUser.passwordChangedAt && Number(token.mfaChallengeIssuedAt || 0) < Number(pendingUser.passwordChangedAt)) &&
                             await verifyUserSecondFactor(pendingUserId, pendingUser, String((session as any).mfaCode))) {
+                            const consumed = await db.eval(`
+local owner = redis.call("GET", KEYS[1])
+if owner ~= ARGV[1] then return 0 end
+return redis.call("DEL", KEYS[1])
+`, [`auth:mfa:challenge:${challengeId}`], [pendingUserId])
+                            if (Number(consumed) !== 1) return { ...token, id: "", mfaPending: false, mfaUserId: undefined, mfaChallengeId: undefined, exp: 0 }
+                            token.mfaChallengeId = undefined
                             token.id = pendingUserId
                             token.mfaPending = false
                             token.mfaUserId = undefined
