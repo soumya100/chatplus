@@ -5,6 +5,7 @@ import { useFieldArray, useForm } from "react-hook-form"
 import { zodResolver } from "@hookform/resolvers/zod"
 import { z } from "zod"
 import axios from "axios"
+import { featureFeeds } from "@/lib/feature-feed"
 import { reserveCommunityRequest, completeCommunityRequest, ExpiredCommunityRequestError, type PendingRequest } from "@/lib/community-pending-request"
 import ExpiredCommunityRetryNotice from "@/components/Chat/ExpiredCommunityRetryNotice"
 import toast from "react-hot-toast"
@@ -14,7 +15,7 @@ import { pusherClient } from "@/lib/pusher"
 import { toPusherKey } from "@/lib/utils"
 import DateTimePicker from "@/components/Chat/DateTimePicker"
 
-interface Props { isOpen: boolean; onClose: () => void; groupId: string; isAdmin: boolean; communityId?: string; sessionId?: string }
+interface Props { isOpen: boolean; onClose: () => void; groupId: string; isAdmin: boolean; communityId?: string; sessionId: string }
 const pollSchema = z.object({ question: z.string().trim().min(3, "Enter a question with at least 3 characters").max(240), options: z.array(z.object({ value: z.string().trim().min(1, "Enter an option").max(100) })).min(2, "Add at least two options").max(10), multiple: z.boolean() })
 const eventSchema = z.object({ title: z.string().trim().min(3, "Event title must be at least 3 characters").max(120), description: z.string().max(1000), startsAt: z.string().min(1, "Choose an event date and start time"), timeOptions: z.array(z.object({ value: z.string() })).max(6).refine(values => values.filter(option => option.value.trim()).length !== 1, "Add at least two alternative times, or clear the alternatives to use a fixed time") })
 type PollFormValues = z.infer<typeof pollSchema>
@@ -23,6 +24,7 @@ type FeatureData = { polls: any[]; events: any[]; announcements: any[] }
 const GroupFeaturesPanel: FC<Props> = ({ isOpen, onClose, groupId, isAdmin, communityId, sessionId }) => {
   const [features, setFeatures] = useState<FeatureData>({ polls: [], events: [], announcements: [] })
   const [loading, setLoading] = useState(false)
+  const [feedError, setFeedError] = useState("")
   const pollForm = useForm<PollFormValues>({ resolver: zodResolver(pollSchema), defaultValues: { question: "", options: [{ value: "" }, { value: "" }], multiple: false } })
   const pollFields = useFieldArray({ control: pollForm.control, name: "options" })
   const [announcement, setAnnouncement] = useState("")
@@ -39,13 +41,32 @@ const GroupFeaturesPanel: FC<Props> = ({ isOpen, onClose, groupId, isAdmin, comm
 
   const endpoint = communityId ? `/api/community/${encodeURIComponent(communityId)}/features` : `/api/group/${encodeURIComponent(groupId)}/features`
   const canPublish = !communityId || isAdmin
-  const load = useCallback(async (showLoading = true) => {
+  const feedKey = JSON.stringify([sessionId, endpoint])
+  const load = useCallback(async (showLoading = true, force = false) => {
     if (showLoading) setLoading(true)
-    try { const res = await axios.get(endpoint); setFeatures(res.data.features) }
-    catch { toast.error("Unable to load group features") }
+    try { await featureFeeds.refresh(feedKey, force) }
     finally { if (showLoading) setLoading(false) }
-  }, [endpoint])
-  useEffect(() => { if (!isOpen) return; void load(); if (communityId) { const timer = window.setInterval(() => { void load(false) }, 15000); return () => window.clearInterval(timer) }; const channel = pusherClient.subscribe(toPusherKey("private-chat:group--" + groupId)); const refresh = () => { void load(false) }; channel.bind("group_feature_updated", refresh); return () => { channel.unbind("group_feature_updated", refresh) } }, [isOpen, load, groupId, communityId])
+  }, [feedKey])
+  useEffect(() => {
+    if (!isOpen || !sessionId) return
+    setLoading(true)
+    setFeedError("")
+    const release = featureFeeds.subscribe(feedKey, async signal => {
+      const response = await axios.get(endpoint, { signal })
+      return response.data.features
+    }, snapshot => {
+      setFeatures(snapshot.data ?? { polls: [], events: [], announcements: [] })
+      setFeedError(snapshot.error)
+      setLoading(!snapshot.data && !snapshot.error)
+    })
+    const refresh = () => { void load(false) }
+    if (communityId) return release
+    try {
+      const channel = pusherClient.subscribe(toPusherKey("private-chat:group--" + groupId))
+      channel.bind("group_feature_updated", refresh)
+      return () => { channel.unbind("group_feature_updated", refresh); release() }
+    } catch { return release }
+  }, [isOpen, sessionId, feedKey, endpoint, load, groupId, communityId])
 
   const act = async (payload: any): Promise<boolean> => {
     if (busy) return false
@@ -58,7 +79,7 @@ const GroupFeaturesPanel: FC<Props> = ({ isOpen, onClose, groupId, isAdmin, comm
       const pending = creation ? await reserveCommunityRequest(JSON.stringify([sessionId, endpoint]), payload) : null
       await axios.post(endpoint, pending ? { ...payload, requestId: pending.requestId } : payload)
       if (pending) await completeCommunityRequest(pending).catch(() => { toast.error("Published, but the local retry record could not be cleared.") })
-      await load(false)
+      await load(false, true)
       toast.success(communityId ? "Community updated" : "Group updated")
       return true
     }
@@ -165,6 +186,7 @@ const GroupFeaturesPanel: FC<Props> = ({ isOpen, onClose, groupId, isAdmin, comm
         <Dialog.Panel className="flex max-h-[min(90vh,820px)] w-full max-w-3xl flex-col overflow-hidden rounded-3xl border border-slate-200 bg-white text-slate-900 shadow-2xl dark:border-white/10 dark:bg-slate-900 dark:text-slate-100">
           <div className="flex shrink-0 items-center justify-between border-b border-slate-200 bg-gradient-to-br from-slate-50 via-white to-white px-5 py-5 dark:border-white/10 dark:from-slate-800/60 dark:via-zinc-900 dark:to-zinc-900 sm:px-6"><div><Dialog.Title className="text-xl font-semibold tracking-tight">{communityId ? "Community activity" : "Group activity"}</Dialog.Title><p className="mt-1 text-xs text-slate-500 dark:text-slate-400">Bring everyone together with polls, events and announcements.</p></div><button type="button" onClick={onClose} aria-label="Close" className="rounded-xl p-2 text-slate-500 transition hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-white/10"><X size={18}/></button></div>
           {loading ? <div className="flex min-h-64 items-center justify-center"><Loader2 className="animate-spin text-indigo-500"/></div> : <div className="min-h-0 flex-1 space-y-5 overflow-y-auto p-5 sm:p-6">
+            {feedError && <div role="status" className="rounded-xl border border-amber-300 p-3 text-sm"><p>{feedError}</p><button type="button" onClick={() => void load(false, true)} className="mt-2 font-semibold underline">Retry activity feed</button></div>}
             {expiredPending && <ExpiredCommunityRetryNotice key={expiredPending.requestId} pending={expiredPending} onDismiss={() => setExpiredPending(null)} />}
             {canPublish && <><section className="rounded-2xl border border-slate-200 bg-slate-50/70 p-4 dark:border-white/10 dark:bg-white/[0.03]">
               <h3 className="font-semibold text-sm mb-3">Create a poll</h3>
