@@ -1075,7 +1075,7 @@ const Messages: FC<MessagesProps> = ({
                         </p>
                       )}
                       {isGroupChat && !message.isDeleted && message.featureType && message.featureId && (
-                        <FeatureMessageCard groupId={chatId.replace('group--', '')} featureType={message.featureType} featureId={message.featureId} communityId={message.communityId} />
+                        <FeatureMessageCard sessionId={sessionId} groupId={chatId.replace('group--', '')} featureType={message.featureType} featureId={message.featureId} communityId={message.communityId} />
                       )}
 
                       {/* If only media and no text, render timestamp and status below media */}
