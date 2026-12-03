@@ -1,6 +1,9 @@
 import { authOptions } from "@/lib/auth"
 import { db } from "@/lib/db"
 import { getServerSession } from "next-auth"
+import { pusherServer } from "@/lib/pusher"
+import { toPusherKey } from "@/lib/utils"
+import { rateLimit } from "@/lib/ratelimit"
 import { nanoid } from "nanoid"
 import { z } from "zod"
 
@@ -10,7 +13,24 @@ const appendAnnouncement = `
 -- community-announcement-cas-v1
 local current = redis.call("GET", KEYS[1])
 if current ~= ARGV[1] then return 0 end
+local deliveries = cjson.decode(ARGV[3])
+local prior = redis.call("GET", KEYS[2])
+if prior then return 2 end
+for i, delivery in ipairs(deliveries) do
+  local offset = 3 + (i - 1) * 3
+  if redis.call("GET", KEYS[offset]) ~= delivery.expected then return 0 end
+  for j = offset + 1, offset + 2 do
+    local kind = redis.call("TYPE", KEYS[j]).ok
+    if kind ~= "none" and kind ~= "zset" then return -1 end
+  end
+end
 redis.call("SET", KEYS[1], ARGV[2])
+for i, delivery in ipairs(deliveries) do
+  local offset = 3 + (i - 1) * 3
+  redis.call("ZADD", KEYS[offset + 1], delivery.timestamp, delivery.message)
+  redis.call("ZADD", KEYS[offset + 2], delivery.timestamp, delivery.outbox)
+end
+redis.call("SET", KEYS[2], ARGV[4], "EX", 86400)
 return 1
 `
 
@@ -31,7 +51,7 @@ export async function GET(_req: Request, { params }: { params: Promise<{ communi
   return Response.json({ announcements: (community.announcements || []).slice(-100).reverse() })
 }
 
-const schema = z.object({ text: z.string().trim().min(1).max(2000) })
+const schema = z.object({ text: z.string().trim().min(1).max(2000), requestId: z.string().regex(/^[A-Za-z0-9_-]{8,128}$/).optional() })
 
 export async function POST(req: Request, { params }: { params: Promise<{ communityId: string }> }) {
   const { communityId } = await params
@@ -42,6 +62,10 @@ export async function POST(req: Request, { params }: { params: Promise<{ communi
   const parsed = schema.safeParse(await req.json().catch(() => null))
   if (!parsed.success) return Response.json({ message: "Announcement must contain 1–2000 characters" }, { status: 400 })
 
+  const requestId = parsed.data.requestId || nanoid()
+  const dedupeKey = `community:${communityId}:broadcast:${userId}:${requestId}`
+  const quota = await rateLimit(userId, "community-broadcast", { limit: 10, windowSeconds: 60 })
+  if (!quota.success) return Response.json({ message: "Too many announcements" }, { status: 429 })
   for (let attempt = 0; attempt < 4; attempt++) {
     const raw = await db.get(`community:${communityId}`)
     if (!raw) return Response.json({ message: "Community not found" }, { status: 404 })
@@ -50,6 +74,12 @@ export async function POST(req: Request, { params }: { params: Promise<{ communi
     if (!(community.memberIds || []).includes(userId) && !isSuperAdmin) return Response.json({ message: "Not a community member" }, { status: 403 })
     if (!(community.adminIds || [community.ownerId]).includes(userId) && !isSuperAdmin) return Response.json({ message: "Only community admins can post announcements" }, { status: 403 })
 
+    const prior = await db.get(dedupeKey)
+    if (prior) {
+      const announcement = decode<any>(prior)
+      if (announcement.text !== parsed.data.text) return Response.json({ message: "Request ID already used" }, { status: 409 })
+      return Response.json({ success: true, announcement })
+    }
     const announcement = {
       id: nanoid(12),
       authorId: userId,
@@ -58,8 +88,31 @@ export async function POST(req: Request, { params }: { params: Promise<{ communi
       createdAt: Date.now(),
     }
     const next = { ...community, announcements: [...(community.announcements || []), announcement].slice(-100), updatedAt: Date.now() }
-    const result = await db.eval(appendAnnouncement, [`community:${communityId}`], [expected, JSON.stringify(next)])
-    if (Number(result) === 1) return Response.json({ success: true, announcement }, { status: 201 })
+    const groupIds = Array.from(new Set<string>(community.groupIds || []))
+    if (groupIds.length > 20) return Response.json({ message: "Too many linked groups" }, { status: 409 })
+    const deliveries = []
+    const keys = [`community:${communityId}`, dedupeKey]
+    for (const groupId of groupIds) {
+      const groupRaw = await db.get(`group:${groupId}`)
+      if (!groupRaw) return Response.json({ message: "Linked group missing; refresh community" }, { status: 409 })
+      const group = decode<Group>(groupRaw)
+      if (group.communityId !== communityId) return Response.json({ message: "Group linkage changed; refresh community" }, { status: 409 })
+      const chatId = `group--${groupId}`
+      const message = { id: nanoid(), senderId: "system", receiverId: chatId, senderName: community.name || "Community", text: announcement.text, timestamp: announcement.createdAt, communityId, communityAnnouncementId: announcement.id }
+      const outbox = JSON.stringify({ event: "incoming-message", payload: message })
+      keys.push(`group:${groupId}`, `chat:${chatId}:messages`, `chat:${chatId}:delivery:outbox`)
+      deliveries.push({ chatId, expected: typeof groupRaw === "string" ? groupRaw : JSON.stringify(groupRaw), timestamp: announcement.createdAt, message: JSON.stringify(message), outbox })
+    }
+    const result = await db.eval(appendAnnouncement, keys, [expected, JSON.stringify(next), JSON.stringify(deliveries), JSON.stringify(announcement)])
+    if (Number(result) === 2) continue
+    if (Number(result) === -1) return Response.json({ message: "Broadcast storage unavailable" }, { status: 503 })
+    if (Number(result) === 1) {
+      await Promise.allSettled(deliveries.map(async delivery => {
+        await pusherServer.trigger(toPusherKey(`private-chat:${delivery.chatId}`), "incoming-message", JSON.parse(delivery.message))
+        await db.zrem(`chat:${delivery.chatId}:delivery:outbox`, delivery.outbox)
+      }))
+      return Response.json({ success: true, announcement, deliveredGroups: deliveries.length }, { status: 201 })
+    }
   }
   return Response.json({ message: "Community changed concurrently. Please retry." }, { status: 409 })
 }
