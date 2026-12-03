@@ -2,7 +2,8 @@ const assert = require("node:assert/strict");
 
 const { chromium } = require("playwright");
 const axe = require("axe-core");
-const baseUrl = (process.env.CHATAPP_STAGING_URL || "").replace(/\/$/, "");
+const { validateStagingOrigin, prepareBrowserContext } = require("./staging-target.cjs");
+const baseUrl = validateStagingOrigin();
 const email = process.env.CHATAPP_TEST_SUPERADMIN_EMAIL;
 const password = process.env.CHATAPP_TEST_SUPERADMIN_PASSWORD;
 const communityId = process.env.CHATAPP_TEST_COMMUNITY_ID;
@@ -28,7 +29,7 @@ async function login(page) {
   await page.locator("#login-email").fill(email);
   await page.locator("#login-password").fill(password);
   await page.locator('button[type="submit"]').click();
-  await page.waitForURL(url => url.pathname.startsWith("/dashboard"), { timeout: 30000 });
+  await page.waitForURL(url => url.origin === baseUrl && url.pathname.startsWith("/dashboard"), { timeout: 30000 });
 }
 
 async function main() {
@@ -37,7 +38,9 @@ async function main() {
   assert.ok(communityId, "CHATAPP_TEST_COMMUNITY_ID must identify a dedicated staging community");
   assert.equal(new URL(baseUrl).protocol, "https:", "Staging accessibility checks require HTTPS");
   const browser = await chromium.launch({ headless: true, args: ["--no-sandbox"] });
-  const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
+  const context = await browser.newContext({ viewport: { width: 390, height: 844 } });
+  await prepareBrowserContext(context, baseUrl);
+  const page = await context.newPage();
   const pageErrors = [];
   page.on("pageerror", error => pageErrors.push(error.message));
 
