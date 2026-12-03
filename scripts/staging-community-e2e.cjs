@@ -1,5 +1,5 @@
 const assert = require("node:assert/strict");
-const { randomUUID } = require("node:crypto");
+const { randomUUID, createHash } = require("node:crypto");
 const { chromium } = require("playwright");
 const { validateStagingOrigin, prepareBrowserContext } = require("./staging-target.cjs");
 const base = validateStagingOrigin();
@@ -163,10 +163,24 @@ async function main() {
     const {announcement} = await uploaded.json();
     assert.ok(announcement.attachment?.id);
     assert.equal(announcement.attachment.fileSize,attachmentBytes.length);
-    assert.ok(!JSON.stringify(announcement).includes("blob.vercel-storage.com"),"Storage URL must not be disclosed");
+    // Verify the public response contract, not a storage-provider hostname.
+    // Any unexpected property (including storage URLs or encryption metadata)
+    // must fail the test regardless of provider or URL format.
+    assert.deepEqual(Object.keys(announcement).sort(), ["attachment","authorId","authorName","createdAt","id","text"]);
+    assert.match(announcement.id,/^[A-Za-z0-9_-]{12}$/);
+    assert.equal(announcement.authorId,admin.id);
+    assert.equal(typeof announcement.authorName,"string");
+    assert.ok(Number.isFinite(announcement.createdAt));
+    assert.equal(announcement.text,marker+" attachment");
+    assert.deepEqual(Object.keys(announcement.attachment).sort(),["digest","fileName","fileSize","id"]);
+    assert.match(announcement.attachment.id,/^[A-Za-z0-9_-]{24}$/);
+    assert.equal(announcement.attachment.fileName,"qa-notes.txt");
+    assert.equal(announcement.attachment.digest,createHash("sha256").update(attachmentBytes).digest("hex"));
     const replayed = await publishAttachment(admin.page);
     assert.equal(replayed.status(),200);
-    assert.equal((await replayed.json()).announcement.id,announcement.id);
+    assert.deepEqual((await replayed.json()).announcement,announcement,"Replay must return only the same public metadata");
+    const feed = await api(member.page,announcementEndpoint);
+    assert.deepEqual(feed.announcements.find(item=>item.id===announcement.id),announcement,"Announcement feed must expose only the verified public metadata");
     const conflict = await publishAttachment(admin.page,Buffer.from("Different bytes"));
     assert.equal(conflict.status(),409);
     const downloadPath=announcementEndpoint+"?attachment="+encodeURIComponent(announcement.attachment.id);
