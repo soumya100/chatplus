@@ -55,10 +55,12 @@ async function main() {
     const community = (communityResponse.communities || []).find(item => item.id === communityId);
     assert.ok(community, "Configured staging community must be visible to the SuperAdmin");
     await page.locator("aside button").filter({ hasText: community.name }).first().click();
-      await page.getByRole("button", { name: "Announcements" }).click();
-      await audit(page, "Community announcements (mobile)");
-      await page.getByRole("button", { name: "Groups" }).click();
-      await audit(page, "Community groups (mobile)");
+      await page.getByRole("button", { name: "Home", exact: true }).click();
+      await audit(page, "Community announcements and linked groups (mobile)");
+      await page.getByRole("button", { name: "Polls & events", exact: true }).click();
+      await page.getByRole("dialog", { name: "Community activity" }).waitFor();
+      await audit(page, "Community activity (mobile)");
+      await page.getByRole("button", { name: "Close", exact: true }).click();
       const createGroupButton = page.getByRole("button", { name: "Create group", exact: true }).first();
       if (await createGroupButton.count()) {
         await createGroupButton.click();
