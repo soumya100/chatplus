@@ -65,6 +65,10 @@ for i, delivery in ipairs(deliveries) do
   end
   for _, index in ipairs(delivery.notificationKeys or {}) do
     redis.call("ZADD", KEYS[index], delivery.timestamp, delivery.notification)
+    -- Pending alerts are transient; durable message history and unread counts
+    -- remain independent. Trim aged alerts and expire inactive inboxes.
+    redis.call("ZREMRANGEBYSCORE", KEYS[index], "-inf", delivery.timestamp - 2592000000)
+    redis.call("EXPIRE", KEYS[index], 2592000)
   end
 end
 if attachment then
