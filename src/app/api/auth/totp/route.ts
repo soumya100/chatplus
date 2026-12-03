@@ -27,6 +27,9 @@ if not userRaw then return 0 end
 local user = cjson.decode(userRaw)
 if type(user.security) ~= "table" then user.security = {} end
 if user.security.twoFactorEnabled == true then return -1 end
+if type(user.auth) ~= "table" then user.auth = {} end
+if type(user.auth.totp) == "table" and user.auth.totp.enabled == true then return -1 end
+user.auth.sessionVersion = (tonumber(user.auth.sessionVersion) or 0) + 1
 user.security.twoFactorEnabled = true
 user.security.totpSecretEncrypted = ARGV[1]
 user.security.totpEnabledAt = now
@@ -51,6 +54,8 @@ user.security.totpSecretEncrypted = nil
 user.security.totpEnabledAt = nil
 user.security.lastTotpCounter = nil
 user.security.recoveryCodeHashes = nil
+if type(user.auth) ~= "table" then user.auth = {} end
+user.auth.sessionVersion = (tonumber(user.auth.sessionVersion) or 0) + 1
 redis.call("SET", KEYS[1], cjson.encode(user))
 redis.call("DEL", KEYS[2])
 return 1
