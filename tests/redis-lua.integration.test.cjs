@@ -275,18 +275,39 @@ test("Redis Lua integration: member add compare-and-sets both the group and the 
 });
 
 
-test("Redis Lua integration: community announcements use compare-and-set to prevent lost updates", { skip: !enabled }, async () => {
+test("Redis Lua integration: community broadcast checks linkage, deduplicates and persists all deliveries", { skip: !enabled }, async () => {
   const script = lua("src/app/api/community/[communityId]/announcements/route.ts", "appendAnnouncement");
   await redis(["FLUSHDB"]);
-  const key = "community:c1";
-  const before = JSON.stringify({ id: "c1", memberIds: ["owner"], adminIds: ["owner"], announcements: [] });
-  const after = JSON.stringify({ id: "c1", memberIds: ["owner"], adminIds: ["owner"], announcements: [{ id: "a1", text: "Release" }] });
+  const key = "community:c1", dedupe = "community:c1:broadcast:owner:req1";
+  const before = JSON.stringify({ id: "c1", groupIds: ["g1", "g2"], announcements: [] });
+  const announcement = JSON.stringify({ id: "a1", text: "Release" });
+  const after = JSON.stringify({ id: "c1", groupIds: ["g1", "g2"], announcements: [JSON.parse(announcement)] });
+  const keys = [key, dedupe];
+  const deliveries = ["g1", "g2"].map(id => {
+    keys.push("group:"+id, "chat:group--"+id+":messages", "chat:group--"+id+":delivery:outbox");
+    const message = JSON.stringify({ id: "a1-"+id, text: "Release", timestamp: 100 });
+    return { expected: JSON.stringify({ id, communityId: "c1" }), timestamp: 100, message, outbox: JSON.stringify({event:"incoming-message",payload:JSON.parse(message)}) };
+  });
   await redis(["SET", key, before]);
-  const committed = await evalLua(script, [key], [before, after]);
-  assert.equal(committed, "1");
-  const stale = await evalLua(script, [key], [before, JSON.stringify({ id: "c1", announcements: [{ id: "a2" }] })]);
-  assert.equal(stale, "0", "stale concurrent writers must not overwrite announcements");
+  await redis(["SET", keys[2], deliveries[0].expected]);
+  await redis(["SET", keys[5], JSON.stringify({id:"g2",communityId:"other"})]);
+  const args = [before, after, JSON.stringify(deliveries), announcement];
+  assert.equal(await evalLua(script, keys, args), "0");
+  assert.equal(await redis(["GET", key]), before);
+  assert.equal(await redis(["ZCARD", keys[3]]), "0");
+  await redis(["SET", keys[5], deliveries[1].expected]);
+  await redis(["SET", keys[6], "wrong-type"]);
+  assert.equal(await evalLua(script, keys, args), "-1");
+  assert.equal(await redis(["GET", key]), before);
+  assert.equal(await redis(["ZCARD", keys[3]]), "0");
+  await redis(["DEL", keys[6]]);
+  assert.equal(await evalLua(script, keys, args), "1");
   assert.equal(await redis(["GET", key]), after);
+  assert.equal(await redis(["GET", dedupe]), announcement);
+  for (const index of [3,4,6,7]) assert.equal(await redis(["ZCARD", keys[index]]), "1");
+  assert.equal(await evalLua(script, keys, args), "0");
+  assert.equal(await evalLua(script, keys, [after, after, args[2], announcement]), "2");
+  for (const index of [3,4,6,7]) assert.equal(await redis(["ZCARD", keys[index]]), "1");
 });
 
 test("Redis Lua integration: password reset token consumption is atomic and single-use", { skip: !enabled }, async () => {
