@@ -29,15 +29,6 @@ const Login: FC<LoginProps> = () => {
   const [errorMessage, setErrorMessage] = useState<string | null>(null)
 
   useEffect(() => {
-    if (searchParams.get("mfa") !== "1") return
-    if (status === "authenticated" && activeSession?.user?.mfaPending) setMfaMode(true)
-    if (status === "unauthenticated") {
-      setMfaMode(false)
-      setErrorMessage("Your verification session expired. Sign in again.")
-    }
-  }, [searchParams, status, activeSession?.user?.mfaPending])
-
-  useEffect(() => {
     const resetTransientAuthState = () => {
       setIsGoogleLoading(false)
       setIsCredentialsLoading(false)
@@ -54,6 +45,12 @@ const Login: FC<LoginProps> = () => {
     const error = searchParams.get("error")
     if (error) setErrorMessage("We couldn't complete sign-in. Check your details and try again.")
   }, [searchParams])
+
+  useEffect(() => {
+    if (status === "authenticated" && activeSession?.user?.mfaPending) {
+      setMfaMode(true)
+    }
+  }, [status, activeSession?.user?.mfaPending])
 
   async function continueAfterPrimarySignIn() {
     const session = await getSession()

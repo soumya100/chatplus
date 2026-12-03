@@ -718,3 +718,16 @@ test("browser smoke ignores only known cancelled NextAuth session GETs during na
   assert.match(smoke, /isNextAuthSessionRequest = requestUrlObject\.pathname === "\/api\/auth\/session"/);
   assert.match(smoke, /knownBrowserAbort[\s\S]*request\.method\(\) === "GET"[\s\S]*isNextAuthSessionRequest/);
 });
+
+
+test("consolidated email OTP login uses the same MFA gate as password login", () => {
+  const auth = read("src/lib/auth.ts");
+  const login = read("src/components/login/index.tsx");
+  assert.match(login, /\/api\/auth\/email-login/);
+  assert.match(login, /loginMethod:\s*"email_otp"/);
+  assert.match(auth, /credentials\.loginMethod === "email_otp"/);
+  assert.match(auth, /db\.eval\(consumeLoginOtp/);
+  assert.match(auth, /token\.id = mfaPending \? "" : user\.id/);
+  assert.match(auth, /verifyUserSecondFactor/);
+  assert.doesNotMatch(auth, /id:\s*"email-otp"/);
+});

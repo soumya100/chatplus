@@ -71,6 +71,6 @@
     "zod": "4.6.6",
     "postcss": "8.5.33",
     "picomatch": "4.0.7",
-    "cross-spawn": "7.1.0"
+    "cross-spawn": "7.1.2"
   }
 }
