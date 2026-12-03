@@ -123,11 +123,13 @@ if user.security.totpSecretEncrypted ~= ARGV[2] then return 0 end
 local version = 0
 if type(user.auth) == "table" then version = tonumber(user.auth.sessionVersion) or 0 end
 if version ~= tonumber(ARGV[3]) then return 0 end
+if #KEYS > 1 and redis.call("GET", KEYS[2]) ~= ARGV[4] then return 0 end
 local previous = tonumber(user.security.lastTotpCounter or -1) or -1
 local candidate = tonumber(ARGV[1])
 if not candidate or candidate <= previous then return 0 end
 user.security.lastTotpCounter = candidate
 redis.call("SET", KEYS[1], cjson.encode(user))
+if #KEYS > 1 then redis.call("DEL", KEYS[2]) end
 return 1
 `
 
@@ -142,26 +144,31 @@ if user.security.totpSecretEncrypted ~= ARGV[2] then return 0 end
 local version = 0
 if type(user.auth) == "table" then version = tonumber(user.auth.sessionVersion) or 0 end
 if version ~= tonumber(ARGV[3]) then return 0 end
+if #KEYS > 1 and redis.call("GET", KEYS[2]) ~= ARGV[4] then return 0 end
 if type(user.security.recoveryCodeHashes) ~= "table" then return 0 end
 for index, hash in ipairs(user.security.recoveryCodeHashes) do
   if hash == ARGV[1] then
     table.remove(user.security.recoveryCodeHashes, index)
     redis.call("SET", KEYS[1], cjson.encode(user))
+if #KEYS > 1 then redis.call("DEL", KEYS[2]) end
     return 1
   end
 end
 return 0
 `
 
-export async function verifyUserSecondFactor(userId: string, user: Record<string, any>, code: string): Promise<boolean> {
+export async function verifyUserSecondFactor(userId: string, user: Record<string, any>, code: string, challengeId?: string): Promise<boolean> {
   const encrypted = user.security?.totpSecretEncrypted
   if (!user.security?.twoFactorEnabled || typeof encrypted !== "string" || user.id !== userId || user.suspendedAt) return false
+  if (challengeId !== undefined && !/^[a-f0-9]{64}$/.test(challengeId)) return false
+  const keys = [`user:${userId}`]
+  if (challengeId) keys.push(`auth:mfa:challenge:${challengeId}`)
   const binding = [encrypted, String(Number(user.auth?.sessionVersion || 0)), userId]
   if (/^\d{6}$/.test(code)) {
     try {
       const counter = getMatchingTotpCounter(decryptTotpSecret(encrypted), code)
       if (counter === null) return false
-      const result = await db.eval(consumeTotpCounterScript, [`user:${userId}`], [String(counter), ...binding])
+      const result = await db.eval(consumeTotpCounterScript, keys, [String(counter), ...binding])
       return Number(result) === 1
     } catch {
       return false
@@ -171,6 +178,6 @@ export async function verifyUserSecondFactor(userId: string, user: Record<string
   const normalized = code.trim()
   if (!/^(?:[a-f0-9]{16}|[a-f0-9]{4}(?:-[a-f0-9]{4}){3})$/i.test(normalized)) return false
   const hash = hashRecoveryCode(normalized)
-  const result = await db.eval(consumeRecoveryCodeScript, [`user:${userId}`], [hash, ...binding])
+  const result = await db.eval(consumeRecoveryCodeScript, keys, [hash, ...binding])
   return Number(result) === 1
 }
