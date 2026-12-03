@@ -14,10 +14,14 @@ on:
       - staging
       - feat/complete-group-experience
       - feat/ai-pdf-export
+      - release/auth-production-hardening
+      - feat/community-experience-v2
   push:
     branches:
       - main
       - staging
+      - release/auth-production-hardening
+      - feat/community-experience-v2
   workflow_dispatch:
 
 permissions:
@@ -49,7 +53,16 @@ jobs:
           package-manager-cache: false
 
       - name: Activate Yarn Classic
-        run: corepack prepare yarn@1.22.22 --activate
+        shell: bash
+        run: |
+          if [ "$(yarn --version 2>/dev/null || true)" != "1.22.22" ]; then
+            for attempt in 1 2 3; do
+              if corepack prepare yarn@1.22.22 --activate; then break; fi
+              if [ "$attempt" = 3 ]; then exit 1; fi
+              sleep "$((attempt * 3))"
+            done
+          fi
+          test "$(yarn --version)" = "1.22.22"
 
       - name: Install locked dependencies
         run: yarn install --frozen-lockfile --non-interactive
@@ -73,6 +86,7 @@ jobs:
         run: |
           node --check scripts/staging-validation.cjs
           node --check scripts/staging-accessibility.cjs
+          node --check scripts/staging-community-e2e.cjs
 
   redis-lua-integration:
     name: Real Redis Lua integration tests
@@ -118,7 +132,7 @@ jobs:
       # They are job-scoped (never workflow-level) and never valid in any
       # deployed environment.
       UPSTASH_REDIS_REST_URL: https://example.upstash.io
-      NEXTAUTH_URL: http://localhost:3100
+      NEXTAUTH_URL: http://127.0.0.1:3100
       PUSHER_APP_ID: "123456"
       NEXT_PUBLIC_PUSHER_APP_KEY: ci-only-placeholder
       PUSHER_APP_CLUSTER: ap2
@@ -156,7 +170,16 @@ jobs:
           package-manager-cache: false
 
       - name: Activate Yarn Classic
-        run: corepack prepare yarn@1.22.22 --activate
+        shell: bash
+        run: |
+          if [ "$(yarn --version 2>/dev/null || true)" != "1.22.22" ]; then
+            for attempt in 1 2 3; do
+              if corepack prepare yarn@1.22.22 --activate; then break; fi
+              if [ "$attempt" = 3 ]; then exit 1; fi
+              sleep "$((attempt * 3))"
+            done
+          fi
+          test "$(yarn --version)" = "1.22.22"
 
       - name: Install locked dependencies
         run: yarn install --frozen-lockfile --non-interactive
@@ -273,7 +296,16 @@ jobs:
           package-manager-cache: false
 
       - name: Activate Yarn Classic
-        run: corepack prepare yarn@1.22.22 --activate
+        shell: bash
+        run: |
+          if [ "$(yarn --version 2>/dev/null || true)" != "1.22.22" ]; then
+            for attempt in 1 2 3; do
+              if corepack prepare yarn@1.22.22 --activate; then break; fi
+              if [ "$attempt" = 3 ]; then exit 1; fi
+              sleep "$((attempt * 3))"
+            done
+          fi
+          test "$(yarn --version)" = "1.22.22"
 
       - name: Install locked dependencies
         run: yarn install --frozen-lockfile --non-interactive
@@ -458,7 +490,16 @@ jobs:
           package-manager-cache: false
 
       - name: Activate Yarn Classic
-        run: corepack prepare yarn@1.22.22 --activate
+        shell: bash
+        run: |
+          if [ "$(yarn --version 2>/dev/null || true)" != "1.22.22" ]; then
+            for attempt in 1 2 3; do
+              if corepack prepare yarn@1.22.22 --activate; then break; fi
+              if [ "$attempt" = 3 ]; then exit 1; fi
+              sleep "$((attempt * 3))"
+            done
+          fi
+          test "$(yarn --version)" = "1.22.22"
 
       - name: Install locked dependencies
         run: yarn install --frozen-lockfile --non-interactive

@@ -7,7 +7,7 @@ import { Bell, Search, Users } from 'lucide-react'
 import Image from 'next/image'
 import Link from 'next/link'
 import { usePathname, useRouter } from 'next/navigation'
-import { FC, useEffect, useMemo, useState } from 'react'
+import { FC, useEffect, useMemo, useRef, useState } from 'react'
 import toast from 'react-hot-toast'
 
 interface ChatListProps {
@@ -22,6 +22,7 @@ interface ExtendedMessage extends Message {
 }
 
 const ChatList: FC<ChatListProps> = ({ friends, sessionId, initialUnreadCounts = {} }) => {
+  const seenCommunityNotifications = useRef(new Set<string>())
   const router = useRouter()
   const pathName = usePathname()
   const [unreadCounts, setUnreadCounts] = useState<Record<string, number>>(initialUnreadCounts)
@@ -120,14 +121,34 @@ const ChatList: FC<ChatListProps> = ({ friends, sessionId, initialUnreadCounts =
       })
     }
 
-    const chatHandler = (message: ExtendedMessage) => {
+    let groupRefreshSequence = 0
+    let groupSubscriptionDisposed = false
+    const groupUpdatedHandler = (updated: Group | { id: string; refresh: true }) => {
+      if ("refresh" in updated) {
+        const sequence = ++groupRefreshSequence
+        void axios.get<Group[]>("/api/group/list").then(({ data }) => {
+          if (groupSubscriptionDisposed || sequence !== groupRefreshSequence) return
+          const group = data.find(item => item.id === updated.id)
+          if (group) setGroups(prev => prev.map(item => item.id === group.id ? group : item))
+        }).catch(error => console.error("Failed to refresh group:", error))
+      } else {
+        groupRefreshSequence++
+        setGroups(prev => prev.map(item => item.id === updated.id ? updated : item))
+      }
+    }
+    const groupRemovedHandler = ({ groupId }: { groupId: string }) => {
+      groupRefreshSequence++
+      setGroups(prev => prev.filter(item => item.id !== groupId))
+    }
+
+    const chatHandler = (message: ExtendedMessage, durable = false) => {
       const isGroup = message.receiverId?.startsWith('group--')
       const chatId = isGroup ? message.receiverId : chatHrefConstructor(sessionId, message.senderId)
       const isCurrentlyViewingChat = pathName === `/dashboard/chats/${chatId}`
 
       if (!isCurrentlyViewingChat) {
         // Increment unread count for this conversation in real time
-        setUnreadCounts((prev) => ({
+        if (!durable) setUnreadCounts((prev) => ({
           ...prev,
           [chatId]: (Number(prev[chatId]) || 0) + 1,
         }))
@@ -176,9 +197,45 @@ const ChatList: FC<ChatListProps> = ({ friends, sessionId, initialUnreadCounts =
       }
     }
 
+    let draining = false
+    const drainCommunityNotifications = async () => {
+      if (draining || groupSubscriptionDisposed) return
+      draining = true
+      try {
+        for (let batch = 0; batch < 4 && !groupSubscriptionDisposed; batch++) {
+          const { data } = await axios.get<{ notifications: { message: ExtendedMessage; receipt: string }[]; unreadCounts: Record<string, number>; hasMore: boolean }>("/api/community/notifications")
+          if (groupSubscriptionDisposed) return
+          setUnreadCounts(data.unreadCounts || {})
+          const receipts: string[] = []
+          for (const { message, receipt } of data.notifications) {
+            if (!seenCommunityNotifications.current.has(message.id)) {
+              chatHandler(message, true)
+              seenCommunityNotifications.current.add(message.id)
+            }
+            receipts.push(receipt)
+          }
+          if (receipts.length) {
+            await axios.post("/api/community/notifications", { receipts })
+            for (const { message } of data.notifications) seenCommunityNotifications.current.delete(message.id)
+          }
+          if (!data.hasMore) break
+        }
+      } catch {
+        // Unacknowledged records remain durable; the next poll retries.
+      } finally { draining = false }
+    }
+    const wakeCommunityNotifications = () => { void drainCommunityNotifications() }
+    const notificationTimer = window.setInterval(wakeCommunityNotifications, 15000)
+    window.addEventListener("online", wakeCommunityNotifications)
+    window.addEventListener("focus", wakeCommunityNotifications)
+    pusherClient.bind("community_notification_pending", wakeCommunityNotifications)
+    wakeCommunityNotifications()
+
     pusherClient.bind('new_message', chatHandler)
     pusherClient.bind('new_friend', newFriendHandler)
     pusherClient.bind('new_group', newGroupHandler)
+    pusherClient.bind('group_updated', groupUpdatedHandler)
+    pusherClient.bind('group_removed', groupRemovedHandler)
 
     // 2. Global presence channel for active status
     const presenceChannelKey = toPusherKey('presence-online-users')
@@ -213,7 +270,14 @@ const ChatList: FC<ChatListProps> = ({ friends, sessionId, initialUnreadCounts =
       pusherClient.unsubscribe(presenceChannelKey)
       pusherClient.unbind('new_message', chatHandler)
       pusherClient.unbind('new_friend', newFriendHandler)
+      groupSubscriptionDisposed = true
+      window.clearInterval(notificationTimer)
+      window.removeEventListener("online", wakeCommunityNotifications)
+      window.removeEventListener("focus", wakeCommunityNotifications)
+      pusherClient.unbind("community_notification_pending", wakeCommunityNotifications)
       pusherClient.unbind('new_group', newGroupHandler)
+      pusherClient.unbind('group_updated', groupUpdatedHandler)
+      pusherClient.unbind('group_removed', groupRemovedHandler)
     }
   }, [pathName, sessionId, router])
 

@@ -93,14 +93,23 @@ test("community: duplicate group selections are rejected before persistence", as
   assert.equal(h.getSetMembers("communities").length, 0);
 });
 
-test("community home presents announcements and linked group chats together like WhatsApp Communities", () => {
+test("community overview retains announcements and linked chats and exposes six dedicated sections", () => {
   const fs = require("node:fs");
   const path = require("node:path");
   const source = fs.readFileSync(path.join(__dirname, "../src/components/Chat/WhatsAppCommunities.tsx"), "utf8");
-  assert.match(source, /useState<"home" \| "members">\("home"\)/);
-  assert.match(source, /activeTab === "home" && <section/);
+  for (const [id,label] of [["home","Overview"],["announcements","Announcements"],["groups","Groups"],["polls","Polls"],["events","Events"],["members","Members"]]) {
+    assert.ok(source.includes('id:"'+id+'",label:"'+label+'"'), label+" navigation must be present");
+  }
+  assert.match(source, /activeTab === "home" \|\| activeTab === "announcements"/);
+  assert.match(source, /activeTab === "home" \|\| activeTab === "groups"/);
+  assert.match(source, /section=\{activeTab\}/);
+  assert.match(source, /aria-current=/);
   assert.match(source, /Group chats in this community/);
   assert.match(source, /Open group chat/);
   assert.match(source, /Community announcements/);
-  assert.doesNotMatch(source, /id:"groups",label:"Groups"/);
+  const panel = fs.readFileSync(path.join(__dirname, "../src/components/Chat/GroupFeaturesPanel.tsx"), "utf8");
+  assert.match(panel, /if \(embedded\) return isOpen/);
+  assert.ok(panel.includes('section !== "events"'));
+  assert.ok(panel.includes('section !== "polls"'));
+  assert.match(panel, /featureFeeds\.subscribe/);
 });

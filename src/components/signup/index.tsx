@@ -45,6 +45,9 @@ const Signup: FC<SignupProps> = () => {
     const [otpBusy, setOtpBusy] = useState(false)
     const [otpMessage, setOtpMessage] = useState<string | null>(null)
     const [resendSeconds, setResendSeconds] = useState(0)
+    const [hydrated, setHydrated] = useState(false)
+
+    useEffect(() => { setHydrated(true) }, [])
 
     useEffect(() => {
         if (resendSeconds <= 0) return
@@ -289,7 +292,7 @@ const Signup: FC<SignupProps> = () => {
                     )}
 
                     {/* Form */}
-                    <form onSubmit={handleSignup} className="space-y-4">
+                    <form onSubmit={handleSignup} data-hydrated={hydrated ? "true" : "false"} className="space-y-4">
                         {/* Name */}
                         <div className="space-y-1.5">
                             <label htmlFor="signup-name" className="block text-xs font-medium text-slate-300">
@@ -335,7 +338,7 @@ const Signup: FC<SignupProps> = () => {
                                 <span className={emailVerified ? "inline-flex items-center gap-1.5 text-xs text-emerald-400" : "text-[11px] text-slate-500"}>
                                     {emailVerified ? <><CheckCircle2 className="h-3.5 w-3.5" /> Email verified</> : "Verify your email to continue"}
                                 </span>
-                                <button type="button" onClick={sendEmailOtp} disabled={otpBusy || emailVerified || resendSeconds > 0 || !email.trim()} className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-500/40 bg-indigo-500/10 px-3 py-1.5 text-xs font-semibold text-indigo-300 hover:bg-indigo-500/20 disabled:cursor-not-allowed disabled:opacity-50">
+                                <button type="button" onClick={sendEmailOtp} disabled={!hydrated || otpBusy || emailVerified || resendSeconds > 0 || !email.trim()} className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-500/40 bg-indigo-500/10 px-3 py-1.5 text-xs font-semibold text-indigo-300 hover:bg-indigo-500/20 disabled:cursor-not-allowed disabled:opacity-50">
                                     {otpBusy && !otpOpen ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Mail className="h-3.5 w-3.5" />}
                                     {emailVerified ? "Verified" : resendSeconds > 0 ? "Code sent" : "Send OTP"}
                                 </button>
@@ -456,7 +459,7 @@ const Signup: FC<SignupProps> = () => {
                         {/* Submit Button */}
                         <button
                             type="submit"
-                            disabled={isLoading || isGoogleLoading}
+                            disabled={!hydrated || isLoading || isGoogleLoading}
                             className="w-full flex items-center justify-center gap-2 py-2.5 px-4 rounded-xl text-sm font-semibold text-white bg-gradient-to-r from-indigo-600 via-indigo-500 to-violet-600 hover:from-indigo-500 hover:to-violet-500 active:scale-[0.98] shadow-lg shadow-indigo-600/25 disabled:opacity-60 disabled:cursor-not-allowed transition duration-150 cursor-pointer mt-2"
                         >
                             {isLoading ? (
@@ -511,7 +514,7 @@ const Signup: FC<SignupProps> = () => {
                     <button
                         type="button"
                         onClick={signupWithGoogle}
-                        disabled={isGoogleLoading || isLoading}
+                        disabled={!hydrated || isGoogleLoading || isLoading}
                         className="w-full flex items-center justify-center gap-3 py-2.5 px-4 rounded-xl text-sm font-medium text-slate-200 bg-slate-950/70 hover:bg-slate-800/80 border border-slate-800 hover:border-slate-700 active:scale-[0.98] shadow-sm disabled:opacity-60 disabled:cursor-not-allowed transition duration-150 cursor-pointer"
                     >
                         {isGoogleLoading ? (

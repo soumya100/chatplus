@@ -118,7 +118,7 @@ async function submitSignupExpecting(page, engine, password, confirmation, expec
       lastError = error.message;
       const state = await page.evaluate(() => ({
         url: location.href,
-        values: [...document.querySelectorAll("input")].map(i => `${i.getAttribute("placeholder") || i.type}=${JSON.stringify(i.value.slice(0, 12))}`).join(" | "),
+        values: [...document.querySelectorAll("input")].map(i => `${i.type}:length=${i.value.length}`).join(" | "),
         visibleErrors: [...document.querySelectorAll("span")].map(s => s.textContent).filter(t => t && (t.includes("match") || t.includes("satisfy"))).slice(0, 2),
       }));
       console.warn(`${engine}: attempt failed: ${lastError.split("\n")[0]} :: ${state.url} :: ${state.values} :: errors=${JSON.stringify(state.visibleErrors)} :: pageErrors=${JSON.stringify(pageErrors.slice(0, 3))} :: failedRequests=${JSON.stringify(failedRequests.slice(0, 3))}`);
@@ -179,6 +179,9 @@ async function exerciseBrowser(name, browserType) {
     // page and every other network error remain visible to the assertion.
     const requestUrlObject = new URL(requestUrl);
     const isRscRequest = requestUrlObject.searchParams.has("_rsc");
+    // SessionProvider fetches the current session in the background; a full
+    // document navigation can cancel that GET in Firefox without a server error.
+    const isNextAuthSessionRequest = requestUrlObject.pathname === "/api/auth/session";
     // Firefox can abort its browser-managed favicon request while the test navigates between pages.
     // This is not an application resource failure; only known GET cancellation errors are ignored.
     const isFaviconRequest = /\/(?:icon\.svg|favicon\.ico)$/.test(requestUrlObject.pathname);
@@ -201,7 +204,7 @@ async function exerciseBrowser(name, browserType) {
     const expectedNavigationAbort =
       request.method() === "GET" &&
       knownBrowserAbort &&
-      (isRscRequest || isFaviconRequest || isNextStaticAsset);
+      (isRscRequest || isFaviconRequest || isNextStaticAsset || isNextAuthSessionRequest);
     if (!expectedNavigationAbort) {
       failedRequests.push(`${request.method()} ${requestUrl}: ${errorText}`);
     }
@@ -224,6 +227,47 @@ async function exerciseBrowser(name, browserType) {
     await togglePasswordVisibility(page, passwordSelector, true, name);
     await togglePasswordVisibility(page, passwordSelector, false, name);
 
+    // Exercise email login with a synthetic challenge; never send real mail.
+    let emailRequests = 0;
+    await page.route("**/api/auth/email-login", async route => {
+      assert.equal(route.request().method(), "POST");
+      assert.equal(route.request().postDataJSON().email, "smoke@example.test");
+      emailRequests++;
+      await route.fulfill({ status: 200, json: { challengeToken: "b".repeat(64) } });
+    });
+    await page.getByRole("button", { name: "Email OTP", exact: true }).click();
+    await page.locator("#login-email").fill("smoke@example.test");
+    await page.getByRole("button", { name: "Send sign-in code", exact: true }).click();
+    await page.locator("#login-otp").waitFor({ state: "visible" });
+    await page.locator("#login-otp").fill("123456");
+    assert.equal(await page.locator("#login-otp").inputValue(), "123456");
+    assert.equal(emailRequests, 1);
+    await page.locator("#login-email").fill("changed@example.test");
+    await page.locator("#login-otp").waitFor({ state: "hidden" });
+    assert.equal(await page.getByRole("button", { name: "Verify email and sign in" }).isDisabled(), true);
+    await page.getByRole("button", { name: "Password", exact: true }).click();
+    await page.locator(passwordSelector).waitFor({ state: "visible" });
+    await page.unroute("**/api/auth/email-login");
+
+    // Simulate a restricted session only for UI coverage, not server authorization.
+    await page.route("**/api/auth/session", async route => {
+      await route.fulfill({ status: 200, json: {
+        user: { id: "", mfaPending: true, isSuperAdmin: false },
+        expires: new Date(Date.now() + 300000).toISOString()
+      } });
+    });
+    await page.goto(`${baseUrl}/login`, { waitUntil: "domcontentloaded" });
+    await page.getByRole("heading", { name: "Verify it's you" }).waitFor();
+    assert.equal(await page.locator("#login-password").count(), 0);
+    await page.locator("#mfa-code").fill("123456");
+    await page.getByRole("button", { name: "Recovery code", exact: true }).click();
+    assert.equal(await page.locator("#mfa-code").inputValue(), "");
+    await page.locator("#mfa-code").fill("ABCD-1234-ABCD-1234");
+    assert.equal(await page.locator("#mfa-code").inputValue(), "ABCD-1234-ABCD-1234");
+    await page.getByRole("button", { name: "Authenticator app", exact: true }).click();
+    assert.equal(await page.locator("#mfa-code").inputValue(), "");
+    await page.unroute("**/api/auth/session");
+
     await page.goto(`${baseUrl}/forgot-password`, { waitUntil: "domcontentloaded" });
     await page.getByRole("heading", { name: /forgot your password/i }).waitFor();
     await page.locator("#reset-request-email").waitFor({ state: "visible" });
@@ -235,12 +279,14 @@ async function exerciseBrowser(name, browserType) {
 
     await page.goto(`${baseUrl}/signup`, { waitUntil: "domcontentloaded" });
     await page.getByRole("heading", { name: /create an account/i }).waitFor();
-    await page.locator("#signup-name").fill("Smoke Test");
-    await page.locator("#signup-email").fill("smoke@example.test");
-    await page.locator("#signup-password").fill("Abcdef12!");
-    await page.locator("#signup-confirm-password").fill("Abcdef12!");
-    await page.getByRole("button", { name: "Create Account" }).click();
-    await page.getByText(/verify your email address using the OTP/i).waitFor();
+    await page.locator('form[data-hydrated="true"]').waitFor({ state: "visible" });
+    for (const { selector, value, label } of SIGNUP_FIELDS) {
+      await fillSignupField(page, selector, value, label);
+    }
+    await fillSignupField(page, "#signup-password", "Abcdef12!", "password");
+    await fillSignupField(page, "#signup-confirm-password", "Abcdef12!", "confirm");
+    await page.getByRole("button", { name: "Create Account", exact: true }).click();
+    await page.getByRole("alert").filter({ hasText: /verify your email address using the OTP/i }).waitFor();
     await page.getByRole("button", { name: "Send OTP" }).click();
     await page.getByRole("dialog", { name: /verify your email/i }).waitFor();
     await page.locator("#signup-otp").fill("123456");

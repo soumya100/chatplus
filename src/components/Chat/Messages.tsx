@@ -702,7 +702,16 @@ const Messages: FC<MessagesProps> = ({
               className='flex justify-center my-3 select-none'
             >
               <div className='flex items-center gap-1.5 px-3.5 py-1 rounded-full bg-gray-100 dark:bg-zinc-800 text-[11px] font-medium text-gray-500 dark:text-zinc-400 border border-gray-200 dark:border-zinc-700/60 shadow-2xs max-w-sm text-center'>
-                <span>{message.text}</span>
+                <div className="min-w-0 space-y-2">
+                  {message.text && <span className="block whitespace-pre-wrap break-words">{message.text}</span>}
+                  {message.communityId && message.communityAnnouncementId && message.mediaType === 'file' && message.mediaUrl?.startsWith('/api/community/' + encodeURIComponent(message.communityId) + '/announcements?attachment=') && (
+                    <a href={message.mediaUrl} download={message.fileName || 'attachment'} className="inline-flex max-w-full items-center gap-2 rounded-lg border border-gray-300 px-3 py-2 font-semibold text-indigo-700 hover:underline dark:border-zinc-600 dark:text-indigo-300">
+                      <FileText size={16} className="shrink-0" aria-hidden="true"/>
+                      <span className="break-all">{message.fileName || 'Attachment'}</span>
+                      <Download size={14} className="shrink-0" aria-hidden="true"/>
+                    </a>
+                  )}
+                </div>
               </div>
             </div>
           )
@@ -1075,7 +1084,7 @@ const Messages: FC<MessagesProps> = ({
                         </p>
                       )}
                       {isGroupChat && !message.isDeleted && message.featureType && message.featureId && (
-                        <FeatureMessageCard groupId={chatId.replace('group--', '')} featureType={message.featureType} featureId={message.featureId} />
+                        <FeatureMessageCard sessionId={sessionId} groupId={chatId.replace('group--', '')} featureType={message.featureType} featureId={message.featureId} communityId={message.communityId} />
                       )}
 
                       {/* If only media and no text, render timestamp and status below media */}

@@ -1,0 +1,6 @@
+title = "ChatPlus Gitleaks configuration"
+
+[[allowlists]]
+description = "Documented non-secret placeholder in the older authenticator example environment file"
+paths = ['''(^|/)\.env\.example$''']
+regexes = ['''^replace_with_64_hex_characters$''']

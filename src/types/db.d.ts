@@ -4,7 +4,16 @@ interface User {
     image: string,
     id: string,
     password?: string,
-    createdAt?: number
+    createdAt?: number,
+    auth?: {
+        sessionVersion?: number,
+        totp?: {
+            enabled: boolean,
+            encryptedSecret?: string,
+            enabledAt?: number,
+            disabledAt?: number
+        }
+    }
 }
 
 interface Message {
@@ -29,6 +38,8 @@ interface Message {
     senderImg?: string,
     featureType?: "poll" | "event" | "announcement",
     featureId?: string,
+    communityId?: string,
+    communityAnnouncementId?: string,
     replyTo?: {
         id: string,
         senderName: string,

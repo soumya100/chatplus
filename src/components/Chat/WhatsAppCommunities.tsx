@@ -1,14 +1,18 @@
 "use client"
 
-import { FormEvent, useCallback, useEffect, useMemo, useState } from "react"
+import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react"
 import axios from "axios"
+import { reserveCommunityRequest, completeCommunityRequest, ExpiredCommunityRequestError, type PendingRequest } from "@/lib/community-pending-request"
+import ExpiredCommunityRetryNotice from "@/components/Chat/ExpiredCommunityRetryNotice"
 import Link from "next/link"
 import CommunityGroupCreator from "@/components/Chat/CommunityGroupCreator"
+import dynamic from "next/dynamic"
+const CommunityActivities = dynamic(() => import("@/components/Chat/GroupFeaturesPanel"), { ssr: false })
 import toast from "react-hot-toast"
-import { Bell, Check, ChevronRight, Layers3, LogOut, Megaphone, Network, Plus, Search, Send, Shield, Trash2, UserPlus, Users, X } from "lucide-react"
+import { Bell, CalendarDays, Check, ChevronRight, Layers3, LogOut, Megaphone, Network, Plus, Search, Send, Shield, Trash2, UserPlus, Users, Vote, X } from "lucide-react"
 
 type CommunityMember = { id: string; name: string; image?: string }
-type Announcement = { id: string; authorId: string; authorName: string; text: string; createdAt: number }
+type Announcement = { id: string; authorId: string; authorName: string; text: string; createdAt: number; attachment?: { id: string; fileName: string; fileSize: number } }
 type Community = {
   id: string; name: string; description?: string; groupIds: string[]; ownerId: string;
   memberIds: string[]; members?: CommunityMember[]; adminIds?: string[];
@@ -21,17 +25,22 @@ export default function WhatsAppCommunities({ groups, sessionId }: Props) {
   const [invites, setInvites] = useState<Community[]>([])
   const [selectedId, setSelectedId] = useState("")
   const [announcements, setAnnouncements] = useState<Announcement[]>([])
-  const [activeTab, setActiveTab] = useState<"home" | "members">("home")
+  const [activeTab, setActiveTab] = useState<"home" | "announcements" | "groups" | "polls" | "events" | "members">("home")
   const [loading, setLoading] = useState(true)
   const [announcementText, setAnnouncementText] = useState("")
+  const [announcementFile, setAnnouncementFile] = useState<File | null>(null)
+  const attachmentInput = useRef<HTMLInputElement | null>(null)
+  const announcementSending = useRef(false)
   const [memberEmail, setMemberEmail] = useState("")
   const [groupToAdd, setGroupToAdd] = useState("")
   const [availableGroups, setAvailableGroups] = useState<Group[]>(groups)
   const [showCreateGroup, setShowCreateGroup] = useState(false)
+  const [activityCommunityId, setActivityCommunityId] = useState<string | null>(null)
   const [showCreate, setShowCreate] = useState(false)
   const [newName, setNewName] = useState("")
   const [newDescription, setNewDescription] = useState("")
   const [busy, setBusy] = useState(false)
+  const [expiredPending, setExpiredPending] = useState<PendingRequest | null>(null)
   const [confirmAction, setConfirmAction] = useState<"leave" | "delete" | null>(null)
   const [query, setQuery] = useState("")
 
@@ -108,15 +117,30 @@ export default function WhatsAppCommunities({ groups, sessionId }: Props) {
 
   const postAnnouncement = async (event: FormEvent) => {
     event.preventDefault()
-    if (!selected || !announcementText.trim() || busy) return
+    if (!selected || (!announcementText.trim() && !announcementFile) || busy || announcementSending.current) return
+    const text = announcementText.trim()
+    const file = announcementFile
+    announcementSending.current = true
     setBusy(true)
     try {
-      await axios.post(`/api/community/${encodeURIComponent(selected.id)}/announcements`, { text: announcementText.trim() })
-      setAnnouncementText("")
+      const endpoint = `/api/community/${encodeURIComponent(selected.id)}/announcements`
+      const fingerprint = file ? { name: file.name, size: file.size, digest: Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", await file.arrayBuffer())), byte => byte.toString(16).padStart(2, "0")).join("") } : null
+      const pending = await reserveCommunityRequest(JSON.stringify([sessionId, endpoint]), { text, ...(fingerprint ? { attachment: fingerprint } : {}) })
+      if (file) {
+        const form = new FormData()
+        form.append("text", text)
+        form.append("requestId", pending.requestId)
+        form.append("file", file)
+        await axios.post(endpoint, form)
+      } else await axios.post(endpoint, { text, requestId: pending.requestId })
+      await completeCommunityRequest(pending).catch(() => { toast.error("Published, but the local retry record could not be cleared.") })
+      setAnnouncementText(current => current.trim() === text ? "" : current)
+      setAnnouncementFile(current => current === file ? null : current)
+      if (attachmentInput.current) attachmentInput.current.value = ""
       await loadAnnouncements(selected.id)
       toast.success("Announcement posted")
-    } catch (error: any) { toast.error(error?.response?.data?.message || "Unable to post announcement") }
-    finally { setBusy(false) }
+    } catch (error: any) { if (error instanceof ExpiredCommunityRequestError) setExpiredPending(error.pending); toast.error(error?.response?.data?.message || error?.message || "Unable to post announcement") }
+    finally { announcementSending.current = false; setBusy(false) }
   }
 
   const invite = async (event: FormEvent) => {
@@ -163,7 +187,7 @@ export default function WhatsAppCommunities({ groups, sessionId }: Props) {
     <section className="grid min-h-[620px] overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm dark:border-white/10 dark:bg-slate-900 lg:grid-cols-[300px_minmax(0,1fr)]">
       <aside className="border-b border-slate-200 bg-slate-50/80 dark:border-white/10 dark:bg-slate-950/30 lg:border-b-0 lg:border-r">
         <div className="border-b border-slate-200 p-4 dark:border-white/10"><h2 className="text-sm font-semibold text-slate-900 dark:text-white">Your communities</h2><div className="relative mt-3"><Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400"/><input value={query} onChange={event => setQuery(event.target.value)} placeholder="Search" aria-label="Search communities" className="w-full rounded-xl border border-slate-200 bg-white py-2 pl-9 pr-3 text-xs outline-none focus:border-indigo-400 dark:border-white/10 dark:bg-slate-900 dark:text-white"/></div></div>
-        <div className="max-h-[300px] space-y-1 overflow-y-auto p-2 lg:max-h-[560px]">{filtered.map(item => <button type="button" key={item.id} onClick={() => {setSelectedId(item.id);setActiveTab("home")}} className={`flex w-full items-center gap-3 rounded-xl p-3 text-left transition ${selectedId === item.id ? "bg-emerald-50 ring-1 ring-emerald-200 dark:bg-emerald-400/10 dark:ring-emerald-400/20" : "hover:bg-white dark:hover:bg-white/[0.04]"}`}><span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-emerald-100 text-emerald-700 dark:bg-emerald-400/15 dark:text-emerald-300"><Users size={18}/></span><span className="min-w-0 flex-1"><span className="block truncate text-sm font-semibold text-slate-800 dark:text-slate-100">{item.name}</span><span className="mt-0.5 block text-[11px] text-slate-500">{item.groupIds?.length || 0} groups · {item.memberIds?.length || 0} members</span></span><ChevronRight size={15} className="text-slate-400"/></button>)}
+        <div className="max-h-[300px] space-y-1 overflow-y-auto p-2 lg:max-h-[560px]">{filtered.map(item => <button type="button" key={item.id} onClick={() => {setSelectedId(item.id);setActiveTab("home");setActivityCommunityId(null);setExpiredPending(null);setShowCreateGroup(false);setGroupToAdd("");setAnnouncementText("");setAnnouncementFile(null);setMemberEmail("");setConfirmAction(null)}} className={`flex w-full items-center gap-3 rounded-xl p-3 text-left transition ${selectedId === item.id ? "bg-emerald-50 ring-1 ring-emerald-200 dark:bg-emerald-400/10 dark:ring-emerald-400/20" : "hover:bg-white dark:hover:bg-white/[0.04]"}`}><span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-emerald-100 text-emerald-700 dark:bg-emerald-400/15 dark:text-emerald-300"><Users size={18}/></span><span className="min-w-0 flex-1"><span className="block truncate text-sm font-semibold text-slate-800 dark:text-slate-100">{item.name}</span><span className="mt-0.5 block text-[11px] text-slate-500">{item.groupIds?.length || 0} groups · {item.memberIds?.length || 0} members</span></span><ChevronRight size={15} className="text-slate-400"/></button>)}
           {!filtered.length && <div className="px-3 py-8 text-center text-xs text-slate-500">{communities.length ? "No communities match your search." : "You haven't joined a community yet."}</div>}
         </div>
       </aside>
@@ -171,15 +195,42 @@ export default function WhatsAppCommunities({ groups, sessionId }: Props) {
       <div className="min-w-0">
         {!selected ? <div className="flex min-h-[500px] flex-col items-center justify-center p-8 text-center"><span className="flex h-14 w-14 items-center justify-center rounded-2xl bg-emerald-50 text-emerald-600 dark:bg-emerald-400/10 dark:text-emerald-300"><Network size={25}/></span><h2 className="mt-4 text-lg font-semibold text-slate-900 dark:text-white">Your community space</h2><p className="mt-2 max-w-sm text-sm text-slate-500 dark:text-slate-400">Create a community to bring related group chats and their members together.</p><button type="button" onClick={() => setShowCreate(true)} className="mt-5 rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white">Create your first community</button></div> : <>
           <header className="flex flex-wrap items-start justify-between gap-3 border-b border-slate-200 p-4 sm:p-5 dark:border-white/10"><div className="flex min-w-0 items-center gap-3"><div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl bg-emerald-100 text-emerald-700 dark:bg-emerald-400/15 dark:text-emerald-300"><Users size={22}/></div><div className="min-w-0"><h2 className="truncate text-lg font-bold text-slate-900 dark:text-white">{selected.name}</h2><p className="mt-0.5 line-clamp-2 text-xs text-slate-500 dark:text-slate-400">{selected.description || "A shared space for related groups and announcements."}</p><p className="mt-1 text-[11px] text-slate-400">{selected.groupIds?.length || 0} groups · {selected.memberIds?.length || 0} members {selected.isAdmin ? "· Admin" : ""}</p></div></div><div className="flex items-center gap-1.5"><button type="button" onClick={() => setConfirmAction(selected.isOwner || selected.isSuperAdmin ? "delete" : "leave")} className="rounded-lg border border-slate-200 p-2 text-slate-500 hover:bg-slate-50 dark:border-white/10 dark:hover:bg-white/5" aria-label={selected.isOwner || selected.isSuperAdmin ? "Delete community" : "Leave community"}>{selected.isOwner || selected.isSuperAdmin ? <Trash2 size={15}/> : <LogOut size={15}/>}</button></div></header>
-          <nav aria-label="Community sections" className="flex gap-1 overflow-x-auto border-b border-slate-200 px-3 dark:border-white/10">{([{id:"home",label:"Home",icon:Network},{id:"members",label:"Members",icon:Users}] as const).map(tab => <button type="button" key={tab.id} onClick={() => setActiveTab(tab.id)} aria-current={activeTab===tab.id?"page":undefined} className={`inline-flex shrink-0 items-center gap-2 border-b-2 px-3 py-3 text-xs font-semibold ${activeTab===tab.id?"border-emerald-500 text-emerald-700 dark:text-emerald-300":"border-transparent text-slate-500 hover:text-slate-800 dark:hover:text-slate-200"}`}><tab.icon size={14}/>{tab.label}</button>)}</nav>
+          <nav aria-label="Community sections" className="flex gap-1 overflow-x-auto border-b border-slate-200 px-3 dark:border-white/10">{([{id:"home",label:"Overview",icon:Network},{id:"announcements",label:"Announcements",icon:Megaphone},{id:"groups",label:"Groups",icon:Layers3},{id:"polls",label:"Polls",icon:Vote},{id:"events",label:"Events",icon:CalendarDays},{id:"members",label:"Members",icon:Users}] as const).map(tab => <button type="button" key={tab.id} onClick={() => { setActiveTab(tab.id); setActivityCommunityId(null); setShowCreateGroup(false) }} aria-current={activeTab===tab.id?"page":undefined} className={`inline-flex shrink-0 items-center gap-2 border-b-2 px-3 py-3 text-xs font-semibold ${activeTab===tab.id?"border-emerald-500 text-emerald-700 dark:text-emerald-300":"border-transparent text-slate-500 hover:text-slate-800 dark:hover:text-slate-200"}`}><tab.icon size={14}/>{tab.label}</button>)}</nav>
 
           <div className="p-4 sm:p-5">
-            {activeTab === "home" && <section className="space-y-4"><div className="rounded-xl border border-emerald-100 bg-emerald-50/70 p-3 dark:border-emerald-400/15 dark:bg-emerald-400/[0.06]"><div className="flex items-center gap-2 text-xs font-semibold text-emerald-800 dark:text-emerald-200"><Megaphone size={14}/> Community announcements</div><p className="mt-1 text-xs leading-relaxed text-emerald-800/80 dark:text-emerald-100/70">This is the community announcement group. Admins post updates here; members can read them. Your linked group chats appear below.</p></div>
-              {selected.isAdmin && <form onSubmit={postAnnouncement} className="rounded-xl border border-slate-200 p-3 dark:border-white/10"><label htmlFor="community-announcement" className="mb-2 block text-xs font-semibold text-slate-700 dark:text-slate-200">Post an announcement</label><textarea id="community-announcement" value={announcementText} onChange={event => setAnnouncementText(event.target.value)} maxLength={2000} rows={3} placeholder="Share an update with the community…" className="w-full resize-y rounded-xl border border-slate-200 bg-slate-50 p-3 text-sm outline-none focus:border-emerald-400 dark:border-white/10 dark:bg-slate-950 dark:text-white"/><div className="mt-2 flex justify-end"><button type="submit" disabled={busy || !announcementText.trim()} className="inline-flex items-center gap-2 rounded-lg bg-emerald-600 px-3 py-2 text-xs font-semibold text-white disabled:opacity-50"><Send size={13}/> Publish</button></div></form>}
-              {announcements.length ? <div className="space-y-3">{announcements.map(item => <article key={item.id} className="rounded-xl border border-slate-200 p-4 dark:border-white/10"><div className="flex items-center justify-between gap-3"><span className="text-xs font-semibold text-slate-800 dark:text-slate-100">{item.authorName}</span><time className="text-[10px] text-slate-400" dateTime={new Date(item.createdAt).toISOString()}>{new Date(item.createdAt).toLocaleString()}</time></div><p className="mt-2 whitespace-pre-wrap break-words text-sm leading-relaxed text-slate-700 dark:text-slate-200">{item.text}</p></article>)}</div> : <div className="rounded-xl border border-dashed border-slate-200 px-4 py-10 text-center dark:border-white/10"><Megaphone size={23} className="mx-auto text-slate-400"/><p className="mt-2 text-sm font-semibold text-slate-700 dark:text-slate-200">No announcements yet</p><p className="mt-1 text-xs text-slate-500">Community admins can post updates here.</p></div>}
+            {expiredPending && <ExpiredCommunityRetryNotice key={expiredPending.requestId} pending={expiredPending} onDismiss={() => setExpiredPending(null)} />}
+            {activeTab === "home" && <div className="mb-5 space-y-4">
+              <div className="rounded-2xl border border-slate-200 bg-gradient-to-br from-slate-50 to-indigo-50/60 p-5 dark:border-white/10 dark:from-slate-800/70 dark:to-indigo-950/30">
+                <p className="text-xs font-semibold uppercase tracking-wider text-indigo-700 dark:text-indigo-300">Community overview</p>
+                <h2 className="mt-2 text-xl font-semibold tracking-tight text-slate-900 dark:text-white">{selected.name}</h2>
+                <p className="mt-2 break-words text-sm leading-relaxed text-slate-600 dark:text-slate-300">{selected.description || "Connect with your groups, share updates and plan activities together."}</p>
+                <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-3">
+                  <button type="button" onClick={() => setActiveTab("groups")} className="rounded-xl border border-slate-200 bg-white p-3 text-left dark:border-white/10 dark:bg-white/5"><span className="block text-xl font-semibold tabular-nums">{selected.groupIds.length}</span><span className="text-xs text-slate-600 dark:text-slate-300">Linked groups</span></button>
+                  <button type="button" onClick={() => setActiveTab("members")} className="rounded-xl border border-slate-200 bg-white p-3 text-left dark:border-white/10 dark:bg-white/5"><span className="block text-xl font-semibold tabular-nums">{selected.memberIds.length}</span><span className="text-xs text-slate-600 dark:text-slate-300">Members</span></button>
+                  <button type="button" onClick={() => setActiveTab("announcements")} className="rounded-xl border border-slate-200 bg-white p-3 text-left dark:border-white/10 dark:bg-white/5"><span className="block text-xl font-semibold tabular-nums">{announcements.length}</span><span className="text-xs text-slate-600 dark:text-slate-300">Recent announcements</span></button>
+                </div>
+              </div>
+            <div className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-indigo-200 bg-indigo-50/60 p-3 dark:border-indigo-400/20 dark:bg-indigo-400/[0.06]">
+              <div><h3 className="text-sm font-semibold text-slate-900 dark:text-white">Community activity</h3><p className="mt-1 text-xs text-slate-500 dark:text-slate-400">Shared polls, events and attendance across linked groups.</p></div>
+              <button type="button" onClick={() => setActivityCommunityId(selected.id)} className="rounded-xl bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-500">Polls &amp; events</button>
+            </div>
+            </div>}
+            {(activeTab === "polls" || activeTab === "events") && <CommunityActivities key={selected.id + ":" + activeTab} isOpen embedded section={activeTab} onClose={() => setActiveTab("home")} groupId="" communityId={selected.id} sessionId={sessionId} isAdmin={Boolean(selected.isAdmin)} />}
+
+            {activityCommunityId === selected.id && <CommunityActivities key={selected.id} isOpen onClose={() => setActivityCommunityId(null)} groupId="" communityId={selected.id} sessionId={sessionId} isAdmin={Boolean(selected.isAdmin)} />}
+            {(activeTab === "home" || activeTab === "announcements") && <section className="space-y-4"><div className="rounded-xl border border-emerald-100 bg-emerald-50/70 p-3 dark:border-emerald-400/15 dark:bg-emerald-400/[0.06]"><div className="flex items-center gap-2 text-xs font-semibold text-emerald-800 dark:text-emerald-200"><Megaphone size={14}/> Community announcements</div><p className="mt-1 text-xs leading-relaxed text-emerald-800/80 dark:text-emerald-100/70">This is the community announcement group. Admins post updates here; members can read them. Your linked group chats appear below.</p></div>
+              {selected.isAdmin && <form onSubmit={postAnnouncement} className="rounded-xl border border-slate-200 p-3 dark:border-white/10"><label htmlFor="community-announcement" className="mb-2 block text-xs font-semibold text-slate-700 dark:text-slate-200">Post an announcement</label><textarea id="community-announcement" value={announcementText} onChange={event => setAnnouncementText(event.target.value)} maxLength={2000} rows={3} placeholder="Share an update with the community…" className="w-full resize-y rounded-xl border border-slate-200 bg-slate-50 p-3 text-sm outline-none focus:border-emerald-400 dark:border-white/10 dark:bg-slate-950 dark:text-white"/><div className="mt-3 flex flex-wrap items-center gap-2"><label className="text-xs font-medium text-slate-700 dark:text-slate-200" htmlFor="community-attachment">Attach a file (PDF, PNG, JPEG, TXT; max 3 MiB)</label><input ref={attachmentInput} id="community-attachment" type="file" accept=".pdf,.png,.jpg,.jpeg,.txt" disabled={busy} onChange={event => {
+                const file = event.target.files?.[0] || null
+                if (file && (file.size > 3 * 1024 * 1024 || !file.size || !/\.(pdf|png|jpe?g|txt)$/i.test(file.name))) {
+                  event.target.value = ""; setAnnouncementFile(null); toast.error("Choose a non-empty supported file up to 3 MiB"); return
+                }
+                setAnnouncementFile(file)
+              }} className="block w-full text-xs text-slate-700 dark:text-slate-200 file:mr-3 file:rounded-lg file:border-0 file:bg-indigo-50 file:px-3 file:py-2 file:text-indigo-700 dark:file:bg-indigo-950 dark:file:text-indigo-200"/>
+              {announcementFile && <div className="flex w-full items-center justify-between gap-2 rounded-lg bg-slate-50 p-2 text-xs dark:bg-white/5"><span className="break-all">{announcementFile.name} · {(announcementFile.size / 1024).toFixed(1)} KB</span><button type="button" disabled={busy} onClick={() => { setAnnouncementFile(null); if (attachmentInput.current) attachmentInput.current.value = "" }} className="font-semibold text-indigo-600 dark:text-indigo-300">Remove</button></div>}</div><div className="mt-2 flex justify-end"><button type="submit" disabled={busy || (!announcementText.trim() && !announcementFile)} className="inline-flex items-center gap-2 rounded-lg bg-emerald-600 px-3 py-2 text-xs font-semibold text-white disabled:opacity-50"><Send size={13}/> Publish</button></div></form>}
+              {announcements.length ? <div className="space-y-3">{announcements.map(item => <article key={item.id} className="rounded-xl border border-slate-200 p-4 dark:border-white/10"><div className="flex items-center justify-between gap-3"><span className="text-xs font-semibold text-slate-800 dark:text-slate-100">{item.authorName}</span><time className="text-[10px] text-slate-400" dateTime={new Date(item.createdAt).toISOString()}>{new Date(item.createdAt).toLocaleString()}</time></div><p className="mt-2 whitespace-pre-wrap break-words text-sm leading-relaxed text-slate-700 dark:text-slate-200">{item.text}</p>{item.attachment && <a className="mt-3 inline-flex items-center gap-2 rounded-lg border border-slate-200 px-3 py-2 text-xs font-semibold text-indigo-700 dark:border-white/10 dark:text-indigo-300" href={`/api/community/${encodeURIComponent(selected.id)}/announcements?attachment=${encodeURIComponent(item.attachment.id)}`} download={item.attachment.fileName}><span className="break-all">{item.attachment.fileName}</span><span className="shrink-0">{(item.attachment.fileSize / 1024).toFixed(1)} KB</span></a>}</article>)}</div> : <div className="rounded-xl border border-dashed border-slate-200 px-4 py-10 text-center dark:border-white/10"><Megaphone size={23} className="mx-auto text-slate-400"/><p className="mt-2 text-sm font-semibold text-slate-700 dark:text-slate-200">No announcements yet</p><p className="mt-1 text-xs text-slate-500">Community admins can post updates here.</p></div>}
             </section>}
 
-            {activeTab === "home" && <section className="space-y-4"><div className="flex flex-wrap items-center justify-between gap-2">
+            {(activeTab === "home" || activeTab === "groups") && <section className="space-y-4"><div className="flex flex-wrap items-center justify-between gap-2">
   <div><h3 className="text-sm font-semibold text-slate-900 dark:text-white">Group chats in this community</h3><p className="mt-1 text-xs text-slate-500">Open a group to continue its own conversation.</p></div>
   <div className="flex flex-wrap gap-2">
     {selected.isAdmin && selected.groupIds.length < 20 && <button type="button" onClick={() => setShowCreateGroup(value => !value)} className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-2 text-xs font-semibold text-white"><Plus size={13}/> Create group</button>}

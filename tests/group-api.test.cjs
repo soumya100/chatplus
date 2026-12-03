@@ -655,3 +655,32 @@ test("member addition compares the exact raw Redis document when the Redis clien
     h.db.get = originalGet;
   }
 });
+
+test("group profile: admin can replace and remove raster photo", async () => {
+  h.reset();
+  h.setSession("admin");
+  const image = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=";
+  const updated = await read(await post(manage, { action: "update", image, name: "Updated team" }));
+  assert.equal(updated.status, 200);
+  assert.equal(updated.data.group.image, image);
+  assert.equal(updated.data.group.name, "Updated team");
+  assert.ok(h.pusherEvents.some(event => event.event === "group_updated" && event.payload.image === image));
+  const removed = await read(await post(manage, { action: "update", image: "" }));
+  assert.equal(removed.status, 200);
+  assert.equal(removed.data.group.image, "");
+});
+
+test("group profile: rejects active, oversized and external image payloads", async () => {
+  h.reset();
+  for (const image of ["data:image/svg+xml;base64,PHN2Zz4=", "javascript:alert(1)", "https://example.test/tracker.png", "data:image/png;base64," + "A".repeat(90000)]) {
+    assert.equal((await read(await post(manage, { action: "update", image }))).status, 400);
+  }
+});
+
+test("group profile: restricted member and outsider cannot change photo", async () => {
+  h.reset({ group: { settings: { onlyAdminsCanEditInfo: true } } });
+  h.setSession("member");
+  assert.equal((await read(await post(manage, { action: "update", image: "" }))).status, 403);
+  h.setSession("outsider");
+  assert.equal((await read(await post(manage, { action: "update", image: "" }))).status, 403);
+});
