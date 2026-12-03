@@ -10,6 +10,7 @@ import { fetchRedis } from "@/helpers/redis"
 import { isSuperAdminEmail } from "@/lib/superadmin"
 import { rateLimit } from "@/lib/ratelimit"
 import { verifyUserSecondFactor } from "@/lib/totp"
+import { migrateLegacyMfa } from "@/lib/migrate-legacy-mfa"
 
 // Constant-time dummy hash used to neutralize timing discrepancies for unknown accounts.
 const DUMMY_BCRYPT_HASH = "$2a$12$e80yq7yvN6Z8aC0x6mE7b.z6d5O/81s4Wz7rB5Z3f6T7U2e1q0n8."
@@ -147,7 +148,18 @@ export const authOptions: NextAuthOptions = {
             if (user) {
                 const storedUser = await fetchRedis("get", `user:${user.id}`) as string | User | null
                 if (!storedUser) return { ...token, id: "", exp: 0 }
-                const persisted = (typeof storedUser === "string" ? JSON.parse(storedUser) : storedUser) as User & { security?: { twoFactorEnabled?: boolean } }
+                let persisted = (typeof storedUser === "string" ? JSON.parse(storedUser) : storedUser) as User & { security?: { twoFactorEnabled?: boolean } }
+                if (persisted.id === user.id && persisted.auth?.totp?.enabled && !(persisted as any).suspendedAt) {
+                    try {
+                        await migrateLegacyMfa(user.id, persisted)
+                        const migrated = await fetchRedis("get", `user:${user.id}`) as string | User | null
+                        if (!migrated) return { ...token, id: "", exp: 0 }
+                        persisted = typeof migrated === "string" ? JSON.parse(migrated) : migrated
+                        if (!persisted.security?.twoFactorEnabled) return { ...token, id: "", exp: 0 }
+                    } catch {
+                        return { ...token, id: "", exp: 0 }
+                    }
+                }
                 if (persisted.id !== user.id || persisted.auth?.totp?.enabled || (persisted as any)?.suspendedAt) return { ...token, id: "", exp: 0 }
 
                 const mfaPending = Boolean(persisted.security?.twoFactorEnabled)
