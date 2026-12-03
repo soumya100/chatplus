@@ -5,6 +5,7 @@ import { pusherServer } from "@/lib/pusher"
 import { toPusherKey } from "@/lib/utils"
 import { getServerSession } from "next-auth"
 import { nanoid } from "nanoid"
+import { validateCommunityRequestId } from "@/lib/community-request-id"
 import { createHash } from "node:crypto"
 import { z } from "zod"
 
@@ -153,7 +154,7 @@ for i, delivery in ipairs(deliveries) do
   end
 end
 if dedupeIndex > 0 then
-  redis.call("SET", KEYS[dedupeIndex], '{"fingerprint":"' .. ARGV[7] .. '","result":' .. encodedResult .. '}', "EX", 86400)
+  redis.call("SET", KEYS[dedupeIndex], '{"fingerprint":"' .. ARGV[7] .. '","result":' .. encodedResult .. '}', "EX", 691200)
 end
 return '{"features":' .. encodedFeatures .. ',"result":' .. encodedResult .. '}'
 `
@@ -186,6 +187,18 @@ export async function POST(req: Request, { params }: { params: Promise<{ communi
     const quota = await rateLimit(userId, "community-feature", { limit: 30, windowSeconds: 60 })
     if (!quota.success) return Response.json({ message: "Too many requests" }, { status: 429 })
 
+    if ((parsed.data.action === "createPoll" || parsed.data.action === "createEvent") && parsed.data.requestId) {
+      const validity = validateCommunityRequestId(parsed.data.requestId)
+      if (validity !== "valid") return Response.json({ message: validity === "expired" ? "Request expired; check community history before resubmitting" : "Invalid request ID" }, { status: validity === "expired" ? 409 : 400 })
+      const { requestId, ...input } = parsed.data
+      const fingerprint = createHash("sha256").update(JSON.stringify(input)).digest("hex")
+      const previous = await db.get(`community:${communityId}:feature-request:${userId}:${requestId}`)
+      if (previous) {
+        const record = typeof previous === "string" ? JSON.parse(previous) : previous as { fingerprint: string; result: unknown }
+        if (record.fingerprint !== fingerprint) return Response.json({ message: "Request ID already used" }, { status: 409 })
+        return Response.json({ success: true, result: record.result, replayed: true })
+      }
+    }
     const now = Date.now()
     let payload: Record<string, any>
     if (parsed.data.action === "createPoll") {
@@ -235,7 +248,7 @@ export async function POST(req: Request, { params }: { params: Promise<{ communi
     let fingerprint = ""
     if (parsed.data.action === "createPoll" || parsed.data.action === "createEvent") {
       const { requestId, ...input } = parsed.data
-      keys.push(`community:${communityId}:feature-request:${userId}:${requestId || nanoid()}`)
+      keys.push(`community:${communityId}:feature-request:${userId}:${requestId || `v1-${Date.now()}-${nanoid()}`}`)
       dedupeIndex = keys.length
       fingerprint = createHash("sha256").update(JSON.stringify(input)).digest("hex")
     }
