@@ -1,7 +1,8 @@
 "use client"
 
-import { FormEvent, useCallback, useEffect, useMemo, useState } from "react"
+import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react"
 import axios from "axios"
+import { nanoid } from "nanoid"
 import Link from "next/link"
 import CommunityGroupCreator from "@/components/Chat/CommunityGroupCreator"
 import toast from "react-hot-toast"
@@ -24,6 +25,8 @@ export default function WhatsAppCommunities({ groups, sessionId }: Props) {
   const [activeTab, setActiveTab] = useState<"home" | "members">("home")
   const [loading, setLoading] = useState(true)
   const [announcementText, setAnnouncementText] = useState("")
+  const announcementRequest = useRef<{ communityId: string; text: string; requestId: string } | null>(null)
+  const announcementSending = useRef(false)
   const [memberEmail, setMemberEmail] = useState("")
   const [groupToAdd, setGroupToAdd] = useState("")
   const [availableGroups, setAvailableGroups] = useState<Group[]>(groups)
@@ -108,15 +111,22 @@ export default function WhatsAppCommunities({ groups, sessionId }: Props) {
 
   const postAnnouncement = async (event: FormEvent) => {
     event.preventDefault()
-    if (!selected || !announcementText.trim() || busy) return
+    if (!selected || !announcementText.trim() || busy || announcementSending.current) return
+    const text = announcementText.trim()
+    if (announcementRequest.current?.communityId !== selected.id || announcementRequest.current?.text !== text) {
+      announcementRequest.current = { communityId: selected.id, text, requestId: nanoid() }
+    }
+    const requestId = announcementRequest.current.requestId
+    announcementSending.current = true
     setBusy(true)
     try {
-      await axios.post(`/api/community/${encodeURIComponent(selected.id)}/announcements`, { text: announcementText.trim() })
-      setAnnouncementText("")
+      await axios.post(`/api/community/${encodeURIComponent(selected.id)}/announcements`, { text, requestId })
+      announcementRequest.current = null
+      setAnnouncementText(current => current.trim() === text ? "" : current)
       await loadAnnouncements(selected.id)
       toast.success("Announcement posted")
     } catch (error: any) { toast.error(error?.response?.data?.message || "Unable to post announcement") }
-    finally { setBusy(false) }
+    finally { announcementSending.current = false; setBusy(false) }
   }
 
   const invite = async (event: FormEvent) => {
