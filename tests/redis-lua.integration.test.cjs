@@ -453,77 +453,85 @@ test("Redis Lua integration: issuing a new password reset invalidates the previo
 });
 
 
-test("Redis Lua integration: TOTP counters and recovery codes are atomically single-use", { skip: !enabled }, async () => {
-  const counterScript = lua("src/lib/totp.ts", "consumeTotpCounterScript");
-  const recoveryScript = lua("src/lib/totp.ts", "consumeRecoveryCodeScript");
+test("Redis Lua integration: MFA challenge, counter and recovery consumption are atomic", { skip: !enabled }, async () => {
+  const counter = lua("src/lib/totp.ts", "consumeTotpCounterScript");
+  const recovery = lua("src/lib/totp.ts", "consumeRecoveryCodeScript");
   await redis(["FLUSHDB"]);
-
-  const userKey = "user:auth-user";
-  await redis(["SET", userKey, JSON.stringify({
-    id: "auth-user",
-    name: "Auth User",
-    email: "auth-user@example.test",
-    password: "private-password-hash",
-    security: {
-      twoFactorEnabled: true,
-      lastTotpCounter: 10,
-      recoveryCodeHashes: ["recovery-hash-a", "recovery-hash-b"]
-    }
-  })]);
-
-  assert.equal(await evalLua(counterScript, [userKey], ["11"]), "1");
-  assert.equal(await evalLua(counterScript, [userKey], ["11"]), "0", "the same TOTP time step cannot be replayed");
-  assert.equal(await evalLua(counterScript, [userKey], ["10"]), "0", "older TOTP steps are rejected");
-  let stored = JSON.parse(await redis(["GET", userKey]));
-  assert.equal(stored.security.lastTotpCounter, 11);
-
-  assert.equal(await evalLua(recoveryScript, [userKey], ["recovery-hash-a"]), "1");
-  assert.equal(await evalLua(recoveryScript, [userKey], ["recovery-hash-a"]), "0", "a recovery code is consumed only once");
-  stored = JSON.parse(await redis(["GET", userKey]));
-  assert.deepEqual(stored.security.recoveryCodeHashes, ["recovery-hash-b"]);
-  assert.equal(stored.password, "private-password-hash", "atomic security updates preserve the user password hash");
+  const key = "user:auth-user", challenge = "auth:mfa:challenge:test";
+  const binding = ["encrypted-secret", "7", "auth-user"];
+  await redis(["SET", key, JSON.stringify({ id: "auth-user", password: "private-hash", auth: { sessionVersion: 7 }, security: { twoFactorEnabled: true, totpSecretEncrypted: binding[0], lastTotpCounter: 10, recoveryCodeHashes: ["a", "b"], legacyRecoveryCodeHashes: ["legacy"] } })]);
+  await redis(["SET", challenge, "other", "EX", "300"]);
+  const args = ["11", ...binding, "", "verify"];
+  assert.equal(await evalLua(counter, [key, challenge], args), "0");
+  await redis(["SET", challenge, "auth-user", "EX", "300"]);
+  const results = await Promise.all([evalLua(counter, [key, challenge], args), evalLua(counter, [key, challenge], args)]);
+  assert.deepEqual(results.sort(), ["0", "1"]);
+  assert.equal(await redis(["EXISTS", challenge]), "0");
+  assert.equal(await evalLua(counter, [key], args), "0");
+  assert.equal(await evalLua(counter, [key], ["12", binding[0], "6", binding[2], "", "verify"]), "0");
+  assert.equal(await evalLua(recovery, [key], ["a", ...binding, "", "verify"]), "1");
+  assert.equal(await evalLua(recovery, [key], ["a", ...binding, "", "verify"]), "0");
+  assert.equal(await evalLua(recovery, [key], ["unmatched", ...binding, "legacy", "verify"]), "1");
+  assert.equal(await evalLua(recovery, [key], ["unmatched", ...binding, "legacy", "verify"]), "0");
+  const stored = JSON.parse(await redis(["GET", key]));
+  assert.deepEqual(stored.security.recoveryCodeHashes, ["b"]);
+  assert.equal(stored.password, "private-hash");
 });
 
-test("Redis Lua integration: authenticator enrollment and disable atomically preserve user records", { skip: !enabled }, async () => {
-  const enableScript = lua("src/app/api/auth/totp/route.ts", "enableTotpScript");
-  const disableScript = lua("src/app/api/auth/totp/route.ts", "disableTotpScript");
+test("Redis Lua integration: enrollment and disable preserve user records and revoke sessions", { skip: !enabled }, async () => {
+  const enable = lua("src/app/api/auth/totp/route.ts", "enableTotpScript");
+  const disable = lua("src/lib/totp.ts", "consumeRecoveryCodeScript");
   await redis(["FLUSHDB"]);
-
-  const userKey = "user:auth-user";
-  const pendingKey = "user:auth-user:totp:pending";
-  const encryptedSecret = "encrypted-secret-test";
-  const now = Date.now();
-  await redis(["SET", userKey, JSON.stringify({ id: "auth-user", name: "Keep this name", email: "auth-user@example.test", password: "private-password-hash", preferences: { theme: "dark" } })]);
-  await redis(["SET", pendingKey, JSON.stringify({ encryptedSecret, createdAt: now })]);
-
-  assert.equal(await evalLua(enableScript, [pendingKey, userKey], [
-    encryptedSecret, String(now), "100", JSON.stringify(["recovery-hash-a", "recovery-hash-b"])
-  ]), "1");
-  assert.equal(await redis(["EXISTS", pendingKey]), "0", "enrollment consumes the pending secret");
-  let stored = JSON.parse(await redis(["GET", userKey]));
-  assert.equal(stored.name, "Keep this name");
-  assert.equal(stored.password, "private-password-hash");
-  assert.equal(stored.preferences.theme, "dark");
-  assert.equal(stored.security.twoFactorEnabled, true);
+  const key = "user:auth-user", pending = "user:auth-user:totp:pending";
+  const secret = "encrypted-secret-test", now = Date.now();
+  await redis(["SET", key, JSON.stringify({ id: "auth-user", name: "Keep this name", password: "private-hash", preferences: { theme: "dark" } })]);
+  await redis(["SET", pending, JSON.stringify({ encryptedSecret: secret, createdAt: now })]);
+  const args = [secret, String(now), "100", JSON.stringify(["a", "b"]), "auth-user", "0"];
+  assert.equal(await evalLua(enable, [pending, key], args), "1");
+  assert.equal(await redis(["EXISTS", pending]), "0");
+  assert.equal(await evalLua(enable, [pending, key], args), "0");
+  let stored = JSON.parse(await redis(["GET", key]));
+  assert.equal(stored.auth.sessionVersion, 1);
   assert.equal(stored.security.lastTotpCounter, 100);
-  assert.deepEqual(stored.security.recoveryCodeHashes, ["recovery-hash-a", "recovery-hash-b"]);
-
-  assert.equal(await evalLua(enableScript, [pendingKey, userKey], [
-    encryptedSecret, String(now), "100", JSON.stringify(["another-hash"])
-  ]), "0", "a pending enrollment cannot be committed twice");
-
-  await redis(["SET", pendingKey, JSON.stringify({ encryptedSecret: "stale-pending-secret", createdAt: now })]);
-  assert.equal(await evalLua(disableScript, [userKey, pendingKey], [encryptedSecret, "100"]), "1");
-  assert.equal(await redis(["EXISTS", pendingKey]), "0");
-  stored = JSON.parse(await redis(["GET", userKey]));
-  assert.equal(stored.name, "Keep this name");
-  assert.equal(stored.preferences.theme, "dark");
+  assert.deepEqual(stored.security.recoveryCodeHashes, ["a", "b"]);
+  const disableArgs = ["a", secret, "1", "auth-user", "", "disable"];
+  assert.equal(await evalLua(disable, [key], ["wrong", ...disableArgs.slice(1)]), "0");
+  const results = await Promise.all([evalLua(disable, [key], disableArgs), evalLua(disable, [key], disableArgs)]);
+  assert.deepEqual(results.sort(), ["0", "1"]);
+  stored = JSON.parse(await redis(["GET", key]));
+  assert.equal(stored.auth.sessionVersion, 2);
   assert.equal(stored.security.twoFactorEnabled, undefined);
   assert.equal(stored.security.totpSecretEncrypted, undefined);
   assert.equal(stored.security.recoveryCodeHashes, undefined);
-  assert.equal(await evalLua(disableScript, [userKey, pendingKey], [encryptedSecret, "100"]), "0", "disabled authenticator state cannot be replayed");
+  assert.equal(stored.name, "Keep this name");
+  assert.equal(stored.password, "private-hash");
+  assert.equal(stored.preferences.theme, "dark");
 });
 
+test("Redis Lua integration: legacy MFA migration is atomic and preserves unused recovery hashes", { skip: !enabled }, async () => {
+  const migrate = lua("src/lib/migrate-legacy-mfa.ts", "migrate");
+  await redis(["FLUSHDB"]);
+  const key = "user:u1", recovery = "auth:totp:recovery:u1";
+  const original = { id: "u1", password: "private-hash", auth: { sessionVersion: 4, totp: { enabled: true, encryptedSecret: "old", enabledAt: 123 } } };
+  const args = ["u1", "old", "4", "new", "456", "100"];
+  await redis(["SET", key, JSON.stringify(original)]);
+  await redis(["SADD", recovery, "legacy-a", "legacy-b"]);
+  assert.equal(await evalLua(migrate, [key, recovery], ["u1", "old", "3", ...args.slice(3)]), "0");
+  await redis(["SET", key, JSON.stringify({ ...original, security: { twoFactorEnabled: true } })]);
+  assert.equal(await evalLua(migrate, [key, recovery], args), "-1");
+  assert.equal(await redis(["SCARD", recovery]), "2");
+  await redis(["SET", key, JSON.stringify(original)]);
+  const results = await Promise.all([evalLua(migrate, [key, recovery], args), evalLua(migrate, [key, recovery], args)]);
+  assert.deepEqual(results.sort(), ["0", "1"]);
+  const stored = JSON.parse(await redis(["GET", key]));
+  assert.equal(stored.auth.sessionVersion, 5);
+  assert.equal(stored.auth.totp, undefined);
+  assert.equal(stored.security.totpSecretEncrypted, "new");
+  assert.equal(stored.security.lastTotpCounter, 100);
+  assert.deepEqual(stored.security.legacyRecoveryCodeHashes.sort(), ["legacy-a", "legacy-b"]);
+  assert.equal(stored.password, "private-hash");
+  assert.equal(await redis(["EXISTS", recovery]), "0");
+});
 
 test("Redis Lua integration: email OTP attempts and single-use consumption are atomic", { skip: !enabled }, async () => {
   const script = lua("src/lib/auth.ts", "consumeLoginOtp");
