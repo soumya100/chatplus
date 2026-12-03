@@ -13,7 +13,7 @@ const schema = z.discriminatedUnion("action", [
         action: z.literal("update"),
         name: z.string().trim().min(2).max(50).optional(),
         description: z.string().trim().max(500).optional(),
-        image: z.string().url().optional(),
+        image: z.string().max(90000).refine(value => value === "" || /^data:image\/(?:webp|png|jpeg);base64,[A-Za-z0-9+/]+={0,2}$/.test(value), "Invalid group photo").optional(),
         settings: z.object({
             onlyAdminsCanEditInfo: z.boolean().optional(),
             onlyAdminsCanAddMembers: z.boolean().optional(),
