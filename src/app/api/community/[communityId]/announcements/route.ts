@@ -5,6 +5,7 @@ import { pusherServer } from "@/lib/pusher"
 import { toPusherKey } from "@/lib/utils"
 import { rateLimit } from "@/lib/ratelimit"
 import { nanoid } from "nanoid"
+import { validateCommunityRequestId } from "@/lib/community-request-id"
 import { z } from "zod"
 
 export const dynamic = "force-dynamic"
@@ -46,7 +47,7 @@ for i, delivery in ipairs(deliveries) do
     redis.call("ZADD", KEYS[index], delivery.timestamp, delivery.notification)
   end
 end
-redis.call("SET", KEYS[2], ARGV[4], "EX", 86400)
+redis.call("SET", KEYS[2], ARGV[4], "EX", 691200)
 return 1
 `
 
@@ -78,7 +79,9 @@ export async function POST(req: Request, { params }: { params: Promise<{ communi
   const parsed = schema.safeParse(await req.json().catch(() => null))
   if (!parsed.success) return Response.json({ message: "Announcement must contain 1–2000 characters" }, { status: 400 })
 
-  const requestId = parsed.data.requestId || nanoid()
+  const requestId = parsed.data.requestId || `v1-${Date.now()}-${nanoid()}`
+  const validity = validateCommunityRequestId(requestId)
+  if (validity !== "valid") return Response.json({ message: validity === "expired" ? "Request expired; check community history before resubmitting" : "Invalid request ID" }, { status: validity === "expired" ? 409 : 400 })
   const dedupeKey = `community:${communityId}:broadcast:${userId}:${requestId}`
   const quota = await rateLimit(userId, "community-broadcast", { limit: 10, windowSeconds: 60 })
   if (!quota.success) return Response.json({ message: "Too many announcements" }, { status: 429 })
