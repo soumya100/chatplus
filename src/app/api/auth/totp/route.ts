@@ -25,6 +25,10 @@ if pending.encryptedSecret ~= ARGV[1] or not pending.createdAt or tonumber(pendi
 local userRaw = redis.call("GET", KEYS[2])
 if not userRaw then return 0 end
 local user = cjson.decode(userRaw)
+if user.id ~= ARGV[5] or user.suspendedAt then return 0 end
+local version = 0
+if type(user.auth) == "table" then version = tonumber(user.auth.sessionVersion) or 0 end
+if version ~= tonumber(ARGV[6]) then return 0 end
 if type(user.security) ~= "table" then user.security = {} end
 if user.security.twoFactorEnabled == true then return -1 end
 if type(user.auth) ~= "table" then user.auth = {} end
@@ -47,6 +51,10 @@ if not raw then return 0 end
 local user = cjson.decode(raw)
 if type(user.security) ~= "table" or user.security.twoFactorEnabled ~= true then return 0 end
 if user.security.totpSecretEncrypted ~= ARGV[1] then return 0 end
+if user.id ~= ARGV[3] or user.suspendedAt then return 0 end
+local version = 0
+if type(user.auth) == "table" then version = tonumber(user.auth.sessionVersion) or 0 end
+if version ~= tonumber(ARGV[4]) then return 0 end
 local previous = tonumber(user.security.lastTotpCounter or -1) or -1
 if previous ~= tonumber(ARGV[2]) then return 0 end
 user.security.twoFactorEnabled = nil
@@ -143,6 +151,8 @@ export async function POST(req: Request) {
         String(enabledAt),
         String(matchedCounter),
         JSON.stringify(recoveryCodes.map(hashRecoveryCode)),
+        user.id,
+        String(Number(user.auth?.sessionVersion || 0)),
       ])
       if (Number(enabled) !== 1) return json({ message: "Your setup session is no longer valid. Start again." }, 409)
       return json({
@@ -166,7 +176,7 @@ export async function POST(req: Request) {
       const latestRaw = await db.get(`user:${user.id}`) as string | (User & Record<string, any>) | null
       const latestUser = (typeof latestRaw === "string" ? JSON.parse(latestRaw) : latestRaw) as (User & Record<string, any>) | null
       const latestEncrypted = latestUser?.security?.totpSecretEncrypted
-      if (!latestUser || latestUser.id !== user.id || !latestUser.security?.twoFactorEnabled || typeof latestEncrypted !== "string") {
+      if (!latestUser || latestUser.id !== user.id || !latestUser.security?.twoFactorEnabled || latestEncrypted !== encrypted || Number(latestUser.auth?.sessionVersion || 0) !== Number(user.auth?.sessionVersion || 0)) {
         return json({ message: "Your security settings changed. Refresh and try again." }, 409)
       }
 
@@ -174,7 +184,7 @@ export async function POST(req: Request) {
       const disabled = await db.eval(disableTotpScript, [
         `user:${user.id}`,
         `user:${user.id}:totp:pending`,
-      ], [latestEncrypted, String(previousCounter)])
+      ], [encrypted, String(previousCounter), user.id, String(Number(user.auth?.sessionVersion || 0))])
       if (Number(disabled) !== 1) return json({ message: "Your security settings changed. Refresh and try again." }, 409)
       return json({ success: true, twoFactorEnabled: false, message: "Two-step verification has been disabled." })
     }
