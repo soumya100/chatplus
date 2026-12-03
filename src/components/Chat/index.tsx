@@ -249,7 +249,20 @@ const Chat: FC<ChatProps> = ({
       setMemberCount(updatedGroup.memberIds.length)
     }
 
-    const groupUpdatedHandler = (updatedGroup: Group) => applyGroupUpdate(updatedGroup)
+    let profileRefresh = 0
+    let disposed = false
+    const groupUpdatedHandler = (updatedGroup: Group | { id: string; refresh: true }) => {
+      if (updatedGroup.id !== groupId) return
+      if ("refresh" in updatedGroup) {
+        const request = ++profileRefresh
+        void axios.get<Group[]>("/api/group/list").then(({ data }) => {
+          if (!disposed && request === profileRefresh) applyGroupUpdate(data.find(item => item.id === groupId))
+        }).catch(() => { if (!disposed) toast.error("Unable to refresh group details") })
+      } else {
+        profileRefresh++
+        applyGroupUpdate(updatedGroup)
+      }
+    }
     const groupMembersUpdatedHandler = (payload: { group?: Group; updatedGroup?: Group }) => {
       applyGroupUpdate(payload.group || payload.updatedGroup)
     }
@@ -265,6 +278,7 @@ const Chat: FC<ChatProps> = ({
     userGroupsChannel?.bind('group_removed', groupRemovedHandler)
 
     return () => {
+      disposed = true
       pusherClient.unsubscribe(presenceChannelKey)
       pusherClient.unsubscribe(privateChannelKey)
       privateChannel.unbind('user_typing', typingHandler)
