@@ -694,9 +694,9 @@ test("user profile serializers exclude private authentication fields from client
 test("critical cross-spawn advisory is pinned to the fixed release", () => {
   const packageJson = JSON.parse(read("package.json"));
   const lock = read("yarn.lock");
-  assert.equal(packageJson.resolutions["cross-spawn"], "7.1.0");
+  assert.equal(packageJson.resolutions["cross-spawn"], "7.1.2");
   const crossSpawnEntry = lock.split("\n\n").find(block => block.startsWith("cross-spawn@")) || "";
-  assert.match(crossSpawnEntry, /version "7\.1\.0"/);
+  assert.match(crossSpawnEntry, /version "7\.1\.2"/);
   assert.doesNotMatch(crossSpawnEntry, /version "7\.0\.6"/);
 });
 

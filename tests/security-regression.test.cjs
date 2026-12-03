@@ -226,3 +226,36 @@ test("authentication redirects reject malformed and cross-origin URLs safely", (
   assert.match(auth, /catch \{[\s\S]*?Invalid redirect input is untrusted/);
   assert.match(auth, /return `\$\{baseUrl\}\/dashboard`/);
 });
+
+
+test("TOTP enrollment consumes its first counter and commits user/recovery state atomically", () => {
+  const verify = read("src/app/api/auth/totp/verify/route.ts");
+  assert.match(verify, /auth:totp:used:\$\{userId\}:\$\{counter\}/);
+  assert.match(verify, /COMPLETE_ENROLLMENT/);
+  assert.match(verify, /redis\.call\("SET", KEYS\[1\], "1", "NX", "EX", 90\)/);
+  assert.match(verify, /redis\.call\("SADD", KEYS\[2\], ARGV\[i\]\)/);
+  assert.match(verify, /redis\.call\("SET", KEYS\[3\], ARGV\[#ARGV\]\)/);
+  assert.match(verify, /redis\.call\("DEL", KEYS\[4\]\)/);
+  assert.doesNotMatch(verify, /pipeline\(\)/);
+});
+
+test("TOTP can be disabled with a password and a single-use recovery code", () => {
+  const disable = read("src/app/api/auth/totp/disable/route.ts");
+  assert.match(disable, /mode = "recovery"/);
+  assert.match(disable, /SREM/);
+  assert.match(disable, /DISABLE_TOTP/);
+  assert.match(disable, /bcrypt\.compare\(password, user\.password\)/);
+  const settings = read("src/components/security/AuthenticatorSettings.tsx");
+  assert.match(settings, /Authenticator or recovery code/);
+  assert.match(settings, /XXXX-XXXX-XXXX-XXXX/);
+});
+
+test("changing authenticator settings revokes JWTs minted under the previous security version", () => {
+  const auth = read("src/lib/auth.ts");
+  const verify = read("src/app/api/auth/totp/verify/route.ts");
+  const disable = read("src/app/api/auth/totp/disable/route.ts");
+  assert.match(auth, /token\.authVersion = Number\(persisted\?\.auth\?\.sessionVersion/);
+  assert.match(auth, /Number\(token\.authVersion \|\| 0\) !== Number\(dbUser\.auth\?\.sessionVersion \|\| 0\)/);
+  assert.match(verify, /sessionVersion: Number\(user\.auth\?\.sessionVersion \|\| 0\) \+ 1/);
+  assert.match(disable, /sessionVersion: Number\(user\.auth\?\.sessionVersion \|\| 0\) \+ 1/);
+});

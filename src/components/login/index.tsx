@@ -23,6 +23,7 @@ const Login: FC<LoginProps> = () => {
   const [emailOtpSent, setEmailOtpSent] = useState(false)
   const [mfaMode, setMfaMode] = useState(false)
   const [mfaCode, setMfaCode] = useState("")
+  const [factorMethod, setFactorMethod] = useState<"authenticator" | "recovery">("authenticator")
   const [isCredentialsLoading, setIsCredentialsLoading] = useState(false)
   const [isGoogleLoading, setIsGoogleLoading] = useState(false)
   const [errorMessage, setErrorMessage] = useState<string | null>(null)
@@ -59,6 +60,7 @@ const Login: FC<LoginProps> = () => {
     if (session?.user?.mfaPending) {
       setMfaMode(true)
       setMfaCode("")
+      setFactorMethod("authenticator")
       setErrorMessage(null)
       return
     }
@@ -138,7 +140,7 @@ const Login: FC<LoginProps> = () => {
   async function verifySecondFactor(event: FormEvent) {
     event.preventDefault()
     setErrorMessage(null)
-    if (!mfaCode.trim()) {
+    if (factorMethod === "authenticator" ? !/^\d{6}$/.test(mfaCode) : !/^[a-f0-9]{16}$/i.test(mfaCode.replace(/-/g, ""))) {
       setErrorMessage("Enter your authenticator code or a recovery code.")
       return
     }
@@ -209,8 +211,15 @@ const Login: FC<LoginProps> = () => {
 
           {mfaMode ? (
             <form onSubmit={verifySecondFactor} className="space-y-4">
-              <label htmlFor="mfa-code" className="block text-xs font-medium text-slate-300">Authenticator code or recovery code</label>
-              <input id="mfa-code" value={mfaCode} onChange={event => setMfaCode(event.target.value)} autoComplete="one-time-code" maxLength={19} placeholder="123456 or XXXX-XXXX-XXXX-XXXX" className={inputClass} />
+              <div className="grid grid-cols-2 gap-2">
+                {(["authenticator", "recovery"] as const).map(method => (
+                  <button key={method} type="button" disabled={isCredentialsLoading} aria-pressed={factorMethod === method} onClick={() => { setFactorMethod(method); setMfaCode(""); setErrorMessage(null) }} className={`rounded-lg border px-3 py-2 text-xs font-medium ${factorMethod === method ? "border-indigo-400 bg-indigo-500/20 text-indigo-200" : "border-slate-700 text-slate-400"}`}>
+                    {method === "authenticator" ? "Authenticator app" : "Recovery code"}
+                  </button>
+                ))}
+              </div>
+              <label htmlFor="mfa-code" className="block text-xs font-medium text-slate-300">{factorMethod === "authenticator" ? "Authenticator code" : "Recovery code"}</label>
+              <input id="mfa-code" required disabled={isCredentialsLoading} value={mfaCode} onChange={event => setMfaCode(factorMethod === "authenticator" ? event.target.value.replace(/\D/g, "").slice(0, 6) : event.target.value.toUpperCase().replace(/[^A-F0-9-]/g, "").slice(0, 19))} inputMode={factorMethod === "authenticator" ? "numeric" : "text"} autoComplete="one-time-code" maxLength={factorMethod === "authenticator" ? 6 : 19} placeholder={factorMethod === "authenticator" ? "123456" : "XXXX-XXXX-XXXX-XXXX"} className={inputClass} />
               <button type="submit" disabled={isCredentialsLoading} className="w-full flex items-center justify-center gap-2 py-2.5 px-4 rounded-xl text-sm font-semibold text-white bg-gradient-to-r from-indigo-600 via-indigo-500 to-violet-600 disabled:opacity-60">
                 {isCredentialsLoading ? <Loader2 className="h-4 w-4 animate-spin" /> : <KeyRound className="h-4 w-4" />}
                 Verify and continue

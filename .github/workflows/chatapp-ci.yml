@@ -118,7 +118,7 @@ jobs:
       # They are job-scoped (never workflow-level) and never valid in any
       # deployed environment.
       UPSTASH_REDIS_REST_URL: https://example.upstash.io
-      NEXTAUTH_URL: http://localhost:3100
+      NEXTAUTH_URL: http://127.0.0.1:3100
       PUSHER_APP_ID: "123456"
       NEXT_PUBLIC_PUSHER_APP_KEY: ci-only-placeholder
       PUSHER_APP_CLUSTER: ap2
