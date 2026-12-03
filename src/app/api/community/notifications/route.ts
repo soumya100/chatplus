@@ -25,38 +25,53 @@ export async function GET() {
     const rows = await db.zrange(key, 0, 49) as unknown[]
     const communityMembership = new Map<string, boolean>()
     const notifications = []
+    const invalidReceipts: string[] = []
+    const candidates = []
     for (const row of rows) {
       const receipt = typeof row === "string" ? row : JSON.stringify(row)
-      let parsed
-      try { parsed = notificationSchema.safeParse(JSON.parse(receipt)) }
-      catch { await db.zrem(key, receipt); continue }
-      if (!parsed.success) { await db.zrem(key, receipt); continue }
-      const message = parsed.data
-      const groupId = message.receiverId.slice("group--".length)
-      const raw = await db.get(`group:${groupId}`)
-      const group = raw ? (typeof raw === "string" ? JSON.parse(raw) : raw) as Group : null
-      if (!group || group.communityId !== message.communityId || !group.memberIds.includes(userId)) {
-        await db.zrem(key, receipt)
-        continue
+      try {
+        const parsed = notificationSchema.safeParse(JSON.parse(receipt))
+        if (!parsed.success) { invalidReceipts.push(receipt); continue }
+        candidates.push({ receipt, message: parsed.data, groupId: parsed.data.receiverId.slice("group--".length) })
+      } catch { invalidReceipts.push(receipt) }
+    }
+
+    // Resolve each distinct group, preference and community once per page.
+    // One Redis pipeline replaces up to 150 sequential network round trips.
+    const groupIds = Array.from(new Set(candidates.map(item => item.groupId)))
+    const communityIds = Array.from(new Set(candidates.map(item => item.message.communityId)))
+    const groupRows = new Map<string, Group | null>()
+    const preferences = new Map<string, ReturnType<typeof parseStoredGroupPreferences>>()
+    const membership = new Map<string, boolean>()
+    if (candidates.length) {
+      const pipeline = db.pipeline()
+      for (const id of groupIds) pipeline.get(`group:${id}`)
+      for (const id of groupIds) pipeline.get(groupPreferencesKey(userId, id))
+      for (const id of communityIds) pipeline.get(`community:${id}`)
+      const values = await pipeline.exec() as unknown[]
+      if (values.length !== groupIds.length * 2 + communityIds.length) throw new Error("Incomplete notification authorization lookup")
+      for (let i = 0; i < groupIds.length; i++) {
+        const raw = values[i]
+        groupRows.set(groupIds[i], raw ? (typeof raw === "string" ? JSON.parse(raw) : raw) as Group : null)
+        preferences.set(groupIds[i], parseStoredGroupPreferences(values[groupIds.length + i]))
       }
-      let belongs = communityMembership.get(message.communityId)
-      if (belongs === undefined) {
-        const communityRaw = await db.get(`community:${message.communityId}`)
-        const community = communityRaw ? (typeof communityRaw === "string" ? JSON.parse(communityRaw) : communityRaw) as { memberIds?: string[] } : null
-        belongs = Boolean(community?.memberIds?.includes(userId))
-        communityMembership.set(message.communityId, belongs)
+      for (let i = 0; i < communityIds.length; i++) {
+        const raw = values[groupIds.length * 2 + i]
+        const community = raw ? (typeof raw === "string" ? JSON.parse(raw) : raw) as { memberIds?: string[] } : null
+        membership.set(communityIds[i], Boolean(community?.memberIds?.includes(userId)))
       }
-      if (!belongs) {
-        await db.zrem(key, receipt)
-        continue
-      }
-      const preferences = parseStoredGroupPreferences(await db.get(groupPreferencesKey(userId, groupId)))
-      if (preferences.status === "corrupt" || preferences.preferences.notifications === "muted") {
-        await db.zrem(key, receipt)
+    }
+    for (const { receipt, message, groupId } of candidates) {
+      const group = groupRows.get(groupId)
+      const preference = preferences.get(groupId)
+      if (!group || group.communityId !== message.communityId || !group.memberIds.includes(userId) ||
+          !membership.get(message.communityId) || !preference || preference.status === "corrupt" || preference.preferences.notifications === "muted") {
+        invalidReceipts.push(receipt)
         continue
       }
       notifications.push({ message, receipt })
     }
+    if (invalidReceipts.length) await db.zrem(key, ...invalidReceipts)
     const unreadCounts = await db.hgetall<Record<string, number>>(`user:${userId}:unread`) || {}
     return response({ notifications, unreadCounts, hasMore: rows.length === 50 })
   } catch {
