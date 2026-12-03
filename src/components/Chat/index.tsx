@@ -560,6 +560,7 @@ const Chat: FC<ChatProps> = ({
 
       {isGroupChat && group && (
         <GroupFeaturesPanel
+          sessionId={sessionId}
           isOpen={isGroupFeaturesOpen}
           onClose={() => setIsGroupFeaturesOpen(false)}
           groupId={groupId}
