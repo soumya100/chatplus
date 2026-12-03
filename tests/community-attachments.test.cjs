@@ -120,3 +120,14 @@ test("community attachment upload: competing request cannot upload while the lea
   assert.equal(h.getKv(lease),"another-worker");
   assert.equal(h.pusherEvents.length,0);
 });
+
+test("community request body: actual bytes are bounded even without a reliable content-length header",async()=>{
+  const {readBoundedCommunityBody,CommunityBodyTooLarge}=h.loadRoute("src/lib/community-attachment.ts");
+  const make=(body,headers={})=>new Request("http://localhost",{method:"POST",body,headers});
+  assert.deepEqual(Buffer.from(await readBoundedCommunityBody(make("1234"),4)),Buffer.from("1234"));
+  await assert.rejects(readBoundedCommunityBody(make("12345"),4),CommunityBodyTooLarge);
+  await assert.rejects(readBoundedCommunityBody(make("12345",{"content-length":"1"}),4),CommunityBodyTooLarge);
+  const tooLarge=make("1",{"content-length":"100"});
+  await assert.rejects(readBoundedCommunityBody(tooLarge,4),CommunityBodyTooLarge);
+  assert.equal(tooLarge.bodyUsed,false);
+});
