@@ -71,3 +71,35 @@ test("community attachment downloads: current membership, expiry, no public URL 
     if(oldKey===undefined) delete process.env.COMMUNITY_ATTACHMENT_ENCRYPTION_KEY; else process.env.COMMUNITY_ATTACHMENT_ENCRYPTION_KEY=oldKey;
   }
 });
+
+test("community attachment uploads: reject non-admin before multipart parsing", async () => {
+  h.reset();
+  h.seedKv("community:c1",{id:"c1",memberIds:["owner","member"],adminIds:["owner"],ownerId:"owner"});
+  h.setSession("member");
+  const request = new Request("http://localhost/api/community/c1/announcements",{
+    method:"POST",headers:{"content-type":"multipart/form-data; boundary=missing"},body:"malformed"
+  });
+  assert.equal((await announcements.POST(request,context)).status,403);
+  assert.equal(request.bodyUsed,false);
+});
+
+test("community attachment download: revocation during storage fetch prevents plaintext response", async () => {
+  const oldKey=process.env.COMMUNITY_ATTACHMENT_ENCRYPTION_KEY, oldFetch=global.fetch;
+  process.env.COMMUNITY_ATTACHMENT_ENCRYPTION_KEY="ab".repeat(32);
+  try {
+    h.reset();
+    h.seedKv("community:c1",{id:"c1",memberIds:["owner"],adminIds:["owner"],announcements:[]});
+    h.seedKv("community:c1:attachment:"+id,{id,communityId:"c1",blobUrl,fileName:"notes.txt",fileSize:bytes.length,expiresAt:Date.now()+60000});
+    const encrypted=encryptCommunityAttachment(bytes,"c1",id);
+    global.fetch=async()=>{
+      h.seedKv("community:c1",{id:"c1",memberIds:[],adminIds:[],announcements:[]});
+      return new Response(new Uint8Array(encrypted),{headers:{"content-length":String(encrypted.length)}});
+    };
+    const response=await announcements.GET(request(id),context);
+    assert.equal(response.status,403);
+    assert.notEqual(await response.text(),bytes.toString());
+  } finally {
+    global.fetch=oldFetch;
+    if(oldKey===undefined) delete process.env.COMMUNITY_ATTACHMENT_ENCRYPTION_KEY; else process.env.COMMUNITY_ATTACHMENT_ENCRYPTION_KEY=oldKey;
+  }
+});
