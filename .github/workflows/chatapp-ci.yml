@@ -14,10 +14,12 @@ on:
       - staging
       - feat/complete-group-experience
       - feat/ai-pdf-export
+      - release/auth-production-hardening
   push:
     branches:
       - main
       - staging
+      - release/auth-production-hardening
   workflow_dispatch:
 
 permissions:
