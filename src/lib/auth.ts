@@ -4,6 +4,7 @@ import CredentialsProvider from "next-auth/providers/credentials"
 import GoogleProvider from "next-auth/providers/google"
 import bcrypt from "bcryptjs"
 import { createHash } from "crypto"
+import { isIP } from "node:net"
 import { db } from "./db"
 import { fetchRedis } from "@/helpers/redis"
 import { isSuperAdminEmail } from "@/lib/superadmin"
@@ -56,9 +57,15 @@ const providers: NextAuthOptions["providers"] = [
             otp: { label: "Email OTP", type: "text" },
             challengeToken: { label: "Challenge token", type: "text" }
         },
-        async authorize(credentials) {
+        async authorize(credentials, req) {
             const genericError = "Invalid sign-in details"
-            if (!credentials?.email) throw new Error(genericError)
+            const headers = req.headers || {}
+            const forwarded = process.env.VERCEL === "1" ? headers["x-vercel-forwarded-for"] : headers["x-forwarded-for"]
+            const candidate = typeof forwarded === "string" ? forwarded.split(",")[0].trim() : ""
+            const ip = isIP(candidate) ? candidate : "unknown"
+            const ipKey = createHash("sha256").update(ip).digest("hex")
+            const ipLimit = await rateLimit(ipKey, "primary-login", { limit: 30, windowSeconds: 900 })
+            if (!ipLimit.success || !credentials?.email) throw new Error(genericError)
             const email = credentials.email.trim().toLowerCase()
             if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 100) {
                 if (credentials.password) await bcrypt.compare(credentials.password, DUMMY_BCRYPT_HASH)
@@ -88,7 +95,7 @@ const providers: NextAuthOptions["providers"] = [
                 const emailHash = createHash("sha256").update(email).digest("hex")
                 const limit = await rateLimit(emailHash, "password-login", { limit: 10, windowSeconds: 900 })
                 if (!limit.success) throw new Error(genericError)
-                if (!password || password.length > 72) {
+                if (!password || Buffer.byteLength(password, "utf8") > 72) {
                     await bcrypt.compare(password, DUMMY_BCRYPT_HASH)
                     throw new Error(genericError)
                 }
@@ -202,7 +209,7 @@ export const authOptions: NextAuthOptions = {
             const dbUser = (typeof dbUserResult === "string" ? JSON.parse(dbUserResult) : dbUserResult) as User & { passwordChangedAt?: number }
             if (Number(token.authVersion || 0) !== Number(dbUser.auth?.sessionVersion || 0)) return { ...token, id: "", exp: 0 }
             if (dbUser.auth?.totp?.enabled || (dbUser as any)?.suspendedAt) return { ...token, id: "", exp: 0 }
-            if (dbUser.passwordChangedAt && (!token.iat || Number(token.iat) * 1000 < Number(dbUser.passwordChangedAt))) return { ...token, id: "", exp: 0 }
+            if (dbUser.passwordChangedAt && (!token.authenticatedAt || Number(token.authenticatedAt) < Number(dbUser.passwordChangedAt))) return { ...token, id: "", exp: 0 }
             if (!dbUser?.id || dbUser.id !== token.id) {
                 return { ...token, id: "", exp: 0 }
             }
