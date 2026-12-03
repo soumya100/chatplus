@@ -2,7 +2,8 @@
 
 import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react"
 import axios from "axios"
-import { reserveCommunityRequest, completeCommunityRequest } from "@/lib/community-pending-request"
+import { reserveCommunityRequest, completeCommunityRequest, ExpiredCommunityRequestError, type PendingRequest } from "@/lib/community-pending-request"
+import ExpiredCommunityRetryNotice from "@/components/Chat/ExpiredCommunityRetryNotice"
 import Link from "next/link"
 import CommunityGroupCreator from "@/components/Chat/CommunityGroupCreator"
 import dynamic from "next/dynamic"
@@ -37,6 +38,7 @@ export default function WhatsAppCommunities({ groups, sessionId }: Props) {
   const [newName, setNewName] = useState("")
   const [newDescription, setNewDescription] = useState("")
   const [busy, setBusy] = useState(false)
+  const [expiredPending, setExpiredPending] = useState<PendingRequest | null>(null)
   const [confirmAction, setConfirmAction] = useState<"leave" | "delete" | null>(null)
   const [query, setQuery] = useState("")
 
@@ -125,7 +127,7 @@ export default function WhatsAppCommunities({ groups, sessionId }: Props) {
       setAnnouncementText(current => current.trim() === text ? "" : current)
       await loadAnnouncements(selected.id)
       toast.success("Announcement posted")
-    } catch (error: any) { toast.error(error?.response?.data?.message || error?.message || "Unable to post announcement") }
+    } catch (error: any) { if (error instanceof ExpiredCommunityRequestError) setExpiredPending(error.pending); toast.error(error?.response?.data?.message || error?.message || "Unable to post announcement") }
     finally { announcementSending.current = false; setBusy(false) }
   }
 
@@ -173,7 +175,7 @@ export default function WhatsAppCommunities({ groups, sessionId }: Props) {
     <section className="grid min-h-[620px] overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm dark:border-white/10 dark:bg-slate-900 lg:grid-cols-[300px_minmax(0,1fr)]">
       <aside className="border-b border-slate-200 bg-slate-50/80 dark:border-white/10 dark:bg-slate-950/30 lg:border-b-0 lg:border-r">
         <div className="border-b border-slate-200 p-4 dark:border-white/10"><h2 className="text-sm font-semibold text-slate-900 dark:text-white">Your communities</h2><div className="relative mt-3"><Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400"/><input value={query} onChange={event => setQuery(event.target.value)} placeholder="Search" aria-label="Search communities" className="w-full rounded-xl border border-slate-200 bg-white py-2 pl-9 pr-3 text-xs outline-none focus:border-indigo-400 dark:border-white/10 dark:bg-slate-900 dark:text-white"/></div></div>
-        <div className="max-h-[300px] space-y-1 overflow-y-auto p-2 lg:max-h-[560px]">{filtered.map(item => <button type="button" key={item.id} onClick={() => {setSelectedId(item.id);setActiveTab("home");setActivityCommunityId(null)}} className={`flex w-full items-center gap-3 rounded-xl p-3 text-left transition ${selectedId === item.id ? "bg-emerald-50 ring-1 ring-emerald-200 dark:bg-emerald-400/10 dark:ring-emerald-400/20" : "hover:bg-white dark:hover:bg-white/[0.04]"}`}><span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-emerald-100 text-emerald-700 dark:bg-emerald-400/15 dark:text-emerald-300"><Users size={18}/></span><span className="min-w-0 flex-1"><span className="block truncate text-sm font-semibold text-slate-800 dark:text-slate-100">{item.name}</span><span className="mt-0.5 block text-[11px] text-slate-500">{item.groupIds?.length || 0} groups · {item.memberIds?.length || 0} members</span></span><ChevronRight size={15} className="text-slate-400"/></button>)}
+        <div className="max-h-[300px] space-y-1 overflow-y-auto p-2 lg:max-h-[560px]">{filtered.map(item => <button type="button" key={item.id} onClick={() => {setSelectedId(item.id);setActiveTab("home");setActivityCommunityId(null);setExpiredPending(null)}} className={`flex w-full items-center gap-3 rounded-xl p-3 text-left transition ${selectedId === item.id ? "bg-emerald-50 ring-1 ring-emerald-200 dark:bg-emerald-400/10 dark:ring-emerald-400/20" : "hover:bg-white dark:hover:bg-white/[0.04]"}`}><span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-emerald-100 text-emerald-700 dark:bg-emerald-400/15 dark:text-emerald-300"><Users size={18}/></span><span className="min-w-0 flex-1"><span className="block truncate text-sm font-semibold text-slate-800 dark:text-slate-100">{item.name}</span><span className="mt-0.5 block text-[11px] text-slate-500">{item.groupIds?.length || 0} groups · {item.memberIds?.length || 0} members</span></span><ChevronRight size={15} className="text-slate-400"/></button>)}
           {!filtered.length && <div className="px-3 py-8 text-center text-xs text-slate-500">{communities.length ? "No communities match your search." : "You haven't joined a community yet."}</div>}
         </div>
       </aside>
@@ -184,6 +186,7 @@ export default function WhatsAppCommunities({ groups, sessionId }: Props) {
           <nav aria-label="Community sections" className="flex gap-1 overflow-x-auto border-b border-slate-200 px-3 dark:border-white/10">{([{id:"home",label:"Home",icon:Network},{id:"members",label:"Members",icon:Users}] as const).map(tab => <button type="button" key={tab.id} onClick={() => setActiveTab(tab.id)} aria-current={activeTab===tab.id?"page":undefined} className={`inline-flex shrink-0 items-center gap-2 border-b-2 px-3 py-3 text-xs font-semibold ${activeTab===tab.id?"border-emerald-500 text-emerald-700 dark:text-emerald-300":"border-transparent text-slate-500 hover:text-slate-800 dark:hover:text-slate-200"}`}><tab.icon size={14}/>{tab.label}</button>)}</nav>
 
           <div className="p-4 sm:p-5">
+            {expiredPending && <ExpiredCommunityRetryNotice key={expiredPending.requestId} pending={expiredPending} onDismiss={() => setExpiredPending(null)} />}
             <div className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-indigo-200 bg-indigo-50/60 p-3 dark:border-indigo-400/20 dark:bg-indigo-400/[0.06]">
               <div><h3 className="text-sm font-semibold text-slate-900 dark:text-white">Community activity</h3><p className="mt-1 text-xs text-slate-500 dark:text-slate-400">Shared polls, events and attendance across linked groups.</p></div>
               <button type="button" onClick={() => setActivityCommunityId(selected.id)} className="rounded-xl bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-500">Polls &amp; events</button>
