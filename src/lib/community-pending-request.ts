@@ -6,7 +6,14 @@ import { validateCommunityRequestId } from "./community-request-id"
 // Only a SHA-256 digest and random retry ID are persisted; no message text,
 // credentials, or draft content is stored. Scope includes authenticated user.
 const prefix = "chatplus:community-request:v1:"
-type PendingRequest = { key: string; requestId: string }
+export type PendingRequest = { key: string; requestId: string }
+
+export class ExpiredCommunityRequestError extends Error {
+  constructor(readonly pending: PendingRequest) {
+    super("This pending request has expired. Check the community history before creating a new activity.")
+    this.name = "ExpiredCommunityRequestError"
+  }
+}
 
 async function requestKey(scope: string, payload: unknown): Promise<string> {
   const bytes = new TextEncoder().encode(JSON.stringify([scope, payload]))
@@ -48,7 +55,7 @@ export async function reserveCommunityRequest(scope: string, payload: unknown): 
       }
       tx.oncomplete = () => resolve(pending)
       tx.onerror = () => reject(new Error("Unable to save retry ID. No request was sent."))
-      tx.onabort = () => reject(new Error(expired ? "This pending request has expired. Check the community history before creating a new activity." : "Unable to reserve retry ID. No request was sent."))
+      tx.onabort = () => reject(expired ? new ExpiredCommunityRequestError(pending) : new Error("Unable to reserve retry ID. No request was sent."))
     })
   } finally { db.close() }
 }
@@ -68,4 +75,11 @@ export async function completeCommunityRequest(pending: PendingRequest): Promise
       tx.onabort = () => reject(new Error("Unable to clear completed retry ID."))
     })
   } finally { db.close() }
+}
+
+// Called only after the user explicitly reviews history and discards an
+// expired record. Discarding never submits a new request by itself.
+export async function discardExpiredCommunityRequest(pending: PendingRequest): Promise<void> {
+  if (validateCommunityRequestId(pending.requestId) === "valid") throw new Error("A valid pending retry cannot be discarded here.")
+  await completeCommunityRequest(pending)
 }
