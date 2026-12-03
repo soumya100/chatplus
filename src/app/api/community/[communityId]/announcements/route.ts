@@ -4,6 +4,7 @@ import { getServerSession } from "next-auth"
 import { pusherServer } from "@/lib/pusher"
 import { toPusherKey } from "@/lib/utils"
 import { rateLimit } from "@/lib/ratelimit"
+import { groupPreferencesKey, parseStoredGroupPreferences } from "@/lib/group-preferences"
 import { nanoid } from "nanoid"
 import { z } from "zod"
 
@@ -132,6 +133,37 @@ export async function POST(req: Request, { params }: { params: Promise<{ communi
         await pusherServer.trigger(toPusherKey(`private-chat:${delivery.chatId}`), "incoming-message", JSON.parse(delivery.message))
         await db.zrem(`chat:${delivery.chatId}:delivery:outbox`, delivery.outbox)
       }))
+      // Notifications are best effort: unread state and history are already durable.
+      // Recheck current membership before sending personal-channel events.
+      for (const delivery of deliveries) {
+        try {
+          const groupId = delivery.chatId.slice("group--".length)
+          const currentRaw = await db.get(`group:${groupId}`)
+          if (!currentRaw) continue
+          const currentGroup = decode<Group>(currentRaw)
+          if (currentGroup.communityId !== communityId) continue
+          const members = new Set(currentGroup.memberIds || [])
+          const recipients = delivery.recipients.filter(id => members.has(id))
+          if (!recipients.length) continue
+          const pipeline = db.pipeline()
+          for (const id of recipients) pipeline.get(groupPreferencesKey(id, groupId))
+          const records = await pipeline.exec()
+          const channels = recipients.filter((_, index) => {
+            const stored = parseStoredGroupPreferences(records[index])
+            return stored.status !== "corrupt" && stored.preferences.notifications !== "muted"
+          }).map(id => toPusherKey(`private-user:${id}:chats`))
+          const payload = { ...JSON.parse(delivery.message), senderName: `${community.name || "Community"} (${currentGroup.name || "Group"})` }
+          for (let offset = 0; offset < channels.length; offset += 20) {
+            try {
+              await pusherServer.trigger(channels.slice(offset, offset + 20), "new_message", payload)
+            } catch {
+              console.warn("[community-broadcast] notification batch failed")
+            }
+          }
+        } catch {
+          console.warn("[community-broadcast] recipient notification failed")
+        }
+      }
       return Response.json({ success: true, announcement, deliveredGroups: deliveries.length }, { status: 201 })
     }
   }
