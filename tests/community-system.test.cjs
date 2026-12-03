@@ -296,7 +296,7 @@ test("community listing marks the owner separately from community admins", async
 
 const notificationInbox = h.loadRoute("src/app/api/community/notifications/route.ts");
 function seedNotification(userId, overrides = {}) {
-  const message = { id: "notification-1", senderId: "system", receiverId: "group--g1", senderName: "Community (Team)", text: "Release", timestamp: 100, communityId: "c1", ...overrides };
+  const message = { id: "notification-1", senderId: "system", receiverId: "group--g1", senderName: "Community (Team)", text: "Release", timestamp: Date.now(), communityId: "c1", ...overrides };
   const receipt = JSON.stringify(message);
   h.seedZsetEntry("user:"+userId+":community-notifications", message.timestamp, receipt);
   return receipt;
@@ -306,6 +306,7 @@ test("community notifications: authenticated read, retry before ACK, idempotent 
   assert.equal((await notificationInbox.GET()).status,401);
   assert.equal((await notificationInbox.POST(h.request({receipts:["x"]}))).status,401);
   h.reset({group:{communityId:"c1",memberIds:["owner","member"]}});
+  h.seedKv("community:c1",{id:"c1",memberIds:["owner","member"]});
   const receipt = seedNotification("owner");
   seedNotification("member");
   const first = await status(await notificationInbox.GET());
@@ -322,6 +323,7 @@ test("community notifications: authenticated read, retry before ACK, idempotent 
 test("community notifications: muted, corrupt preference and revoked membership suppress queued alerts", async () => {
   for (const preference of [{notifications:"muted"}, "invalid-json"]) {
     h.reset({group:{communityId:"c1",memberIds:["owner","member"]}});
+  h.seedKv("community:c1",{id:"c1",memberIds:["owner","member"]});
     seedNotification("owner");
     h.seedKv("user:owner:group-preferences:g1",preference);
     assert.equal((await status(await notificationInbox.GET())).data.notifications.length,0);
@@ -340,4 +342,21 @@ test("community notifications: invalid acknowledgement is rejected without delet
   assert.equal((await notificationInbox.POST(h.request({receipts:[]}))).status,400);
   assert.equal((await notificationInbox.POST(h.request({receipts:Array(51).fill("x")}))).status,400);
   assert.equal(h.getZset("user:owner:community-notifications").length,1);
+});
+
+test("community notifications: age retention and community revocation never erase unread counters", async () => {
+  h.reset({group:{communityId:"c1",memberIds:["owner","member"]}});
+  h.seedKv("community:c1",{id:"c1",memberIds:["owner","member"]});
+  await h.db.hset("user:owner:unread",{"group--g1":3});
+  seedNotification("owner",{id:"old",timestamp:Date.now()-31*86400000});
+  seedNotification("owner",{id:"fresh"});
+  const first=await status(await notificationInbox.GET());
+  assert.equal(first.status,200);
+  assert.deepEqual(first.data.notifications.map(row=>row.message.id),["fresh"]);
+  assert.equal(Number(first.data.unreadCounts["group--g1"]),3);
+  h.seedKv("community:c1",{id:"c1",memberIds:["member"]});
+  const revoked=await status(await notificationInbox.GET());
+  assert.equal(revoked.status,200);
+  assert.equal(revoked.data.notifications.length,0);
+  assert.equal(Number(revoked.data.unreadCounts["group--g1"]),3);
 });
