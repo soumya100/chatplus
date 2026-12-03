@@ -286,9 +286,9 @@ test("Redis Lua integration: community broadcast checks linkage, deduplicates an
   const deliveries = ["g1", "g2"].map(id => {
     keys.push("group:"+id, "chat:group--"+id+":messages", "chat:group--"+id+":delivery:outbox");
     const message = JSON.stringify({ id: "a1-"+id, text: "Release", timestamp: 100 });
-    return { chatId: "group--"+id, unreadKeys: [9], expected: JSON.stringify({ id, communityId: "c1" }), timestamp: 100, message, outbox: JSON.stringify({event:"incoming-message",payload:JSON.parse(message)}) };
+    return { chatId: "group--"+id, unreadKeys: [9], notificationKeys: [10], notification: message, expected: JSON.stringify({ id, communityId: "c1" }), timestamp: 100, message, outbox: JSON.stringify({event:"incoming-message",payload:JSON.parse(message)}) };
   });
-  keys.push("user:member:unread");
+  keys.push("user:member:unread", "user:member:community-notifications");
   await redis(["SET", key, before]);
   await redis(["SET", keys[2], deliveries[0].expected]);
   await redis(["SET", keys[5], JSON.stringify({id:"g2",communityId:"other"})]);
@@ -307,14 +307,58 @@ test("Redis Lua integration: community broadcast checks linkage, deduplicates an
   assert.equal(await redis(["GET", key]), before);
   assert.equal(await redis(["ZCARD", keys[3]]), "0");
   await redis(["DEL", keys[8]]);
+  await redis(["SET", keys[9], "wrong-type"]);
+  assert.equal(await evalLua(script, keys, args), "-1");
+  assert.equal(await redis(["GET", key]), before);
+  assert.equal(await redis(["ZCARD", keys[3]]), "0");
+  await redis(["DEL", keys[9]]);
   assert.equal(await evalLua(script, keys, args), "1");
   assert.equal(await redis(["GET", key]), after);
   assert.equal(await redis(["GET", dedupe]), announcement);
   for (const index of [3,4,6,7]) assert.equal(await redis(["ZCARD", keys[index]]), "1");
   assert.equal(await evalLua(script, keys, args), "0");
   assert.equal(await evalLua(script, keys, [after, after, args[2], announcement]), "2");
+  assert.equal(await redis(["ZCARD", keys[9]]), "2");
+  assert.equal(await redis(["ZREM", keys[9], deliveries[0].notification]), "1");
+  assert.equal(await redis(["ZCARD", keys[9]]), "1");
   for (const id of ["g1","g2"]) assert.equal(await redis(["HGET", keys[8], "group--"+id]), "1");
   for (const index of [3,4,6,7]) assert.equal(await redis(["ZCARD", keys[index]]), "1");
+});
+
+test("Redis Lua integration: maximum community broadcast preserves 5100 recipient-group deliveries", { skip: !enabled }, async () => {
+  const script = lua("src/app/api/community/[communityId]/announcements/route.ts", "appendAnnouncement");
+  await redis(["FLUSHDB"]);
+  const ids = Array.from({length:20}, (_,i) => "g"+i);
+  const members = Array.from({length:2000}, (_,i) => "u"+i);
+  const key = "community:large", dedupe = key+":broadcast:owner:req1";
+  const before = JSON.stringify({id:"large", groupIds:ids, memberIds:members, announcements:[]});
+  const announcement = JSON.stringify({id:"broadcast1", text:"Release"});
+  const after = JSON.stringify({...JSON.parse(before), announcements:[JSON.parse(announcement)]});
+  const keys = [key,dedupe];
+  const deliveries = ids.map((id,i) => {
+    const groupMembers = Array.from({length:255}, (_,j) => members[(i*255+j)%2000]);
+    keys.push("group:"+id,"chat:group--"+id+":messages","chat:group--"+id+":delivery:outbox");
+    const expected = JSON.stringify({id,communityId:"large",memberIds:groupMembers});
+    const message = JSON.stringify({id:"broadcast1-"+id,text:"Release",timestamp:100});
+    return {expected,chatId:"group--"+id,timestamp:100,message,outbox:message,notification:message,unreadKeys:[],notificationKeys:[],groupMembers};
+  });
+  const indexes = new Map();
+  for (const delivery of deliveries) for (const id of delivery.groupMembers) {
+    if (!indexes.has(id)) { keys.push("user:"+id+":unread","user:"+id+":community-notifications"); indexes.set(id,[keys.length-1,keys.length]); }
+    const [unread,notification] = indexes.get(id);
+    delivery.unreadKeys.push(unread); delivery.notificationKeys.push(notification);
+  }
+  await redis(["SET",key,before]);
+  await Promise.all(deliveries.map((delivery,i)=>redis(["SET",keys[2+i*3],delivery.expected])));
+  const args = [before,after,JSON.stringify(deliveries),announcement];
+  const start = performance.now();
+  assert.equal(await evalLua(script,keys,args),"1");
+  const elapsed = performance.now()-start;
+  console.log("Maximum community broadcast: "+elapsed.toFixed(1)+" ms, "+keys.length+" Redis keys, 5100 recipient-group deliveries");
+  assert.ok(elapsed < 10000, "disposable Redis transaction must complete within 10 seconds");
+  assert.equal(await evalLua(script,keys,[after,after,args[2],announcement]),"2");
+  const counts = await Promise.all(members.map(id=>redis(["ZCARD","user:"+id+":community-notifications"])));
+  assert.equal(counts.reduce((total,count)=>total+Number(count),0),5100);
 });
 
 test("Redis Lua integration: password reset token consumption is atomic and single-use", { skip: !enabled }, async () => {
