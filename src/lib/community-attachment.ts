@@ -63,3 +63,32 @@ export async function storeCommunityAttachment(communityId: string, id: string, 
   if (!isCommunityEncryptedBlobUrl(blob.url)) throw new Error("Unexpected attachment storage URL")
   return { ...metadata,id,communityId,blobUrl:blob.url,expiresAt:Date.now()+COMMUNITY_ATTACHMENT_RETENTION_SECONDS*1000 }
 }
+
+export class CommunityBodyTooLarge extends Error {}
+
+// Enforce actual streamed bytes as well as advertised Content-Length; do
+// not allow a missing or false header to bypass the multipart limit.
+export async function readBoundedCommunityBody(request: Request, maxBytes: number): Promise<Uint8Array> {
+  const advertised = request.headers.get("content-length")
+  if (advertised !== null && (!/^\d+$/.test(advertised) || Number(advertised) > maxBytes)) throw new CommunityBodyTooLarge()
+  const reader = request.body?.getReader()
+  if (!reader) return new Uint8Array()
+  const parts: Uint8Array[] = []
+  let length = 0
+  try {
+    while (true) {
+      const { value, done } = await reader.read()
+      if (done) break
+      length += value.byteLength
+      if (length > maxBytes) {
+        await reader.cancel().catch(() => {})
+        throw new CommunityBodyTooLarge()
+      }
+      parts.push(value)
+    }
+    const bytes = new Uint8Array(length)
+    let offset = 0
+    for (const part of parts) { bytes.set(part, offset); offset += part.byteLength }
+    return bytes
+  } finally { reader.releaseLock() }
+}
