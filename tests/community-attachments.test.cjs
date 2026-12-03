@@ -103,3 +103,20 @@ test("community attachment download: revocation during storage fetch prevents pl
     if(oldKey===undefined) delete process.env.COMMUNITY_ATTACHMENT_ENCRYPTION_KEY; else process.env.COMMUNITY_ATTACHMENT_ENCRYPTION_KEY=oldKey;
   }
 });
+
+test("community attachment upload: competing request cannot upload while the lease is held", async () => {
+  h.reset();
+  h.seedKv("community:c1",{id:"c1",memberIds:["owner"],adminIds:["owner"],ownerId:"owner",groupIds:[],announcements:[]});
+  const requestId="v1-"+Date.now()+"-abcdefghijklmnopqrstu";
+  const lease="community:c1:broadcast:owner:"+requestId+":upload-lease";
+  h.seedKv(lease,"another-worker",{ttlSeconds:120});
+  const form=new FormData();
+  form.append("text","QA");
+  form.append("requestId",requestId);
+  form.append("file",new File([bytes],"notes.txt",{type:"text/plain"}));
+  const response=await announcements.POST(new Request("http://localhost/api/community/c1/announcements",{method:"POST",body:form}),context);
+  assert.equal(response.status,409);
+  assert.match((await response.json()).message,/already in progress/);
+  assert.equal(h.getKv(lease),"another-worker");
+  assert.equal(h.pusherEvents.length,0);
+});
