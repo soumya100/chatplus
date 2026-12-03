@@ -15,11 +15,13 @@ on:
       - feat/complete-group-experience
       - feat/ai-pdf-export
       - release/auth-production-hardening
+      - feat/community-experience-v2
   push:
     branches:
       - main
       - staging
       - release/auth-production-hardening
+      - feat/community-experience-v2
   workflow_dispatch:
 
 permissions:
