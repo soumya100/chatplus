@@ -1,14 +1,13 @@
 "use client"
 
 import { FC, useEffect, useRef, useState } from "react"
-import { createFeatureFeedRegistry, EMPTY_FEATURE_SNAPSHOT, type FeatureSnapshot } from "@/lib/feature-feed"
+import { featureFeeds as feeds, EMPTY_FEATURE_SNAPSHOT, type FeatureSnapshot } from "@/lib/feature-feed"
 import axios from "axios"
 import { pusherClient } from "@/lib/pusher"
 import { toPusherKey } from "@/lib/utils"
 import { CalendarDays, Check, Clock3, Loader2, Megaphone, Vote } from "lucide-react"
 
 type Props = { sessionId: string; groupId: string; communityId?: string; featureType: "poll" | "event" | "announcement"; featureId: string }
-const feeds = createFeatureFeedRegistry()
 const channelListeners = new Map<string, { count: number; release: () => void }>()
 
 function bindFeatureChannel(key: string, groupId: string, event: string) {
