@@ -360,3 +360,12 @@ test("community notifications: age retention and community revocation never eras
   assert.equal(revoked.data.notifications.length,0);
   assert.equal(Number(revoked.data.unreadCounts["group--g1"]),3);
 });
+
+test("Redis harness score deletion follows inclusive, exclusive and infinite bounds", async () => {
+  h.reset();
+  for (const score of [-10,0,10,20]) h.seedZsetEntry("qa:score-range",score,String(score));
+  assert.equal(await h.db.zremrangebyscore("qa:score-range","-inf","(0"),1);
+  assert.deepEqual(await h.db.zrange("qa:score-range",0,-1),["0","10","20"]);
+  assert.equal(await h.db.zremrangebyscore("qa:score-range",10,"+inf"),2);
+  assert.deepEqual(await h.db.zrange("qa:score-range",0,-1),["0"]);
+});
