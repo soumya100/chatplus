@@ -41,7 +41,7 @@ for i, delivery in ipairs(deliveries) do
     local kind = redis.call("TYPE", KEYS[index]).ok
     if kind ~= "none" and kind ~= "hash" then return -1 end
     local value = redis.call("HGET", KEYS[index], delivery.chatId)
-    if value and (not string.match(value, "^%d+$") or #value > 14) then return -1 end
+    if value and ((value ~= "0" and not string.match(value, "^[1-9]%d*$")) or #value > 14) then return -1 end
   end
 end
 local attachment = ARGV[5] and cjson.decode(ARGV[5]) or nil
