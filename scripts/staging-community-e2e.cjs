@@ -148,7 +148,50 @@ async function main() {
     card = await openCard(member.page,groupIds[0],event.result.id);
     await card.getByRole("button",{name:"maybe",exact:true,pressed:true}).waitFor();
     await api(outsider.page,endpoint,403,{action:"votePoll",pollId,optionIds:[firstResult.result.options[0].id]});
-    console.log("Authenticated cross-group poll, RSVP, reload retry and authorization checks passed.");
+    const announcementEndpoint = "/api/community/"+encodeURIComponent(communityId)+"/announcements";
+    const attachmentBytes = Buffer.from(marker+" attachment verification\n","utf8");
+    const attachmentRequestId = requestId();
+    const multipart = (buffer=attachmentBytes) => ({text:marker+" attachment",requestId:attachmentRequestId,file:{name:"qa-notes.txt",mimeType:"text/plain",buffer}});
+    const publishAttachment = (page,buffer) => page.request.post(base+announcementEndpoint,{multipart:multipart(buffer)});
+    const denied = await publishAttachment(member.page);
+    assert.equal(denied.status(),403);
+    const uploaded = await publishAttachment(admin.page);
+    assert.equal(uploaded.status(),201,"Encrypted attachment upload must succeed in staging");
+    const {announcement} = await uploaded.json();
+    assert.ok(announcement.attachment?.id);
+    assert.equal(announcement.attachment.fileSize,attachmentBytes.length);
+    assert.ok(!JSON.stringify(announcement).includes("blob.vercel-storage.com"),"Storage URL must not be disclosed");
+    const replayed = await publishAttachment(admin.page);
+    assert.equal(replayed.status(),200);
+    assert.equal((await replayed.json()).announcement.id,announcement.id);
+    const conflict = await publishAttachment(admin.page,Buffer.from("Different bytes"));
+    assert.equal(conflict.status(),409);
+    const downloadPath=announcementEndpoint+"?attachment="+encodeURIComponent(announcement.attachment.id);
+    const forbidden=await outsider.page.request.get(base+downloadPath);
+    assert.equal(forbidden.status(),403);
+    const authorized=await member.page.request.get(base+downloadPath);
+    assert.equal(authorized.status(),200);
+    assert.match(authorized.headers()["content-disposition"],/^attachment;/);
+    assert.equal(authorized.headers()["cache-control"],"private, no-store");
+    assert.deepEqual(await authorized.body(),attachmentBytes);
+    for (const groupId of groupIds) {
+      const history = await api(member.page,"/api/message/history?chatId="+encodeURIComponent("group--"+groupId)+"&limit=50");
+      const messages=history.messages.filter(message=>message.communityAnnouncementId===announcement.id);
+      assert.equal(messages.length,1,"Attachment broadcast must appear once per group");
+      assert.equal(messages[0].mediaUrl,downloadPath);
+      await member.page.goto(base+"/dashboard/chats/group--"+encodeURIComponent(groupId),{waitUntil:"domcontentloaded"});
+      const link=member.page.locator("a").filter({hasText:"qa-notes.txt"}).and(member.page.locator("a[href="+JSON.stringify(downloadPath)+"]"));
+      await link.waitFor({state:"visible",timeout:30000});
+      const downloadPromise=member.page.waitForEvent("download");
+      await link.click();
+      const download=await downloadPromise;
+      assert.equal(download.suggestedFilename(),"qa-notes.txt");
+      const stream=await download.createReadStream();
+      const chunks=[];
+      for await (const chunk of stream) chunks.push(chunk);
+      assert.deepEqual(Buffer.concat(chunks),attachmentBytes);
+    }
+    console.log("Authenticated cross-group poll, RSVP, reload retry, attachment download and authorization checks passed.");
   } finally { await browser.close(); }
 }
 main().catch(error=>{ console.error("Staging community E2E failed:",error.message); process.exitCode=1; });
