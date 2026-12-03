@@ -357,8 +357,12 @@ test("Redis Lua integration: maximum community broadcast preserves 5100 recipien
   console.log("Maximum community broadcast: "+elapsed.toFixed(1)+" ms, "+keys.length+" Redis keys, 5100 recipient-group deliveries");
   assert.ok(elapsed < 10000, "disposable Redis transaction must complete within 10 seconds");
   assert.equal(await evalLua(script,keys,[after,after,args[2],announcement]),"2");
-  const counts = await Promise.all(members.map(id=>redis(["ZCARD","user:"+id+":community-notifications"])));
-  assert.equal(counts.reduce((total,count)=>total+Number(count),0),5100);
+  let count = 0;
+  for (let offset = 0; offset < members.length; offset += 50) {
+    const counts = await Promise.all(members.slice(offset,offset+50).map(id=>redis(["ZCARD","user:"+id+":community-notifications"])));
+    count += counts.reduce((total,value)=>total+Number(value),0);
+  }
+  assert.equal(count,5100);
 });
 
 test("Redis Lua integration: password reset token consumption is atomic and single-use", { skip: !enabled }, async () => {
