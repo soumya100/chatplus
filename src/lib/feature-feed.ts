@@ -65,3 +65,6 @@ export function createFeatureFeedRegistry(intervalMs = 30000) {
   }
   return { subscribe, refresh }
 }
+
+// Shared by the message cards and activity management workspace.
+export const featureFeeds = createFeatureFeedRegistry()
