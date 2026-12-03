@@ -279,12 +279,14 @@ async function exerciseBrowser(name, browserType) {
 
     await page.goto(`${baseUrl}/signup`, { waitUntil: "domcontentloaded" });
     await page.getByRole("heading", { name: /create an account/i }).waitFor();
-    await page.locator("#signup-name").fill("Smoke Test");
-    await page.locator("#signup-email").fill("smoke@example.test");
-    await page.locator("#signup-password").fill("Abcdef12!");
-    await page.locator("#signup-confirm-password").fill("Abcdef12!");
-    await page.getByRole("button", { name: "Create Account" }).click();
-    await page.getByText(/verify your email address using the OTP/i).waitFor();
+    await page.locator('form[data-hydrated="true"]').waitFor({ state: "visible" });
+    for (const { selector, value, label } of SIGNUP_FIELDS) {
+      await fillSignupField(page, selector, value, label);
+    }
+    await fillSignupField(page, "#signup-password", "Abcdef12!", "password");
+    await fillSignupField(page, "#signup-confirm-password", "Abcdef12!", "confirm");
+    await page.getByRole("button", { name: "Create Account", exact: true }).click();
+    await page.getByRole("alert").filter({ hasText: /verify your email address using the OTP/i }).waitFor();
     await page.getByRole("button", { name: "Send OTP" }).click();
     await page.getByRole("dialog", { name: /verify your email/i }).waitFor();
     await page.locator("#signup-otp").fill("123456");
