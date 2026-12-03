@@ -85,6 +85,9 @@ const providers: NextAuthOptions["providers"] = [
                 userId = await fetchRedis("get", `user:email:${email}`) as string | null
             } else {
                 const password = credentials.password || ""
+                const emailHash = createHash("sha256").update(email).digest("hex")
+                const limit = await rateLimit(emailHash, "password-login", { limit: 10, windowSeconds: 900 })
+                if (!limit.success) throw new Error(genericError)
                 if (!password || password.length > 72) {
                     await bcrypt.compare(password, DUMMY_BCRYPT_HASH)
                     throw new Error(genericError)
@@ -138,7 +141,7 @@ export const authOptions: NextAuthOptions = {
                 const storedUser = await fetchRedis("get", `user:${user.id}`) as string | User | null
                 if (!storedUser) return { ...token, id: "", exp: 0 }
                 const persisted = (typeof storedUser === "string" ? JSON.parse(storedUser) : storedUser) as User & { security?: { twoFactorEnabled?: boolean } }
-                if ((persisted as any)?.suspendedAt) return { ...token, id: "", exp: 0 }
+                if (persisted.id !== user.id || persisted.auth?.totp?.enabled || (persisted as any)?.suspendedAt) return { ...token, id: "", exp: 0 }
 
                 const mfaPending = Boolean(persisted.security?.twoFactorEnabled)
                 token.id = mfaPending ? "" : user.id
@@ -149,7 +152,7 @@ export const authOptions: NextAuthOptions = {
                 token.email = user.email
                 token.name = user.name
                 token.picture = user.image
-                token.isSuperAdmin = isSuperAdminEmail(user.email)
+                token.isSuperAdmin = !mfaPending && isSuperAdminEmail(user.email)
                 db.sadd("users", user.id).catch(() => {})
                 if (user.name) db.set(`user:name:${user.name.toLowerCase().trim()}`, user.id).catch(() => {})
                 return token
@@ -166,7 +169,8 @@ export const authOptions: NextAuthOptions = {
                     if (limit.success) {
                         const raw = await db.get(`user:${pendingUserId}`) as string | (User & Record<string, any>) | null
                         const pendingUser = (typeof raw === "string" ? JSON.parse(raw) : raw) as (User & Record<string, any>) | null
-                        if (pendingUser && pendingUser.id === pendingUserId && !pendingUser.suspendedAt &&
+                        if (pendingUser && pendingUser.id === pendingUserId && !pendingUser.suspendedAt && !pendingUser.auth?.totp?.enabled &&
+                            !(pendingUser.passwordChangedAt && Number(token.mfaChallengeIssuedAt || 0) < Number(pendingUser.passwordChangedAt)) &&
                             await verifyUserSecondFactor(pendingUserId, pendingUser, String((session as any).mfaCode))) {
                             token.id = pendingUserId
                             token.mfaPending = false
@@ -194,7 +198,7 @@ export const authOptions: NextAuthOptions = {
             }
 
             const dbUser = (typeof dbUserResult === "string" ? JSON.parse(dbUserResult) : dbUserResult) as User & { passwordChangedAt?: number }
-            if ((dbUser as any)?.suspendedAt) return { ...token, id: "", exp: 0 }
+            if (dbUser.auth?.totp?.enabled || (dbUser as any)?.suspendedAt) return { ...token, id: "", exp: 0 }
             if (dbUser.passwordChangedAt && (!token.iat || Number(token.iat) * 1000 < Number(dbUser.passwordChangedAt))) return { ...token, id: "", exp: 0 }
             if (!dbUser?.id || dbUser.id !== token.id) {
                 return { ...token, id: "", exp: 0 }
@@ -213,6 +217,7 @@ export const authOptions: NextAuthOptions = {
             if (!token?.id || typeof token.id !== "string" || token.id.length === 0) {
                 if (session.user) {
                     session.user.id = ""
+                    session.user.isSuperAdmin = false
                     session.user.mfaPending = Boolean(token?.mfaPending)
                     session.user.authenticatedAt = Number(token?.authenticatedAt || 0)
                 }
