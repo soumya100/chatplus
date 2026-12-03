@@ -1,7 +1,8 @@
 const assert = require("node:assert/strict");
 const { randomUUID } = require("node:crypto");
 const { chromium } = require("playwright");
-const base = (process.env.CHATAPP_STAGING_URL || "").replace(/\/$/,"");
+const { validateStagingOrigin, prepareBrowserContext } = require("./staging-target.cjs");
+const base = validateStagingOrigin();
 const communityId = process.env.CHATAPP_TEST_COMMUNITY_ID;
 const firstGroupId = process.env.CHATAPP_TEST_GROUP_ID;
 const configuredSecondGroupId = process.env.CHATAPP_TEST_SECOND_GROUP_ID;
@@ -14,12 +15,13 @@ const api = async (page,path,expected=200,data) => {
 };
 async function login(browser, role) {
   const context = await browser.newContext();
+  await prepareBrowserContext(context, base);
   const page = await context.newPage();
   await page.goto(base+"/login",{waitUntil:"networkidle"});
   await page.locator("#login-email").fill(required("CHATAPP_TEST_"+role+"_EMAIL"));
   await page.locator("#login-password").fill(required("CHATAPP_TEST_"+role+"_PASSWORD"));
   await page.getByRole("button",{name:"Sign In with Password",exact:true}).click();
-  await page.waitForURL(url=>url.pathname.startsWith("/dashboard"),{timeout:30000});
+  await page.waitForURL(url=>url.origin===base && url.pathname.startsWith("/dashboard"),{timeout:30000});
   const session = await api(page,"/api/auth/session");
   assert.ok(session.user?.id && !session.user.mfaPending,role+" must be fully authenticated");
   return {page,id:session.user.id};
