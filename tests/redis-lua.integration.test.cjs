@@ -485,8 +485,10 @@ test("Redis Lua integration: enrollment and disable preserve user records and re
   const key = "user:auth-user", pending = "user:auth-user:totp:pending";
   const secret = "encrypted-secret-test", now = Date.now();
   await redis(["SET", key, JSON.stringify({ id: "auth-user", name: "Keep this name", password: "private-hash", preferences: { theme: "dark" } })]);
-  await redis(["SET", pending, JSON.stringify({ encryptedSecret: secret, createdAt: now })]);
   const args = [secret, String(now), "100", JSON.stringify(["a", "b"]), "auth-user", "0"];
+  await redis(["SET", pending, JSON.stringify({ encryptedSecret: secret, createdAt: now, sessionVersion: 9 })]);
+  assert.equal(await evalLua(enable, [pending, key], args), "0", "stale enrollment revision cannot enable MFA");
+  await redis(["SET", pending, JSON.stringify({ encryptedSecret: secret, createdAt: now, sessionVersion: 0 })]);
   assert.equal(await evalLua(enable, [pending, key], args), "1");
   assert.equal(await redis(["EXISTS", pending]), "0");
   assert.equal(await evalLua(enable, [pending, key], args), "0");
