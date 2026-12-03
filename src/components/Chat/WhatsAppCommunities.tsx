@@ -2,7 +2,7 @@
 
 import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react"
 import axios from "axios"
-import { nanoid } from "nanoid"
+import { reserveCommunityRequest, completeCommunityRequest } from "@/lib/community-pending-request"
 import Link from "next/link"
 import CommunityGroupCreator from "@/components/Chat/CommunityGroupCreator"
 import dynamic from "next/dynamic"
@@ -27,7 +27,6 @@ export default function WhatsAppCommunities({ groups, sessionId }: Props) {
   const [activeTab, setActiveTab] = useState<"home" | "members">("home")
   const [loading, setLoading] = useState(true)
   const [announcementText, setAnnouncementText] = useState("")
-  const announcementRequest = useRef<{ communityId: string; text: string; requestId: string } | null>(null)
   const announcementSending = useRef(false)
   const [memberEmail, setMemberEmail] = useState("")
   const [groupToAdd, setGroupToAdd] = useState("")
@@ -116,19 +115,17 @@ export default function WhatsAppCommunities({ groups, sessionId }: Props) {
     event.preventDefault()
     if (!selected || !announcementText.trim() || busy || announcementSending.current) return
     const text = announcementText.trim()
-    if (announcementRequest.current?.communityId !== selected.id || announcementRequest.current?.text !== text) {
-      announcementRequest.current = { communityId: selected.id, text, requestId: nanoid() }
-    }
-    const requestId = announcementRequest.current.requestId
     announcementSending.current = true
     setBusy(true)
     try {
-      await axios.post(`/api/community/${encodeURIComponent(selected.id)}/announcements`, { text, requestId })
-      announcementRequest.current = null
+      const endpoint = `/api/community/${encodeURIComponent(selected.id)}/announcements`
+      const pending = await reserveCommunityRequest(JSON.stringify([sessionId, endpoint]), { text })
+      await axios.post(endpoint, { text, requestId: pending.requestId })
+      await completeCommunityRequest(pending).catch(() => { toast.error("Published, but the local retry record could not be cleared.") })
       setAnnouncementText(current => current.trim() === text ? "" : current)
       await loadAnnouncements(selected.id)
       toast.success("Announcement posted")
-    } catch (error: any) { toast.error(error?.response?.data?.message || "Unable to post announcement") }
+    } catch (error: any) { toast.error(error?.response?.data?.message || error?.message || "Unable to post announcement") }
     finally { announcementSending.current = false; setBusy(false) }
   }
 
@@ -191,7 +188,7 @@ export default function WhatsAppCommunities({ groups, sessionId }: Props) {
               <div><h3 className="text-sm font-semibold text-slate-900 dark:text-white">Community activity</h3><p className="mt-1 text-xs text-slate-500 dark:text-slate-400">Shared polls, events and attendance across linked groups.</p></div>
               <button type="button" onClick={() => setActivityCommunityId(selected.id)} className="rounded-xl bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-500">Polls &amp; events</button>
             </div>
-            {activityCommunityId === selected.id && <CommunityActivities key={selected.id} isOpen onClose={() => setActivityCommunityId(null)} groupId="" communityId={selected.id} isAdmin={Boolean(selected.isAdmin)} />}
+            {activityCommunityId === selected.id && <CommunityActivities key={selected.id} isOpen onClose={() => setActivityCommunityId(null)} groupId="" communityId={selected.id} sessionId={sessionId} isAdmin={Boolean(selected.isAdmin)} />}
             {activeTab === "home" && <section className="space-y-4"><div className="rounded-xl border border-emerald-100 bg-emerald-50/70 p-3 dark:border-emerald-400/15 dark:bg-emerald-400/[0.06]"><div className="flex items-center gap-2 text-xs font-semibold text-emerald-800 dark:text-emerald-200"><Megaphone size={14}/> Community announcements</div><p className="mt-1 text-xs leading-relaxed text-emerald-800/80 dark:text-emerald-100/70">This is the community announcement group. Admins post updates here; members can read them. Your linked group chats appear below.</p></div>
               {selected.isAdmin && <form onSubmit={postAnnouncement} className="rounded-xl border border-slate-200 p-3 dark:border-white/10"><label htmlFor="community-announcement" className="mb-2 block text-xs font-semibold text-slate-700 dark:text-slate-200">Post an announcement</label><textarea id="community-announcement" value={announcementText} onChange={event => setAnnouncementText(event.target.value)} maxLength={2000} rows={3} placeholder="Share an update with the community…" className="w-full resize-y rounded-xl border border-slate-200 bg-slate-50 p-3 text-sm outline-none focus:border-emerald-400 dark:border-white/10 dark:bg-slate-950 dark:text-white"/><div className="mt-2 flex justify-end"><button type="submit" disabled={busy || !announcementText.trim()} className="inline-flex items-center gap-2 rounded-lg bg-emerald-600 px-3 py-2 text-xs font-semibold text-white disabled:opacity-50"><Send size={13}/> Publish</button></div></form>}
               {announcements.length ? <div className="space-y-3">{announcements.map(item => <article key={item.id} className="rounded-xl border border-slate-200 p-4 dark:border-white/10"><div className="flex items-center justify-between gap-3"><span className="text-xs font-semibold text-slate-800 dark:text-slate-100">{item.authorName}</span><time className="text-[10px] text-slate-400" dateTime={new Date(item.createdAt).toISOString()}>{new Date(item.createdAt).toLocaleString()}</time></div><p className="mt-2 whitespace-pre-wrap break-words text-sm leading-relaxed text-slate-700 dark:text-slate-200">{item.text}</p></article>)}</div> : <div className="rounded-xl border border-dashed border-slate-200 px-4 py-10 text-center dark:border-white/10"><Megaphone size={23} className="mx-auto text-slate-400"/><p className="mt-2 text-sm font-semibold text-slate-700 dark:text-slate-200">No announcements yet</p><p className="mt-1 text-xs text-slate-500">Community admins can post updates here.</p></div>}
