@@ -12,7 +12,7 @@ type FeatureState = { polls: any[]; events: any[]; announcements: any[] }
 const FeatureMessageCard: FC<Props> = ({ groupId, communityId, featureType, featureId }) => {
   const [features, setFeatures] = useState<FeatureState | null>(null)
   const [busy, setBusy] = useState(false)
-  const [selected, setSelected] = useState<string[]>([])
+  const [selected, setSelected] = useState<string[] | null>(null)
   const [error, setError] = useState("")
 
   const endpoint = communityId ? `/api/community/${encodeURIComponent(communityId)}/features` : `/api/group/${encodeURIComponent(groupId)}/features`
@@ -46,6 +46,7 @@ const FeatureMessageCard: FC<Props> = ({ groupId, communityId, featureType, feat
     setBusy(true)
     try {
       await axios.post(endpoint, payload)
+      setSelected(null)
       await load()
     } catch (e: any) {
       setError(e?.response?.data?.message || "Unable to update this activity.")
@@ -65,24 +66,24 @@ const FeatureMessageCard: FC<Props> = ({ groupId, communityId, featureType, feat
 
   if (featureType === "poll") {
     const poll = item
-    const myVotes: string[] = selected.length ? selected : poll.myOptionIds || []
+    const myVotes: string[] = selected ?? poll.myOptionIds ?? []
     const total = poll.options.reduce((sum: number, option: any) => sum + (option.votes?.length || 0), 0)
-    return <div className="mt-2 w-[min(20rem,72vw)] rounded-xl border border-indigo-200/40 bg-slate-950/10 p-3 shadow-sm dark:border-indigo-300/15 dark:bg-slate-950/25">
+    return <div data-feature-id={featureId} className="mt-2 w-[min(20rem,72vw)] rounded-xl border border-indigo-200/40 bg-slate-950/10 p-3 shadow-sm dark:border-indigo-300/15 dark:bg-slate-950/25">
       <div className="mb-2 flex items-center gap-2 text-[11px] font-semibold uppercase tracking-wider opacity-80"><Vote size={14}/> {communityId ? "Community poll" : "Group poll"}</div>
       <p className="mb-3 text-sm font-semibold">{poll.question}</p>
       <div className="space-y-2">{poll.options.map((option: any) => {
         const count = option.votes?.length || 0
         const percent = total ? Math.round(count / total * 100) : 0
         const chosen = myVotes.includes(option.id)
-        return <button type="button" key={option.id} disabled={busy || poll.closed} onClick={() => {
-          if (poll.multiple) setSelected(current => current.includes(option.id) ? current.filter(id => id !== option.id) : [...current, option.id])
+        return <button type="button" key={option.id} aria-pressed={chosen} disabled={busy || poll.closed} onClick={() => {
+          if (poll.multiple) setSelected(current => { const choices = current ?? poll.myOptionIds ?? []; return choices.includes(option.id) ? choices.filter((id: string) => id !== option.id) : [...choices, option.id] })
           else void act({ action: "votePoll", pollId: poll.id, optionIds: [option.id] })
         }} className={`relative w-full overflow-hidden rounded-lg border px-3 py-2 text-left text-xs transition ${chosen ? "border-indigo-300 bg-indigo-500/15" : "border-white/15 bg-white/5 hover:bg-white/10"}`}>
           <span className="absolute inset-y-0 left-0 bg-indigo-400/15" style={{ width: `${percent}%` }}/>
           <span className="relative flex items-center justify-between gap-2"><span>{option.label}</span><span className="shrink-0 opacity-70">{count} · {percent}%</span></span>
         </button>
       })}</div>
-      {poll.multiple && <button type="button" disabled={busy || !selected.length} onClick={() => void act({ action: "votePoll", pollId: poll.id, optionIds: selected })} className="mt-2 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white disabled:opacity-40">{busy ? "Saving…" : "Submit vote"}</button>}
+      {poll.multiple && <button type="button" disabled={busy || poll.closed || !myVotes.length} onClick={() => void act({ action: "votePoll", pollId: poll.id, optionIds: myVotes })} className="mt-2 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white disabled:opacity-40">{busy ? "Saving…" : "Submit vote"}</button>}
       <p className="mt-2 text-[10px] opacity-65">{total} votes{poll.closed ? " · Closed" : " · Tap an option to vote"}</p>
       {error && <p className="mt-1 text-[10px] text-rose-300">{error}</p>}
     </div>
@@ -90,7 +91,7 @@ const FeatureMessageCard: FC<Props> = ({ groupId, communityId, featureType, feat
 
   const event = item
   const response = event.myResponse
-  return <div className="mt-2 w-[min(20rem,72vw)] rounded-xl border border-sky-200/40 bg-slate-950/10 p-3 shadow-sm dark:border-sky-300/15 dark:bg-slate-950/25">
+  return <div data-feature-id={featureId} className="mt-2 w-[min(20rem,72vw)] rounded-xl border border-sky-200/40 bg-slate-950/10 p-3 shadow-sm dark:border-sky-300/15 dark:bg-slate-950/25">
     <div className="mb-2 flex items-center gap-2 text-[11px] font-semibold uppercase tracking-wider opacity-80"><CalendarDays size={14}/> {communityId ? "Community event" : "Group event"}</div>
     <p className="text-sm font-semibold">{event.title}</p>
     <p className="mt-1 flex items-center gap-1.5 text-xs opacity-75"><Clock3 size={12}/>{new Date(event.startsAt).toLocaleString()}</p>
@@ -98,15 +99,15 @@ const FeatureMessageCard: FC<Props> = ({ groupId, communityId, featureType, feat
     {event.timeOptions?.length > 0 && <div className="mt-3 space-y-1.5">
       <p className="text-[11px] font-semibold opacity-80">Vote for a time</p>
       {event.timeOptions.map((option: any) => {
-        const chosen = (selected.length ? selected : event.myOptionIds || []).includes(option.id)
+        const chosen = (selected ?? event.myOptionIds ?? []).includes(option.id)
         return <label key={option.id} className="flex cursor-pointer items-center justify-between gap-2 rounded-lg border border-white/15 bg-white/5 px-2.5 py-2 text-xs">
-          <span className="flex items-center gap-2"><input type="checkbox" checked={chosen} disabled={busy} onChange={e => setSelected(current => e.target.checked ? [...(current.length ? current : event.myOptionIds || []), option.id] : (current.length ? current : event.myOptionIds || []).filter((id: string) => id !== option.id))}/>{new Date(option.startsAt).toLocaleString()}</span>
+          <span className="flex items-center gap-2"><input type="checkbox" checked={chosen} disabled={busy} onChange={e => setSelected(current => e.target.checked ? [...(current ?? event.myOptionIds ?? []), option.id] : (current ?? event.myOptionIds ?? []).filter((id: string) => id !== option.id))}/>{new Date(option.startsAt).toLocaleString()}</span>
           <span className="opacity-65">{option.votes?.length || 0} votes</span>
         </label>
       })}
-      <button type="button" disabled={busy || !(selected.length ? selected : event.myOptionIds || []).length} onClick={() => void act({ action: "voteEvent", eventId: event.id, optionIds: selected.length ? selected : event.myOptionIds || [] })} className="rounded-lg bg-sky-600 px-3 py-1.5 text-[11px] font-semibold text-white disabled:opacity-40">{busy ? "Saving…" : "Submit time vote"}</button>
+      <button type="button" disabled={busy || !(selected ?? event.myOptionIds ?? []).length} onClick={() => void act({ action: "voteEvent", eventId: event.id, optionIds: selected ?? event.myOptionIds ?? [] })} className="rounded-lg bg-sky-600 px-3 py-1.5 text-[11px] font-semibold text-white disabled:opacity-40">{busy ? "Saving…" : "Submit time vote"}</button>
     </div>}
-    <div className="mt-3 flex flex-wrap gap-1.5">{(["going", "maybe", "not-going"] as const).map(value => <button type="button" key={value} disabled={busy} onClick={() => void act({ action: "respondEvent", eventId: event.id, response: value })} className={`rounded-lg border px-2.5 py-1.5 text-[11px] font-medium capitalize transition ${response === value ? "border-sky-300 bg-sky-500/20" : "border-white/15 bg-white/5 hover:bg-white/10"}`}>{value.replace("-", " ")}</button>)}</div>
+    <div className="mt-3 flex flex-wrap gap-1.5">{(["going", "maybe", "not-going"] as const).map(value => <button type="button" key={value} aria-pressed={response === value} disabled={busy} onClick={() => void act({ action: "respondEvent", eventId: event.id, response: value })} className={`rounded-lg border px-2.5 py-1.5 text-[11px] font-medium capitalize transition ${response === value ? "border-sky-300 bg-sky-500/20" : "border-white/15 bg-white/5 hover:bg-white/10"}`}>{value.replace("-", " ")}</button>)}</div>
     <p className="mt-2 text-[10px] opacity-65">{event.responses?.going?.length || 0} going · {event.responses?.maybe?.length || 0} maybe</p>
     {error && <p className="mt-1 text-[10px] text-rose-300">{error}</p>}
   </div>
