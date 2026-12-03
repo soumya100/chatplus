@@ -3,6 +3,7 @@ import { authOptions } from '@/lib/auth'
 import { db } from '@/lib/db'
 import { messageValidator } from '@/lib/validations/message'
 import { generateInitialsAvatar } from '@/lib/avatars'
+import { toPublicUserProfile } from '@/lib/user-profile'
 import { getServerSession } from 'next-auth'
 import { notFound } from 'next/navigation'
 import { Metadata } from 'next'
@@ -121,9 +122,8 @@ const page = async ({ params }: PageProps) => {
   const chatPartnerRaw = await db.get(`user:${chatPartnerId}`)
   if (!chatPartnerRaw) return notFound()
 
-  const chatPartner = (typeof chatPartnerRaw === 'string'
-    ? JSON.parse(chatPartnerRaw)
-    : chatPartnerRaw) as User
+  const chatPartner = toPublicUserProfile(chatPartnerRaw)
+  if (!chatPartner) return notFound()
 
   const initialMessages = await getChatMessages(chatId)
 

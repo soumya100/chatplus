@@ -16,7 +16,7 @@ function walk(directory) {
 test("the API route inventory is complete and every route exports an HTTP handler", () => {
   const apiRoot = path.join(root, "src/app/api");
   const routes = walk(apiRoot).filter(file => /route\.(ts|js)$/.test(file));
-  assert.equal(routes.length, 50, "update this inventory assertion when adding or removing API routes");
+  assert.equal(routes.length, 46, "update this inventory assertion when adding or removing API routes");
 
   for (const file of routes) {
     const source = fs.readFileSync(file, "utf8");
@@ -32,8 +32,7 @@ test("protected API routes have an explicit authentication boundary", () => {
     "auth/register/route.ts",
     "auth/email-otp/route.ts",
     "auth/email-otp/verify/route.ts",
-    "auth/login-otp/route.ts",
-    "auth/login-otp/verify/route.ts",
+    "auth/email-login/route.ts",
     "auth/password-reset/request/route.ts",
     "auth/password-reset/confirm/route.ts",
   ]);
@@ -622,107 +621,113 @@ test("AI attachment processing fetches only canonical Blob URLs from trusted own
 });
 
 
-test("TOTP authenticator secrets are encrypted and codes are verified with bounded clock drift", () => {
-  const source = read("src/lib/authenticator.ts");
-  assert.match(source, /createCipheriv\("aes-256-gcm"/);
-  assert.match(source, /createDecipheriv\("aes-256-gcm"/);
-  assert.match(source, /AUTH_ENCRYPTION_KEY/);
-  assert.match(source, /createHmac\("sha1"/);
-  assert.match(source, /timingSafeEqual/);
-  assert.match(source, /current - 1, current, current \+ 1/);
-  assert.match(source, /otpauth:\/\/totp/);
-});
-
-test("TOTP enrollment requires a session and recent password confirmation, and verification consumes its challenge", () => {
-  const enroll = read("src/app/api/auth/totp/enroll/route.ts");
-  const verify = read("src/app/api/auth/totp/verify/route.ts");
-  const disable = read("src/app/api/auth/totp/disable/route.ts");
-  for (const source of [enroll, verify, disable]) {
-    assert.match(source, /getServerSession\(authOptions\)/);
-    assert.match(source, /if \(!userId\)/);
-  }
-  assert.match(enroll, /bcrypt\.compare\(password, user\.password\)/);
-  assert.match(enroll, /rateLimit/);
-  assert.match(verify, /rateLimit/);
-  assert.match(disable, /rateLimit/);
-  assert.match(enroll, /ex: 600/);
-  assert.match(verify, /verifyTotp\(secret, code\)/);
-  assert.match(verify, /auth:totp:setup-used:/);
-  assert.match(verify, /nx: true/);
-  assert.match(verify, /recoveryCodes/);
-  assert.match(disable, /bcrypt\.compare\(password, user\.password\)/);
-  assert.match(disable, /auth:totp:used:/);
-});
-
-test("NextAuth requires TOTP before password sessions and blocks Google OAuth bypass for protected accounts", () => {
+test("passwordless email login uses a separate expiring, rate-limited, single-use challenge", () => {
+  const send = read("src/app/api/auth/email-login/route.ts");
   const auth = read("src/lib/auth.ts");
-  assert.match(auth, /totpCode: \{ label: "Authenticator code"/);
-  assert.match(auth, /dbUser\.auth\?\.totp\?\.enabled/);
-  assert.match(auth, /decryptTotpSecret/);
-  assert.match(auth, /verifyTotp\(secret, code\)/);
-  assert.match(auth, /auth:totp:used:/);
-  assert.match(auth, /credentials-login-ip/);
-  assert.match(auth, /credentials-login-email/);
-  assert.match(auth, /recoveryCode/);
-  assert.match(auth, /SREM/);
-  assert.match(auth, /account\?\.provider === "google"/);
-  assert.match(auth, /linkedUser\?\.auth\?\.totp\?\.enabled\) return false/);
+  assert.match(send, /email-login-send/);
+  assert.match(send, /randomInt\(0, 1_000_000\)/);
+  assert.match(send, /challengeToken/);
+  assert.match(send, /ex:\s*600/);
+  assert.match(send, /genericMessage/);
+  assert.match(auth, /verify-and-consume-chatplus-login-otp-v2/);
+  assert.match(auth, /record.attempts = attempts/);
+  assert.match(auth, /redis.call\("DEL", KEYS\[1\]\)/);
+
+  assert.match(auth, /email-login-verify/);
 });
 
-test("authenticator settings never expose the encrypted secret through the status endpoint", () => {
-  const status = read("src/app/api/auth/totp/status/route.ts");
-  const ui = read("src/components/security/AuthenticatorSettings.tsx");
-  const page = read("src/app/(dashboard)/settings/security/page.tsx");
-  assert.match(status, /enabled: Boolean\(user\.auth\?\.totp\?\.enabled\)/);
-  assert.doesNotMatch(status, /encryptedSecret|secret:/);
-  assert.match(ui, /Microsoft Authenticator/);
-  assert.match(ui, /verify and enable/i);
-  assert.match(ui, /disableAuthenticator/);
-  assert.match(ui, /Save your recovery codes/);
-  assert.match(read("src/components/login/index.tsx"), /login-recovery-code/);
-  assert.match(page, /getServerSession\(authOptions\)/);
-  assert.match(read("src/components/dashboard/index.tsx"), /settings\/security/);
-  assert.doesNotMatch(ui, /\b(?:window\.)?(?:alert|confirm|prompt)\s*\(/);
+test("TOTP enrollment encrypts secrets and issues one-time recovery code hashes", () => {
+  const totp = read("src/lib/totp.ts");
+  const route = read("src/app/api/auth/totp/route.ts");
+  assert.match(totp, /aes-256-gcm/);
+  assert.match(totp, /CHATPLUS_TOTP_ENCRYPTION_KEY/);
+  assert.match(totp, /verifyTotp/);
+  assert.match(totp, /consume-chatplus-totp-counter-v1/);
+  assert.match(totp, /candidate <= previous/);
+  assert.match(totp, /consume-chatplus-recovery-code-v1/);
+  assert.match(route, /hasRecentAuthentication/);
+  assert.match(route, /enable-chatplus-totp-atomically-v1/);
+  assert.match(route, /disable-chatplus-totp-atomically-v1/);
+  assert.match(route, /verifyUserSecondFactor/);
+  assert.match(route, /recoveryCodes\.map\(hashRecoveryCode\)/);
+  assert.match(route, /String\(matchedCounter\)/);
+  assert.match(route, /user\.security\.lastTotpCounter = tonumber\(ARGV\[3\]\)/);
+  assert.match(route, /user\.security\.totpSecretEncrypted = nil/);
+  const statusHandler = route.slice(route.indexOf("export async function GET"), route.indexOf("export async function POST"));
+  assert.doesNotMatch(statusHandler, /totpSecretEncrypted:/);
+});
+
+test("MFA-pending JWTs cannot access application APIs or dashboard pages", () => {
+  const auth = read("src/lib/auth.ts");
+  const middleware = read("src/middleware.ts");
+  const dashboardLayout = read("src/app/(dashboard)/dashboard/layout.tsx");
+  assert.match(auth, /token\.mfaPending = mfaPending/);
+  assert.match(auth, /trigger === "update"/);
+  assert.match(auth, /verifyUserSecondFactor/);
+  assert.match(middleware, /if \(isMfaPending\)/);
+  assert.match(middleware, /Complete two-step verification to continue/);
+  assert.match(middleware, /"\/api\/:path\*"/);
+  assert.match(dashboardLayout, /session\?\.user\?\.id/);
 });
 
 
-test("passwordless email login issues a short-lived single-use ticket and cannot bypass TOTP", () => {
-  const send = read("src/app/api/auth/login-otp/route.ts");
-  const verify = read("src/app/api/auth/login-otp/verify/route.ts");
+test("user profile serializers exclude private authentication fields from client and realtime payloads", () => {
+  const serializer = read("src/lib/user-profile.ts");
+  const helper = read("src/helpers/getFriendsByUserId.ts");
+  const listRoute = read("src/app/api/friends/list/route.ts");
+  const chatPage = read("src/app/(dashboard)/dashboard/chats/[chatId]/page.tsx");
+  const acceptRoute = read("src/app/api/friends/accept/route.ts");
+
+  assert.match(serializer, /id:\s*record\.id/);
+  assert.match(serializer, /name:\s*typeof record\.name/);
+  assert.match(serializer, /email:\s*typeof record\.email/);
+  assert.match(serializer, /image:\s*typeof record\.image/);
+  assert.doesNotMatch(serializer, /password:|totpSecretEncrypted:|recoveryCodeHashes:/);
+  assert.match(helper, /toPublicUserProfile\(raw\)/);
+  assert.match(listRoute, /getFriendsByUserId\(session\.user\.id\)/);
+  assert.match(chatPage, /toPublicUserProfile\(chatPartnerRaw\)/);
+  assert.match(acceptRoute, /toPublicUserProfile\(userRaw\)/);
+  assert.match(acceptRoute, /toPublicUserProfile\(friendRaw\)/);
+});
+
+
+test("critical cross-spawn advisory is pinned to the fixed release", () => {
+  const packageJson = JSON.parse(read("package.json"));
+  const lock = read("yarn.lock");
+  assert.equal(packageJson.resolutions["cross-spawn"], "7.1.2");
+  const crossSpawnEntry = lock.split("\n\n").find(block => block.startsWith("cross-spawn@")) || "";
+  assert.match(crossSpawnEntry, /version "7\.1\.2"/);
+  assert.doesNotMatch(crossSpawnEntry, /version "7\.0\.6"/);
+});
+
+
+test("MFA login route provides the NextAuth session context used by the challenge UI", () => {
+  const page = read("src/app/(auth)/login/page.tsx");
+  const login = read("src/components/login/index.tsx");
+  const provider = read("src/common/providers/index.tsx");
+  assert.match(provider, /^"use client"/);
+  assert.match(provider, /SessionProvider/);
+  assert.doesNotMatch(page, /SessionProvider/);
+  assert.match(login, /useSession\(/);
+  assert.match(login, /update\(\{ mfaCode:/);
+});
+
+
+test("browser smoke ignores only known cancelled NextAuth session GETs during navigation", () => {
+  const smoke = read("scripts/browser-smoke.cjs");
+  assert.match(smoke, /isNextAuthSessionRequest = requestUrlObject\.pathname === "\/api\/auth\/session"/);
+  assert.match(smoke, /knownBrowserAbort[\s\S]*request\.method\(\) === "GET"[\s\S]*isNextAuthSessionRequest/);
+});
+
+
+test("consolidated email OTP login uses the same MFA gate as password login", () => {
   const auth = read("src/lib/auth.ts");
   const login = read("src/components/login/index.tsx");
-
-  assert.match(send, /email-login-otp-ip/);
-  assert.match(send, /email-login-otp-email/);
-  assert.match(send, /auth:email-login-cooldown/);
-  assert.match(send, /if \(!cooldown\)/);
-  assert.match(send, /current\?\.challengeToken/);
-  assert.match(send, /If an account matches that email/);
-  assert.match(send, /randomInt\(0, 1_000_000\)/);
-  assert.match(send, /createHash\("sha256"\)/);
-  assert.match(verify, /timingSafeEqual/);
-  assert.match(verify, /attempts >= 5/);
-  assert.match(verify, /auth:email-login-ticket/);
-  assert.match(verify, /"EX", 180/);
-  assert.match(verify, /600000/);
-  assert.match(verify, /incrementAttempts/);
-  assert.match(verify, /redis.call\("DEL", KEYS\[1\]\)/);
-  assert.match(auth, /id: "email-otp"/);
-  assert.match(auth, /auth:email-login-ticket:/);
-  assert.match(auth, /consumeTicketAndFactor/);
-  assert.match(auth, /redis.call\("SET", KEYS\[2\], "1", "NX", "EX", 90\)/);
-  assert.match(auth, /redis.call\("SREM", KEYS\[2\], ARGV\[3\]\)/);
-  assert.match(auth, /dbUser\.auth\?\.totp\?\.enabled/);
-  assert.match(login, /Sign in with an email code/);
-  assert.match(login, /signIn\("email-otp"/);
-  assert.match(login, /emailOtpTotpCode/);
-});
-
-
-test("cross-spawn is pinned to the patched 7.1.0 release", () => {
-  const manifest = JSON.parse(read("package.json"));
-  const lock = read("yarn.lock");
-  assert.equal(manifest.resolutions["cross-spawn"], "7.1.0");
-  assert.match(lock, /cross-spawn@\^7\.0\.2, cross-spawn@\^7\.0\.3:[\s\S]*?version "7\.1\.0"/);
-  assert.doesNotMatch(lock, /cross-spawn@[^\n]*:\n  version "7\.0\.6"/);
+  assert.match(login, /\/api\/auth\/email-login/);
+  assert.match(login, /loginMethod:\s*"email_otp"/);
+  assert.match(auth, /credentials\.loginMethod === "email_otp"/);
+  assert.match(auth, /db\.eval\(consumeLoginOtp/);
+  assert.match(auth, /token\.id = mfaPending \? "" : user\.id/);
+  assert.match(auth, /verifyUserSecondFactor/);
+  assert.doesNotMatch(auth, /id:\s*"email-otp"/);
 });

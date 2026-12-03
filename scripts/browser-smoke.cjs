@@ -179,6 +179,9 @@ async function exerciseBrowser(name, browserType) {
     // page and every other network error remain visible to the assertion.
     const requestUrlObject = new URL(requestUrl);
     const isRscRequest = requestUrlObject.searchParams.has("_rsc");
+    // SessionProvider fetches the current session in the background; a full
+    // document navigation can cancel that GET in Firefox without a server error.
+    const isNextAuthSessionRequest = requestUrlObject.pathname === "/api/auth/session";
     // Firefox can abort its browser-managed favicon request while the test navigates between pages.
     // This is not an application resource failure; only known GET cancellation errors are ignored.
     const isFaviconRequest = /\/(?:icon\.svg|favicon\.ico)$/.test(requestUrlObject.pathname);
@@ -201,7 +204,7 @@ async function exerciseBrowser(name, browserType) {
     const expectedNavigationAbort =
       request.method() === "GET" &&
       knownBrowserAbort &&
-      (isRscRequest || isFaviconRequest || isNextStaticAsset);
+      (isRscRequest || isFaviconRequest || isNextStaticAsset || isNextAuthSessionRequest);
     if (!expectedNavigationAbort) {
       failedRequests.push(`${request.method()} ${requestUrl}: ${errorText}`);
     }

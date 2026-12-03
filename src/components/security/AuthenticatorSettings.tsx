@@ -57,8 +57,8 @@ export default function AuthenticatorSettings() {
       if (!response.ok) throw new Error(data.message || "Unable to verify authenticator.")
       setSecret(""); setChallenge(""); setPassword(""); setCode("")
       setRecoveryCodes(Array.isArray(data.recoveryCodes) ? data.recoveryCodes : [])
-      await refreshStatus()
-      setMessage("Two-step verification is enabled for password sign-ins.")
+      setStatus({ enabled: true, configuredAt: Date.now() })
+      setMessage("Two-step verification is enabled. Existing sessions have been revoked; sign in again after saving your recovery codes.")
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Unable to verify authenticator.")
     } finally { setBusy(false) }
@@ -75,8 +75,8 @@ export default function AuthenticatorSettings() {
       const data = await response.json()
       if (!response.ok) throw new Error(data.message || "Unable to disable authenticator.")
       setPassword(""); setCode(""); setRecoveryCodes([])
-      await refreshStatus()
-      setMessage("Authenticator verification has been disabled.")
+      setStatus({ enabled: false, configuredAt: null })
+      setMessage("Authenticator verification has been disabled. Sign in again to create a fresh session.")
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Unable to disable authenticator.")
     } finally { setBusy(false) }
@@ -156,9 +156,9 @@ export default function AuthenticatorSettings() {
             <p className="text-sm text-slate-400">Your authenticator is active. Password sign-ins require both your password and a current authenticator code. Google sign-in is blocked while this method is enabled.</p>
             <label htmlFor="totp-disable-password" className="block text-sm font-medium text-slate-300">Current password</label>
             <input id="totp-disable-password" type="password" autoComplete="current-password" value={password} onChange={event => setPassword(event.target.value)} className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2.5 text-sm text-slate-100 outline-none focus:border-indigo-500" />
-            <label htmlFor="totp-disable-code" className="block text-sm font-medium text-slate-300">Authenticator code</label>
-            <input id="totp-disable-code" inputMode="numeric" autoComplete="one-time-code" maxLength={6} value={code} onChange={event => setCode(event.target.value.replace(/\D/g, "").slice(0, 6))} placeholder="000000" className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2.5 text-center text-lg tracking-[0.5em] text-slate-100 outline-none focus:border-indigo-500" />
-            <button type="button" onClick={disableAuthenticator} disabled={busy || !password || code.length !== 6} className="inline-flex items-center gap-2 rounded-xl border border-red-500/40 px-4 py-2.5 text-sm font-semibold text-red-200 hover:bg-red-500/10 disabled:opacity-50">
+            <label htmlFor="totp-disable-code" className="block text-sm font-medium text-slate-300">Authenticator or recovery code</label>
+            <input id="totp-disable-code" inputMode="text" autoComplete="one-time-code" autoCapitalize="characters" spellCheck={false} maxLength={19} value={code} onChange={event => setCode(event.target.value.toUpperCase().replace(/[^A-F0-9-]/g, "").slice(0, 19))} placeholder="000000 or XXXX-XXXX-XXXX-XXXX" className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2.5 text-center text-lg tracking-wider text-slate-100 outline-none focus:border-indigo-500" />
+            <button type="button" onClick={disableAuthenticator} disabled={busy || !password || (!/^\d{6}$/.test(code) && !/^[a-f0-9]{4}(?:-[a-f0-9]{4}){3}$/i.test(code))} className="inline-flex items-center gap-2 rounded-xl border border-red-500/40 px-4 py-2.5 text-sm font-semibold text-red-200 hover:bg-red-500/10 disabled:opacity-50">
               {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <ShieldOff className="h-4 w-4" />} Disable authenticator
             </button>
           </div>

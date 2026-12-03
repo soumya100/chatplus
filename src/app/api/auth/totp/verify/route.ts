@@ -8,6 +8,21 @@ import { rateLimit } from "@/lib/ratelimit"
 export const runtime = "nodejs"
 export const dynamic = "force-dynamic"
 
+const COMPLETE_ENROLLMENT = `
+-- Complete enrollment and consume its first TOTP counter atomically.
+if redis.call("SET", KEYS[1], "1", "NX", "EX", 90) == false then
+  return 0
+end
+if redis.call("SET", KEYS[5], "1", "NX", "EX", 600) == false then
+  return 0
+end
+redis.call("DEL", KEYS[2])
+for i = 1, #ARGV - 1 do redis.call("SADD", KEYS[2], ARGV[i]) end
+redis.call("SET", KEYS[3], ARGV[#ARGV])
+redis.call("DEL", KEYS[4])
+return 1
+`
+
 export async function POST(req: Request) {
   const session = await getServerSession(authOptions)
   const userId = session?.user?.id
@@ -26,7 +41,7 @@ export async function POST(req: Request) {
   if (!pendingRaw) return Response.json({ message: "Authenticator setup expired. Start again." }, { status: 410 })
   let pending: { encryptedSecret: string; challenge: string; createdAt: number }
   try { pending = JSON.parse(pendingRaw) } catch { return Response.json({ message: "Authenticator setup is invalid. Start again." }, { status: 410 }) }
-  if (pending.challenge !== challenge || Date.now() - pending.createdAt > 600_000) {
+  if (pending.challenge !== challenge || !Number.isFinite(pending.createdAt) || Date.now() - pending.createdAt > 600_000 || Date.now() < pending.createdAt) {
     return Response.json({ message: "Authenticator setup expired. Start again." }, { status: 410 })
   }
 
@@ -36,9 +51,6 @@ export async function POST(req: Request) {
   }
   const counter = verifyTotp(secret, code)
   if (counter === null) return Response.json({ message: "That code is incorrect or expired. Check your authenticator and try again." }, { status: 400 })
-
-  const consumed = await db.set(`auth:totp:setup-used:${userId}:${challenge}`, "1", { nx: true, ex: 600 })
-  if (!consumed) return Response.json({ message: "This setup code has already been used." }, { status: 409 })
 
   const raw = await db.get(`user:${userId}`) as string | User | null
   if (!raw) return Response.json({ message: "Account not found" }, { status: 404 })
@@ -50,16 +62,30 @@ export async function POST(req: Request) {
     createHash("sha256").update(`${userId}:${value.replace(/-/g, "").toLowerCase()}:${process.env.NEXTAUTH_SECRET || ""}`).digest("hex")
   )
   const recoveryKey = `auth:totp:recovery:${userId}`
+  const replayKey = `auth:totp:used:${userId}:${counter}`
+  const setupUsedKey = `auth:totp:setup-used:${userId}:${challenge}`
   user.auth = {
     ...user.auth,
+    sessionVersion: Number(user.auth?.sessionVersion || 0) + 1,
     totp: { enabled: true, encryptedSecret: pending.encryptedSecret, enabledAt: Date.now() },
   }
-  const pipeline = db.pipeline()
-  pipeline.del(recoveryKey)
-  pipeline.sadd(recoveryKey, recoveryHashes)
-  pipeline.set(`user:${userId}`, JSON.stringify(user))
-  await pipeline.exec()
-  await db.del(`auth:totp:pending:${userId}`)
+
+  try {
+    // One Lua transaction prevents partial state (enabled account without recovery
+    // codes) and marks the enrollment code as spent for normal login/disable paths.
+    const completed = await db.eval(
+      COMPLETE_ENROLLMENT,
+      [replayKey, recoveryKey, `user:${userId}`, `auth:totp:pending:${userId}`, setupUsedKey],
+      [...recoveryHashes, JSON.stringify(user)]
+    ) as number | string
+    if (Number(completed) !== 1) {
+      return Response.json({ message: "This authenticator code or setup session has already been used." }, { status: 409 })
+    }
+  } catch (error) {
+    console.error("[totp] enrollment commit failed", error instanceof Error ? error.message : "unknown")
+    return Response.json({ message: "Authenticator setup could not be saved. Please retry with a fresh code." }, { status: 503 })
+  }
+
   return Response.json({
     success: true,
     message: "Authenticator verification is now enabled.",
