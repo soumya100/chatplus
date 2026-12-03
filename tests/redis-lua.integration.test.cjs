@@ -676,3 +676,30 @@ test("Redis Lua integration: community poll and event fanout share votes and fai
   await redis(["SET",keys[1],JSON.stringify({id:"c1",memberIds:["owner"]})]);
   assert.equal((await update("member","votePoll",{pollId:"poll1",optionIds:["a"]})).error,"Community changed");
 });
+
+test("Redis Lua integration: community feature creation commits notifications and deduplicates retries", { skip: !enabled }, async () => {
+  const script = lua("src/app/api/community/[communityId]/features/route.ts", "atomicFeatureUpdate");
+  await redis(["FLUSHDB"]);
+  const community = JSON.stringify({id:"c1",groupIds:["g1"],memberIds:["owner","member"]});
+  const group = JSON.stringify({id:"g1",communityId:"c1",memberIds:["owner","member"]});
+  const keys = ["community:c1:features","community:c1","group:g1","chat:group--g1:messages","chat:group--g1:delivery:outbox","user:member:unread","user:member:community-notifications","community:c1:feature-request:owner:req1"];
+  const poll = {id:"poll1",question:"Choose?",multiple:false,options:[{id:"a",label:"A",votes:[]},{id:"b",label:"B",votes:[]}]};
+  const message = JSON.stringify({id:"m1",featureId:"poll1",communityId:"c1",timestamp:100});
+  const deliveries = [{chatId:"group--g1",expected:group,timestamp:100,message,outbox:message,notification:message,unreadKeys:[6],notificationKeys:[7]}];
+  await redis(["SET",keys[1],community]);
+  await redis(["SET",keys[2],group]);
+  const args = ["owner","createPoll",JSON.stringify(poll),JSON.stringify(deliveries),community,"8","a".repeat(64)];
+  await redis(["SET",keys[6],"wrong-type"]);
+  assert.equal(JSON.parse(await evalLua(script,keys,args)).error,"Delivery storage unavailable");
+  assert.equal(await redis(["EXISTS",keys[0]]),"0");
+  assert.equal(await redis(["EXISTS",keys[7]]),"0");
+  await redis(["DEL",keys[6]]);
+  const results = await Promise.all([evalLua(script,keys,args),evalLua(script,keys,args)]);
+  assert.equal(results.map(JSON.parse).filter(x=>x.replayed).length,1);
+  assert.equal(JSON.parse(await redis(["GET",keys[0]])).polls.length,1);
+  for (const i of [3,4,6]) assert.equal(await redis(["ZCARD",keys[i]]),"1");
+  assert.equal(await redis(["HGET",keys[5],"group--g1"]),"1");
+  assert.equal(JSON.parse(await evalLua(script,keys,[...args.slice(0,6),"b".repeat(64)])).error,"Request ID already used");
+  assert.equal(await redis(["ZCARD",keys[6]]),"1");
+  assert.equal(await redis(["HGET",keys[5],"group--g1"]),"1");
+});
