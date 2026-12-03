@@ -38,6 +38,8 @@ interface Message {
     senderImg?: string,
     featureType?: "poll" | "event" | "announcement",
     featureId?: string,
+    communityId?: string,
+    communityAnnouncementId?: string,
     replyTo?: {
         id: string,
         senderName: string,
