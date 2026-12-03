@@ -375,7 +375,7 @@ const db = {
     return Math.max(0, Math.ceil((expiresAt - Date.now()) / 1000));
   },
   async zadd(key, value) { return zadd(key, value); },
-  async zrem(key, member) { return zrem(key, member); },
+  async zrem(key, ...members) { return members.reduce((removed, member) => removed + zrem(key, member), 0); },
   async zremrangebyscore(key, min, max) { return zremrangebyscore(key, min, max); },
   async zcard(key) { return zcard(key); },
   async zscore(key, member) { return zscore(key, member); },
