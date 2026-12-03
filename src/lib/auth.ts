@@ -185,13 +185,7 @@ export const authOptions: NextAuthOptions = {
                         if (pendingUser && pendingUser.id === pendingUserId && !pendingUser.suspendedAt && !pendingUser.auth?.totp?.enabled &&
                             Number(token.authVersion || 0) === Number(pendingUser.auth?.sessionVersion || 0) &&
                             !(pendingUser.passwordChangedAt && Number(token.mfaChallengeIssuedAt || 0) < Number(pendingUser.passwordChangedAt)) &&
-                            await verifyUserSecondFactor(pendingUserId, pendingUser, String((session as any).mfaCode))) {
-                            const consumed = await db.eval(`
-local owner = redis.call("GET", KEYS[1])
-if owner ~= ARGV[1] then return 0 end
-return redis.call("DEL", KEYS[1])
-`, [`auth:mfa:challenge:${challengeId}`], [pendingUserId])
-                            if (Number(consumed) !== 1) return { ...token, id: "", mfaPending: false, mfaUserId: undefined, mfaChallengeId: undefined, exp: 0 }
+                            await verifyUserSecondFactor(pendingUserId, pendingUser, String((session as any).mfaCode), challengeId)) {
                             token.mfaChallengeId = undefined
                             token.id = pendingUserId
                             token.mfaPending = false
