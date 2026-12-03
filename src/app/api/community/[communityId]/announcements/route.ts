@@ -23,12 +23,21 @@ for i, delivery in ipairs(deliveries) do
     local kind = redis.call("TYPE", KEYS[j]).ok
     if kind ~= "none" and kind ~= "zset" then return -1 end
   end
+  for _, index in ipairs(delivery.unreadKeys or {}) do
+    local kind = redis.call("TYPE", KEYS[index]).ok
+    if kind ~= "none" and kind ~= "hash" then return -1 end
+    local value = redis.call("HGET", KEYS[index], delivery.chatId)
+    if value and (not string.match(value, "^%d+$") or #value > 14) then return -1 end
+  end
 end
 redis.call("SET", KEYS[1], ARGV[2])
 for i, delivery in ipairs(deliveries) do
   local offset = 3 + (i - 1) * 3
   redis.call("ZADD", KEYS[offset + 1], delivery.timestamp, delivery.message)
   redis.call("ZADD", KEYS[offset + 2], delivery.timestamp, delivery.outbox)
+  for _, index in ipairs(delivery.unreadKeys or {}) do
+    redis.call("HINCRBY", KEYS[index], delivery.chatId, 1)
+  end
 end
 redis.call("SET", KEYS[2], ARGV[4], "EX", 86400)
 return 1
@@ -90,7 +99,7 @@ export async function POST(req: Request, { params }: { params: Promise<{ communi
     const next = { ...community, announcements: [...(community.announcements || []), announcement].slice(-100), updatedAt: Date.now() }
     const groupIds = Array.from(new Set<string>(community.groupIds || []))
     if (groupIds.length > 20) return Response.json({ message: "Too many linked groups" }, { status: 409 })
-    const deliveries = []
+    const deliveries: { chatId: string; expected: string; timestamp: number; message: string; outbox: string; recipients: string[]; unreadKeys: number[] }[] = []
     const keys = [`community:${communityId}`, dedupeKey]
     for (const groupId of groupIds) {
       const groupRaw = await db.get(`group:${groupId}`)
@@ -101,7 +110,19 @@ export async function POST(req: Request, { params }: { params: Promise<{ communi
       const message = { id: nanoid(), senderId: "system", receiverId: chatId, senderName: community.name || "Community", text: announcement.text, timestamp: announcement.createdAt, communityId, communityAnnouncementId: announcement.id }
       const outbox = JSON.stringify({ event: "incoming-message", payload: message })
       keys.push(`group:${groupId}`, `chat:${chatId}:messages`, `chat:${chatId}:delivery:outbox`)
-      deliveries.push({ chatId, expected: typeof groupRaw === "string" ? groupRaw : JSON.stringify(groupRaw), timestamp: announcement.createdAt, message: JSON.stringify(message), outbox })
+      deliveries.push({ chatId, expected: typeof groupRaw === "string" ? groupRaw : JSON.stringify(groupRaw), timestamp: announcement.createdAt, message: JSON.stringify(message), outbox, recipients: Array.from(new Set(group.memberIds || [])).filter(id => id !== userId), unreadKeys: [] })
+    }
+    const unreadIndexes = new Map<string, number>()
+    for (const delivery of deliveries) {
+      for (const recipient of delivery.recipients) {
+        let index = unreadIndexes.get(recipient)
+        if (index === undefined) {
+          keys.push(`user:${recipient}:unread`)
+          index = keys.length
+          unreadIndexes.set(recipient, index)
+        }
+        delivery.unreadKeys.push(index)
+      }
     }
     const result = await db.eval(appendAnnouncement, keys, [expected, JSON.stringify(next), JSON.stringify(deliveries), JSON.stringify(announcement)])
     if (Number(result) === 2) continue
