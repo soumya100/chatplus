@@ -26,6 +26,7 @@ async function audit(page, label) {
 
 async function login(page) {
   await page.goto(baseUrl + "/login", { waitUntil: "networkidle" });
+  assert.equal(new URL(page.url()).origin, baseUrl, "Refusing to enter credentials after a cross-origin redirect");
   await page.locator("#login-email").fill(email);
   await page.locator("#login-password").fill(password);
   await page.locator('button[type="submit"]').click();
