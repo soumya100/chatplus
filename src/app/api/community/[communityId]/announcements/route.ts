@@ -4,7 +4,6 @@ import { getServerSession } from "next-auth"
 import { pusherServer } from "@/lib/pusher"
 import { toPusherKey } from "@/lib/utils"
 import { rateLimit } from "@/lib/ratelimit"
-import { groupPreferencesKey, parseStoredGroupPreferences } from "@/lib/group-preferences"
 import { nanoid } from "nanoid"
 import { z } from "zod"
 
@@ -24,6 +23,10 @@ for i, delivery in ipairs(deliveries) do
     local kind = redis.call("TYPE", KEYS[j]).ok
     if kind ~= "none" and kind ~= "zset" then return -1 end
   end
+  for _, index in ipairs(delivery.notificationKeys or {}) do
+    local kind = redis.call("TYPE", KEYS[index]).ok
+    if kind ~= "none" and kind ~= "zset" then return -1 end
+  end
   for _, index in ipairs(delivery.unreadKeys or {}) do
     local kind = redis.call("TYPE", KEYS[index]).ok
     if kind ~= "none" and kind ~= "hash" then return -1 end
@@ -38,6 +41,9 @@ for i, delivery in ipairs(deliveries) do
   redis.call("ZADD", KEYS[offset + 2], delivery.timestamp, delivery.outbox)
   for _, index in ipairs(delivery.unreadKeys or {}) do
     redis.call("HINCRBY", KEYS[index], delivery.chatId, 1)
+  end
+  for _, index in ipairs(delivery.notificationKeys or {}) do
+    redis.call("ZADD", KEYS[index], delivery.timestamp, delivery.notification)
   end
 end
 redis.call("SET", KEYS[2], ARGV[4], "EX", 86400)
@@ -100,7 +106,7 @@ export async function POST(req: Request, { params }: { params: Promise<{ communi
     const next = { ...community, announcements: [...(community.announcements || []), announcement].slice(-100), updatedAt: Date.now() }
     const groupIds = Array.from(new Set<string>(community.groupIds || []))
     if (groupIds.length > 20) return Response.json({ message: "Too many linked groups" }, { status: 409 })
-    const deliveries: { chatId: string; expected: string; timestamp: number; message: string; outbox: string; recipients: string[]; unreadKeys: number[] }[] = []
+    const deliveries: { chatId: string; expected: string; timestamp: number; message: string; outbox: string; recipients: string[]; unreadKeys: number[]; notificationKeys: number[]; notification: string }[] = []
     const keys = [`community:${communityId}`, dedupeKey]
     for (const groupId of groupIds) {
       const groupRaw = await db.get(`group:${groupId}`)
@@ -111,9 +117,10 @@ export async function POST(req: Request, { params }: { params: Promise<{ communi
       const message = { id: nanoid(), senderId: "system", receiverId: chatId, senderName: community.name || "Community", text: announcement.text, timestamp: announcement.createdAt, communityId, communityAnnouncementId: announcement.id }
       const outbox = JSON.stringify({ event: "incoming-message", payload: message })
       keys.push(`group:${groupId}`, `chat:${chatId}:messages`, `chat:${chatId}:delivery:outbox`)
-      deliveries.push({ chatId, expected: typeof groupRaw === "string" ? groupRaw : JSON.stringify(groupRaw), timestamp: announcement.createdAt, message: JSON.stringify(message), outbox, recipients: Array.from(new Set(group.memberIds || [])).filter(id => id !== userId), unreadKeys: [] })
+      deliveries.push({ chatId, expected: typeof groupRaw === "string" ? groupRaw : JSON.stringify(groupRaw), timestamp: announcement.createdAt, message: JSON.stringify(message), outbox, recipients: Array.from(new Set(group.memberIds || [])).filter(id => id !== userId), unreadKeys: [], notificationKeys: [], notification: JSON.stringify({ ...message, senderName: `${community.name || "Community"} (${group.name || "Group"})` }) })
     }
     const unreadIndexes = new Map<string, number>()
+    const notificationIndexes = new Map<string, number>()
     for (const delivery of deliveries) {
       for (const recipient of delivery.recipients) {
         let index = unreadIndexes.get(recipient)
@@ -123,6 +130,13 @@ export async function POST(req: Request, { params }: { params: Promise<{ communi
           unreadIndexes.set(recipient, index)
         }
         delivery.unreadKeys.push(index)
+        let notificationIndex = notificationIndexes.get(recipient)
+        if (notificationIndex === undefined) {
+          keys.push(`user:${recipient}:community-notifications`)
+          notificationIndex = keys.length
+          notificationIndexes.set(recipient, notificationIndex)
+        }
+        delivery.notificationKeys.push(notificationIndex)
       }
     }
     const result = await db.eval(appendAnnouncement, keys, [expected, JSON.stringify(next), JSON.stringify(deliveries), JSON.stringify(announcement)])
@@ -133,35 +147,14 @@ export async function POST(req: Request, { params }: { params: Promise<{ communi
         await pusherServer.trigger(toPusherKey(`private-chat:${delivery.chatId}`), "incoming-message", JSON.parse(delivery.message))
         await db.zrem(`chat:${delivery.chatId}:delivery:outbox`, delivery.outbox)
       }))
-      // Notifications are best effort: unread state and history are already durable.
-      // Recheck current membership before sending personal-channel events.
-      for (const delivery of deliveries) {
+      // Wake-up is an optimization only. The durable per-user queue is
+      // drained by authenticated clients, even if Pusher is unavailable.
+      const channels = Array.from(notificationIndexes.keys(), id => toPusherKey(`private-user:${id}:chats`))
+      for (let offset = 0; offset < channels.length; offset += 20) {
         try {
-          const groupId = delivery.chatId.slice("group--".length)
-          const currentRaw = await db.get(`group:${groupId}`)
-          if (!currentRaw) continue
-          const currentGroup = decode<Group>(currentRaw)
-          if (currentGroup.communityId !== communityId) continue
-          const members = new Set(currentGroup.memberIds || [])
-          const recipients = delivery.recipients.filter(id => members.has(id))
-          if (!recipients.length) continue
-          const pipeline = db.pipeline()
-          for (const id of recipients) pipeline.get(groupPreferencesKey(id, groupId))
-          const records = await pipeline.exec()
-          const channels = recipients.filter((_, index) => {
-            const stored = parseStoredGroupPreferences(records[index])
-            return stored.status !== "corrupt" && stored.preferences.notifications !== "muted"
-          }).map(id => toPusherKey(`private-user:${id}:chats`))
-          const payload = { ...JSON.parse(delivery.message), senderName: `${community.name || "Community"} (${currentGroup.name || "Group"})` }
-          for (let offset = 0; offset < channels.length; offset += 20) {
-            try {
-              await pusherServer.trigger(channels.slice(offset, offset + 20), "new_message", payload)
-            } catch {
-              console.warn("[community-broadcast] notification batch failed")
-            }
-          }
+          await pusherServer.trigger(channels.slice(offset, offset + 20), "community_notification_pending", {})
         } catch {
-          console.warn("[community-broadcast] recipient notification failed")
+          console.warn("[community-broadcast] wake-up failed; notifications retained")
         }
       }
       return Response.json({ success: true, announcement, deliveredGroups: deliveries.length }, { status: 201 })
