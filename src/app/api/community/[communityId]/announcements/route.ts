@@ -5,12 +5,19 @@ import { pusherServer } from "@/lib/pusher"
 import { toPusherKey } from "@/lib/utils"
 import { rateLimit } from "@/lib/ratelimit"
 import { nanoid } from "nanoid"
+import { randomUUID } from "node:crypto"
 import { validateCommunityRequestId } from "@/lib/community-request-id"
 import { z } from "zod"
 import { del } from "@vercel/blob"
 import { attachmentKey, decryptCommunityAttachment, isCommunityEncryptedBlobUrl, MAX_COMMUNITY_ATTACHMENT_BYTES, storeCommunityAttachment, validateCommunityAttachment, type StoredCommunityAttachment } from "@/lib/community-attachment"
 
 export const dynamic = "force-dynamic"
+
+const releaseAttachmentLease = `
+-- community-attachment-lease-release-v1
+if redis.call("GET", KEYS[1]) == ARGV[1] then return redis.call("DEL", KEYS[1]) end
+return 0
+`
 
 const appendAnnouncement = `
 -- community-announcement-cas-v1
@@ -99,6 +106,9 @@ export async function GET(req: Request, { params }: { params: Promise<{ communit
       if (!Number.isSafeInteger(length) || length !== stored.fileSize + 28 || length > MAX_COMMUNITY_ATTACHMENT_BYTES + 28) return new Response("Attachment unavailable", { status: 503 })
       const bytes = decryptCommunityAttachment(Buffer.from(await encrypted.arrayBuffer()), communityId, attachmentId)
       if (bytes.length !== stored.fileSize) return new Response("Attachment unavailable", { status: 503 })
+      const latestRaw = await db.get(`community:${communityId}`)
+      if (!latestRaw || stored.expiresAt <= Date.now()) return new Response("Attachment expired or unavailable", { status: 404 })
+      if (!isSuperAdmin && !(decode<any>(latestRaw).memberIds || []).includes(userId)) return new Response("Forbidden", { status: 403 })
       const filename = stored.fileName.replace(/[^a-zA-Z0-9._ -]/g, "_")
       return new Response(new Uint8Array(bytes), { headers: { "Content-Type": "application/octet-stream", "Content-Disposition": 'attachment; filename="' + filename + '"', "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff" } })
     } catch {
@@ -116,6 +126,13 @@ export async function POST(req: Request, { params }: { params: Promise<{ communi
   const userId = session?.user?.id
   const isSuperAdmin = Boolean(session?.user?.isSuperAdmin)
   if (!userId) return Response.json({ message: "Unauthorized" }, { status: 401 })
+  // Authorize and rate-limit before reading potentially expensive multipart data.
+  const initialRaw = await db.get(`community:${communityId}`)
+  if (!initialRaw) return Response.json({ message: "Community not found" }, { status: 404 })
+  const initial = decode<any>(initialRaw)
+  if (!isSuperAdmin && (!(initial.memberIds || []).includes(userId) || !(initial.adminIds || [initial.ownerId]).includes(userId))) return Response.json({ message: "Only community admins can post announcements" }, { status: 403 })
+  const quota = await rateLimit(userId, "community-broadcast", { limit: 10, windowSeconds: 60 })
+  if (!quota.success) return Response.json({ message: "Too many announcements" }, { status: 429 })
   let input: unknown
   let fileBytes: Buffer | undefined
   let metadata: ReturnType<typeof validateCommunityAttachment> | undefined
@@ -142,8 +159,10 @@ export async function POST(req: Request, { params }: { params: Promise<{ communi
   const validity = parsed.data.requestId ? validateCommunityRequestId(requestId) : "valid"
   if (validity !== "valid") return Response.json({ message: validity === "expired" ? "Request expired; check community history before resubmitting" : "Invalid request ID" }, { status: validity === "expired" ? 409 : 400 })
   const dedupeKey = `community:${communityId}:broadcast:${userId}:${requestId}`
-  const quota = await rateLimit(userId, "community-broadcast", { limit: 10, windowSeconds: 60 })
-  if (!quota.success) return Response.json({ message: "Too many announcements" }, { status: 429 })
+  const leaseKey = `${dedupeKey}:upload-lease`
+  const leaseToken = randomUUID()
+  let leaseHeld = false
+  try {
   for (let attempt = 0; attempt < 4; attempt++) {
     const raw = await db.get(`community:${communityId}`)
     if (!raw) return Response.json({ message: "Community not found" }, { status: 404 })
@@ -167,6 +186,15 @@ export async function POST(req: Request, { params }: { params: Promise<{ communi
       ...(metadata ? { attachment: { ...metadata, id: storedAttachment?.id || nanoid(24) } } : {}),
     }
     if (metadata && fileBytes && announcement.attachment && !storedAttachment) {
+      // Serialize uploads for the same request across concurrent invocations.
+      // The lease is an optimization; the atomic broadcast CAS remains authoritative.
+      if (!leaseHeld) {
+        const acquired = await db.set(leaseKey, leaseToken, { nx: true, ex: 120 })
+        if (!acquired) return Response.json({ message: "Attachment upload is already in progress. Retry this request shortly." }, { status: 409, headers: { "Retry-After": "3" } })
+        leaseHeld = true
+        // The other request may have committed between the first lookup and acquisition.
+        if (await db.get(dedupeKey)) continue
+      }
       try {
         storedAttachment = await storeCommunityAttachment(communityId, announcement.attachment.id, fileBytes, metadata)
         await db.zadd("media:orphans", { score: Date.now(), member: storedAttachment.blobUrl })
@@ -238,4 +266,7 @@ export async function POST(req: Request, { params }: { params: Promise<{ communi
     }
   }
   return Response.json({ message: "Community changed concurrently. Please retry." }, { status: 409 })
+  } finally {
+    if (leaseHeld) await db.eval(releaseAttachmentLease, [leaseKey], [leaseToken]).catch(() => { console.warn("[community-attachment] upload lease will expire") })
+  }
 }
