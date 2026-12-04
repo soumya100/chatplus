@@ -10,20 +10,15 @@ import { useSearchParams } from "next/navigation"
 import { FC, FormEvent, useEffect, useState } from "react"
 import toast from "react-hot-toast"
 
-interface LoginProps {}
+interface LoginProps { passkeysAvailable?: boolean }
 
-const Login: FC<LoginProps> = () => {
+const Login: FC<LoginProps> = ({ passkeysAvailable = false }) => {
   const searchParams = useSearchParams()
   const { update, status, data: activeSession } = useSession()
   const [passkeysEnabled, setPasskeysEnabled] = useState(false)
   useEffect(() => {
-    if (!window.PublicKeyCredential) return
-    let active = true
-    fetch("/api/auth/passkeys/login", { cache: "no-store" }).then(r => r.json()).then(data => {
-      if (active) setPasskeysEnabled(data.enabled === true)
-    }).catch(() => {})
-    return () => { active = false }
-  }, [])
+    setPasskeysEnabled(passkeysAvailable && window.isSecureContext && typeof window.PublicKeyCredential !== "undefined")
+  }, [passkeysAvailable])
   const [email, setEmail] = useState("")
   const [password, setPassword] = useState("")
   const [showPassword, setShowPassword] = useState(false)
