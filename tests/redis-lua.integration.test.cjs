@@ -741,3 +741,65 @@ test("Redis Lua integration: attachment claim is atomic with community broadcast
   assert.equal(await evalLua(script,keys,[next,...args.slice(1)]),"2");
   assert.equal(await redis(["ZCARD",keys[3]]),"1");
 });
+
+
+// Execute the actual passkey Lua bodies rather than duplicating their logic.
+function passkeyScripts() {
+  const source = fs.readFileSync(path.join(root, "src/lib/passkey-store.ts"), "utf8");
+  const scripts = [...source.matchAll(/db\.eval\(\x60([\s\S]*?)\x60/g)].map(match => match[1]);
+  assert.equal(scripts.length, 4);
+  return scripts;
+}
+
+test("Redis passkeys: duplicate enrollment, stale session and foreign-owner revocation fail closed", { skip: !enabled }, async () => {
+  await redis(["FLUSHDB"]);
+  const [insert, modify] = passkeyScripts();
+  const keys = ["passkey:credential:fixture", "passkey:user:owner", "user:owner"];
+  const record = { id: "fixture", userId: "owner", origin: "https://example.test", publicKey: "fixture-public", counter: 0, name: "Laptop" };
+  await redis(["SET", keys[2], JSON.stringify({ id: "owner", auth: { sessionVersion: 2 } })]);
+  const enroll = version => evalLua(insert, keys, [JSON.stringify(record), record.id, record.userId, String(version)]);
+  assert.equal(await enroll(1), "0");
+  const results = await Promise.all([enroll(2), enroll(2)]);
+  assert.deepEqual(results.sort(), ["0", "1"]);
+  assert.equal(await evalLua(modify, keys.slice(0, 2), ["other", record.origin, record.id, ""]), "0");
+  assert.equal(await evalLua(modify, keys.slice(0, 2), ["owner", "https://other.test", record.id, ""]), "0");
+  assert.equal(await evalLua(modify, keys.slice(0, 2), ["owner", record.origin, record.id, "New name"]), "1");
+  assert.equal(JSON.parse(await redis(["GET", keys[0]])).name, "New name");
+  assert.equal(await evalLua(modify, keys.slice(0, 2), ["owner", record.origin, record.id, ""]), "1");
+  assert.equal(await redis(["EXISTS", keys[0]]), "0");
+  assert.equal(await redis(["SCARD", keys[1]]), "0");
+});
+
+test("Redis passkeys: competing signature counters, revoked credential and ticket replay", { skip: !enabled }, async () => {
+  await redis(["FLUSHDB"]);
+  const [, modify, issue, consume] = passkeyScripts();
+  const credentialKey = "passkey:credential:fixture", indexKey = "passkey:user:owner", userKey = "user:owner";
+  const record = { id: "fixture", userId: "owner", origin: "https://example.test", publicKey: "fixture-public", counter: 1 };
+  const ticket = JSON.stringify({ userId: "owner", credentialId: record.id, origin: record.origin, authVersion: 2 });
+  await redis(["SET", credentialKey, JSON.stringify(record)]);
+  await redis(["SADD", indexKey, record.id]);
+  await redis(["SET", userKey, JSON.stringify({ id: "owner", auth: { sessionVersion: 2 } })]);
+  const attempt = (key, version = 2, oldCounter = 1) => evalLua(issue, [credentialKey, key, userKey], ["owner", record.publicKey, record.origin, String(oldCounter), "2", "1000", ticket, String(version), "60"]);
+  assert.equal(await attempt("ticket:stale", 1), "0");
+  const outcomes = await Promise.all([attempt("ticket:a"), attempt("ticket:b")]);
+  assert.deepEqual(outcomes.slice().sort(), ["0", "1"]);
+  const winner = outcomes[0] === "1" ? "ticket:a" : "ticket:b";
+  const ttl = Number(await redis(["TTL", winner]));
+  assert.ok(ttl > 0 && ttl <= 60);
+  const consumed = await Promise.all([evalLua(consume, [winner], []), evalLua(consume, [winner], [])]);
+  assert.equal(consumed.filter(value => value === ticket).length, 1);
+  assert.equal(await redis(["EXISTS", winner]), "0");
+  assert.equal(await evalLua(modify, [credentialKey, indexKey], ["owner", record.origin, record.id, ""]), "1");
+  assert.equal(await attempt("ticket:revoked", 2, 2), "0");
+});
+
+test("Redis passkeys: atomic challenge consumption rejects concurrent reuse", { skip: !enabled }, async () => {
+  await redis(["FLUSHDB"]);
+  const script = lua("src/lib/passkey-policy.ts", "consume");
+  const key = "passkey:challenge:fixture";
+  const challenge = JSON.stringify({ purpose: "login", challenge: "fixture", origin: "https://example.test" });
+  await redis(["SET", key, challenge, "EX", "120"]);
+  const values = await Promise.all([evalLua(script, [key], []), evalLua(script, [key], [])]);
+  assert.equal(values.filter(value => value === challenge).length, 1);
+  assert.equal(await redis(["EXISTS", key]), "0");
+});
