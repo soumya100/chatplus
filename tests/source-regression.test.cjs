@@ -16,7 +16,7 @@ function walk(directory) {
 test("the API route inventory is complete and every route exports an HTTP handler", () => {
   const apiRoot = path.join(root, "src/app/api");
   const routes = walk(apiRoot).filter(file => /route\.(ts|js)$/.test(file));
-  assert.equal(routes.length, 55, "update this inventory assertion when adding or removing API routes");
+  assert.equal(routes.length, 57, "update this inventory assertion when adding or removing API routes");
 
   for (const file of routes) {
     const source = fs.readFileSync(file, "utf8");
@@ -34,6 +34,7 @@ test("protected API routes have an explicit authentication boundary", () => {
     "auth/email-otp/route.ts",
     "auth/email-otp/verify/route.ts",
     "auth/email-login/route.ts",
+    "auth/passkeys/login/route.ts",
     "auth/password-reset/request/route.ts",
     "auth/password-reset/confirm/route.ts",
   ]);
