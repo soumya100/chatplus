@@ -11,6 +11,8 @@ import { isSuperAdminEmail } from "@/lib/superadmin"
 import { rateLimit } from "@/lib/ratelimit"
 import { verifyUserSecondFactor } from "@/lib/totp"
 import { migrateLegacyMfa } from "@/lib/migrate-legacy-mfa"
+import { passkeyPolicy } from "@/lib/passkey-policy"
+import { consumePasskeyTicket } from "@/lib/passkey-store"
 
 // Constant-time dummy hash used to neutralize timing discrepancies for unknown accounts.
 const DUMMY_BCRYPT_HASH = "$2a$12$e80yq7yvN6Z8aC0x6mE7b.z6d5O/81s4Wz7rB5Z3f6T7U2e1q0n8."
@@ -56,7 +58,8 @@ const providers: NextAuthOptions["providers"] = [
             password: { label: "Password", type: "password" },
             loginMethod: { label: "Login method", type: "text" },
             otp: { label: "Email OTP", type: "text" },
-            challengeToken: { label: "Challenge token", type: "text" }
+            challengeToken: { label: "Challenge token", type: "text" },
+            passkeyTicket: { label: "Passkey ticket", type: "text" }
         },
         async authorize(credentials, req) {
             const genericError = "Invalid sign-in details"
@@ -66,7 +69,19 @@ const providers: NextAuthOptions["providers"] = [
             const ip = isIP(candidate) ? candidate : "unknown"
             const ipKey = createHash("sha256").update(ip).digest("hex")
             const ipLimit = await rateLimit(ipKey, "primary-login", { limit: 30, windowSeconds: 900 })
-            if (!ipLimit.success || !credentials?.email) throw new Error(genericError)
+            if (!ipLimit.success || !credentials) throw new Error(genericError)
+            if (credentials.loginMethod === "passkey") {
+                const policy = passkeyPolicy()
+                if (headers["origin"] !== policy.origin) throw new Error(genericError)
+                const ticket = await consumePasskeyTicket(credentials.passkeyTicket, policy.origin)
+                if (!ticket) throw new Error(genericError)
+                const raw = await fetchRedis("get", `user:${ticket.userId}`) as string | User | null
+                const user = (typeof raw === "string" ? JSON.parse(raw) : raw) as User | null
+                if (!user || user.id !== ticket.userId || (user as User & { suspendedAt?: number }).suspendedAt || Number(user.auth?.sessionVersion || 0) !== ticket.authVersion) throw new Error(genericError)
+                // The existing JWT callback enforces MFA for this primary factor too.
+                return { id: user.id, name: user.name, email: user.email, image: user.image }
+            }
+            if (!credentials.email) throw new Error(genericError)
             const email = credentials.email.trim().toLowerCase()
             if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 100) {
                 if (credentials.password) await bcrypt.compare(credentials.password, DUMMY_BCRYPT_HASH)
