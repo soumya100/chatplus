@@ -1,5 +1,6 @@
 import { getServerSession } from "next-auth"
 import { authOptions } from "@/lib/auth"
+import { sendEmail, isEmailConfigured } from "@/lib/email"
 import { rateLimit } from "@/lib/ratelimit"
 import { passkeyPolicy, requirePasskeyOrigin, requireRecentPasskeySession } from "@/lib/passkey-policy"
 import { registrationOptions, registerPasskey } from "@/lib/passkey-webauthn"
@@ -9,6 +10,20 @@ import type { RegistrationResponseJSON } from "@simplewebauthn/server"
 export const runtime = "nodejs"
 export const dynamic = "force-dynamic"
 const json = (body: unknown, status = 200) => Response.json(body, { status, headers: { "Cache-Control": "private, no-store" } })
+
+async function notify(email: string | null | undefined, action: "added" | "revoked" | "renamed") {
+  if (!email || !isEmailConfigured()) return
+  try {
+    await sendEmail({
+      to: email,
+      subject: "ChatPlus security alert: passkey " + action,
+      html: "<p>A passkey was " + action + " on your ChatPlus account.</p><p>If this was not you, review your account security settings immediately and contact support.</p>",
+    })
+  } catch {
+    // A delivery failure must not reverse or misreport a completed security mutation.
+    console.error("[passkeys] Security email delivery failed")
+  }
+}
 
 export async function GET() {
   try {
@@ -37,10 +52,12 @@ export async function POST(req: Request) {
     if (body?.action === "options") return json(await registrationOptions(userId))
     if (body?.action === "verify" && name.length > 0 && name.length <= 64 && typeof body.response?.id === "string") {
       await registerPasskey(userId, body.challengeId, body.response as RegistrationResponseJSON, name)
+      await notify(session.user.email, "added")
       return json({ success: true })
     }
     if (typeof body?.id === "string" && (body.action === "revoke" || (body.action === "rename" && name.length > 0 && name.length <= 64))) {
       const updated = await modifyPasskey(body.id, userId, policy.origin, body.action === "revoke" ? null : name)
+      if (updated) await notify(session.user.email, body.action === "revoke" ? "revoked" : "renamed")
       return updated ? json({ success: true }) : json({ message: "Passkey not found." }, 404)
     }
     return json({ message: "Invalid request." }, 400)
