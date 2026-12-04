@@ -53,3 +53,12 @@ test("credential management enforces owner and origin inside Redis transaction",
   assert.match(source, /redis.call\("SREM", KEYS\[2\], ARGV\[3\]\)/)
   assert.match(source, /credential.counter/)
 })
+
+ test("login derives passkey availability from server config without a mount-time network request", () => {
+  const page = read("src/app/(auth)/login/page.tsx")
+  const login = read("src/components/login/index.tsx")
+  assert.match(page, /passkeyPolicy\(\)/)
+  assert.match(page, /passkeysAvailable=\{passkeysAvailable\}/)
+  assert.match(login, /passkeysAvailable && window.isSecureContext/)
+  assert.doesNotMatch(login, /fetch\("\/api\/auth\/passkeys\/login", \{ cache:/)
+})
