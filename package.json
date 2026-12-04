@@ -24,6 +24,8 @@
     "test:a11y": "node scripts/accessibility-smoke.cjs"
   },
   "dependencies": {
+    "@simplewebauthn/server": "^13.2.2",
+    "@simplewebauthn/browser": "^13.2.2",
     "@headlessui/react": "^1.7.19",
     "@hookform/resolvers": "^7.0.9",
     "@next-auth/upstash-redis-adapter": "^3.0.4",
