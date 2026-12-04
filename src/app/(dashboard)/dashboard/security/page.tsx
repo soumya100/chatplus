@@ -4,6 +4,7 @@ import { useCallback, useEffect, useState } from "react"
 import { KeyRound, ShieldCheck, ShieldAlert, Copy, Loader2, Smartphone } from "lucide-react"
 import toast from "react-hot-toast"
 import { signOut } from "next-auth/react"
+import PasskeySettings from "@/components/security/PasskeySettings"
 
 type SecurityStatus = {
   twoFactorEnabled: boolean
@@ -154,6 +155,8 @@ export default function SecurityPage() {
           <button type="button" onClick={() => signOut({ callbackUrl: "/login" })} className="ml-2 rounded-xl bg-indigo-600 px-4 py-2 text-sm font-semibold text-white">I saved my codes — sign in again</button>
         </section>
       )}
+
+      {recoveryCodes.length === 0 && <PasskeySettings />}
 
       <section className="rounded-2xl border border-slate-200 bg-white p-5 dark:border-zinc-800 dark:bg-zinc-900">
         <h2 className="font-semibold text-slate-900 dark:text-white">Passwordless sign-in</h2>
