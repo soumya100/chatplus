@@ -1,5 +1,6 @@
 "use client"
 
+import { startAuthentication } from "@simplewebauthn/browser"
 import { googleIcon } from "@/images"
 import { AlertCircle, Eye, EyeOff, Loader2, Lock, Mail, MessageCircleCode, ShieldCheck, KeyRound } from "lucide-react"
 import { getSession, signIn, useSession } from "next-auth/react"
@@ -9,11 +10,15 @@ import { useSearchParams } from "next/navigation"
 import { FC, FormEvent, useEffect, useState } from "react"
 import toast from "react-hot-toast"
 
-interface LoginProps {}
+interface LoginProps { passkeysAvailable?: boolean }
 
-const Login: FC<LoginProps> = () => {
+const Login: FC<LoginProps> = ({ passkeysAvailable = false }) => {
   const searchParams = useSearchParams()
   const { update, status, data: activeSession } = useSession()
+  const [passkeysEnabled, setPasskeysEnabled] = useState(false)
+  useEffect(() => {
+    setPasskeysEnabled(passkeysAvailable && window.isSecureContext && typeof window.PublicKeyCredential !== "undefined")
+  }, [passkeysAvailable])
   const [email, setEmail] = useState("")
   const [password, setPassword] = useState("")
   const [showPassword, setShowPassword] = useState(false)
@@ -157,6 +162,28 @@ const Login: FC<LoginProps> = () => {
     }
   }
 
+  async function loginWithPasskey() {
+    setErrorMessage(null)
+    setIsCredentialsLoading(true)
+    try {
+      const request = async (payload: object) => {
+        const result = await fetch("/api/auth/passkeys/login", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) })
+        if (!result.ok) throw new Error("Passkey sign-in failed")
+        return result.json()
+      }
+      const { options, challengeId } = await request({ action: "options" })
+      const response = await startAuthentication({ optionsJSON: options })
+      const { ticket } = await request({ action: "verify", challengeId, response })
+      const result = await signIn("credentials", { loginMethod: "passkey", passkeyTicket: ticket, redirect: false })
+      if (!result || result.error) throw new Error("Passkey sign-in failed")
+      await continueAfterPrimarySignIn()
+    } catch {
+      setErrorMessage("Passkey sign-in was cancelled or could not be completed. Try again or use another sign-in method.")
+    } finally {
+      setIsCredentialsLoading(false)
+    }
+  }
+
   async function loginWithGoogle() {
     setErrorMessage(null)
     setIsGoogleLoading(true)
@@ -242,7 +269,7 @@ const Login: FC<LoginProps> = () => {
                   <div className="space-y-1.5">
                     <div className="flex justify-between items-center">
                       <label htmlFor="login-password" className="block text-xs font-medium text-slate-300">Password</label>
-                      <Link href="/forgot-password" className="text-xs font-medium text-indigo-300 hover:text-indigo-200">Forgot password?</Link>
+                      <Link prefetch={false} href="/forgot-password" className="text-xs font-medium text-indigo-300 hover:text-indigo-200">Forgot password?</Link>
                     </div>
                     <div className="relative">
                       <Lock className="absolute left-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
@@ -277,13 +304,16 @@ const Login: FC<LoginProps> = () => {
                 <span className="relative px-3 bg-slate-900/90 text-slate-400 text-xs uppercase tracking-wider font-medium">Or continue with</span>
               </div>
 
+              {passkeysEnabled && <button type="button" onClick={loginWithPasskey} disabled={isCredentialsLoading || isGoogleLoading} className="w-full flex items-center justify-center gap-3 py-2.5 px-4 rounded-xl text-sm font-medium text-slate-200 bg-slate-950/70 hover:bg-slate-800/80 border border-slate-800 disabled:opacity-60">
+                <KeyRound className="h-4 w-4" /> Sign in with a passkey
+              </button>}
               <button type="button" onClick={loginWithGoogle} disabled={isGoogleLoading || isCredentialsLoading} className="w-full flex items-center justify-center gap-3 py-2.5 px-4 rounded-xl text-sm font-medium text-slate-200 bg-slate-950/70 hover:bg-slate-800/80 border border-slate-800 disabled:opacity-60">
                 {isGoogleLoading ? <Loader2 className="h-4 w-4 animate-spin text-indigo-400" /> : <Image src={googleIcon} alt="Google logo" width={18} height={18} />}
                 <span>Sign In with Google</span>
               </button>
 
               <div className="text-center pt-1">
-                <p className="text-xs text-slate-400">Don&apos;t have an account? <Link href="/signup" className="font-semibold text-indigo-400 hover:text-indigo-300 underline underline-offset-4">Create an account</Link></p>
+                <p className="text-xs text-slate-400">Don&apos;t have an account? <Link prefetch={false} href="/signup" className="font-semibold text-indigo-400 hover:text-indigo-300 underline underline-offset-4">Create an account</Link></p>
               </div>
             </>
           )}
