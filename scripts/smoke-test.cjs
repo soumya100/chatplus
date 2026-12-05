@@ -30,7 +30,15 @@ async function main() {
   const csrf = await check("NextAuth CSRF endpoint", "/api/auth/csrf", {}, 200);
   assert.equal(typeof (await csrf.json()).csrfToken, "string");
 
+  // Passkey login must reject a foreign origin before allocating challenges.
+  const passkeyAvailability = await check("passkey availability", "/api/auth/passkeys/login", {}, 200);
+  assert.equal(typeof (await passkeyAvailability.json()).enabled, "boolean");
+  const foreignOrigin = { method: "POST", headers: { "content-type": "application/json", origin: "https://foreign.example.test" }, body: JSON.stringify({ action: "options" }) };
+  await check("passkey login rejects foreign origin", "/api/auth/passkeys/login", foreignOrigin, 400);
+  await check("passkey management rejects foreign origin", "/api/auth/passkeys", foreignOrigin, 400);
+
   const protectedRequests = [
+    ["passkey management requires session", "/api/auth/passkeys", { method: "GET" }],
     ["group member profiles", "/api/group/smoke-group/members", { method: "GET" }],
     ["group management", "/api/group/smoke-group/manage", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ action: "leave" }) }],
     ["group activity read", "/api/group/smoke-group/features", { method: "GET" }],
@@ -79,7 +87,7 @@ async function main() {
   assert.match((await resetRequest.json()).message || "", /If an account matches/);
   await check("password reset confirmation rejects invalid token", "/api/auth/password-reset/confirm", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ email: "smoke@example.test", token: "invalid", password: "StrongPass123!" }) }, 400);
 
-  console.log(`Smoke checks passed: 6 public/auth pages, 1 middleware redirect, ${protectedRequests.length} protected API checks plus password-reset privacy and token validation.`);
+  console.log(`Smoke checks passed: 6 public/auth pages, 1 middleware redirect, ${protectedRequests.length} protected API checks plus password-reset privacy, token validation and passkey origin checks.`);
 }
 
 main().catch(error => {
