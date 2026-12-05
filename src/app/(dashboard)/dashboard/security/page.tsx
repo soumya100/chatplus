@@ -14,7 +14,7 @@ type SecurityStatus = {
 
 export default function SecurityPage() {
   const [status, setStatus] = useState<SecurityStatus | null>(null)
-  const [setup, setSetup] = useState<{ secret: string; otpauthUrl: string } | null>(null)
+  const [setup, setSetup] = useState<{ secret: string; otpauthUrl: string; enrollmentId: string } | null>(null)
   const [code, setCode] = useState("")
   const [recoveryCodes, setRecoveryCodes] = useState<string[]>([])
   const [busy, setBusy] = useState(false)
@@ -40,12 +40,12 @@ export default function SecurityPage() {
       const response = await fetch("/api/auth/totp", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action, code }),
+        body: JSON.stringify({ action, code, ...(action === "verify" ? { enrollmentId: setup?.enrollmentId } : {}) }),
       })
       const data = await response.json()
       if (!response.ok) throw new Error(data.message || "Security settings could not be updated.")
       if (action === "setup") {
-        setSetup({ secret: data.secret, otpauthUrl: data.otpauthUrl })
+        setSetup({ secret: data.secret, otpauthUrl: data.otpauthUrl, enrollmentId: data.enrollmentId })
         setCode("")
         toast.success("Authenticator setup started.")
       } else if (action === "verify") {
@@ -117,7 +117,7 @@ export default function SecurityPage() {
         ) : setup ? (
           <div className="mt-5 space-y-4">
             <div className="rounded-xl border border-indigo-200 bg-indigo-50 p-4 text-sm text-indigo-900 dark:border-indigo-900/60 dark:bg-indigo-950/30 dark:text-indigo-200">
-              Open your authenticator app, choose to add an account manually, and enter the key below. Keep this key private.
+              In Microsoft Authenticator choose Add account → Other account, then enter the setup key manually. Use the latest ChatPlus entry, enable automatic date and time on your phone, and enter a fresh six-digit code. Keep this key private.
             </div>
             <div className="space-y-2">
               <label htmlFor="totp-secret" className="block text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-zinc-400">Setup key</label>
@@ -130,8 +130,10 @@ export default function SecurityPage() {
             </div>
             <div className="max-w-sm space-y-2">
               <label htmlFor="verify-totp-code" className="block text-sm font-medium text-slate-700 dark:text-zinc-200">Verify authenticator code</label>
-              <input id="verify-totp-code" inputMode="numeric" autoComplete="one-time-code" maxLength={6} value={code} onChange={event => setCode(event.target.value.replace(/\D/g, "").slice(0, 6))} placeholder="Enter the 6-digit code" className={inputClass} />
+              <input id="verify-totp-code" inputMode="numeric" autoComplete="one-time-code" disabled={busy} value={code} onChange={event => setCode(event.target.value.replace(/\D/g, "").slice(0, 6))} placeholder="Enter the 6-digit code" className={inputClass} />
               <button type="button" disabled={busy || code.length !== 6} onClick={() => perform("verify")} className="rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-indigo-500 disabled:cursor-not-allowed disabled:opacity-50">{busy ? "Verifying..." : "Verify and enable"}</button>
+              <button type="button" disabled={busy} onClick={() => { setSetup(null); setCode(""); setError("") }} className="ml-2 rounded-xl border border-slate-300 px-4 py-2.5 text-sm font-medium dark:border-zinc-700 disabled:opacity-50">Cancel setup</button>
+              <p className="text-xs text-slate-500 dark:text-zinc-400">If you start setup again, replace the unverified ChatPlus entry in your authenticator with the new key.</p>
             </div>
           </div>
         ) : (

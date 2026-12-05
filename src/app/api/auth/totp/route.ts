@@ -1,4 +1,5 @@
 import { getServerSession } from "next-auth"
+import { createHash } from "node:crypto"
 import type { Session } from "next-auth"
 import { authOptions } from "@/lib/auth"
 import { db } from "@/lib/db"
@@ -45,7 +46,8 @@ return 1
 `
 
 
-const json = (body: unknown, status = 200) => Response.json(body, { status })
+const json = (body: unknown, status = 200) => Response.json(body, { status, headers: { "Cache-Control": "private, no-store" } })
+const enrollmentId = (encrypted: string) => createHash("sha256").update(encrypted).digest("hex")
 
 async function authenticatedUser() {
   const session = await getServerSession(authOptions)
@@ -100,6 +102,7 @@ export async function POST(req: Request) {
         success: true,
         secret,
         otpauthUrl: createTotpUri(secret, user.email || ""),
+        enrollmentId: enrollmentId(encryptedSecret),
         expiresInSeconds: 600,
       })
     }
@@ -111,12 +114,15 @@ export async function POST(req: Request) {
       if (!pendingRaw) return json({ message: "Your setup session expired. Start again." }, 410)
       const pending = (typeof pendingRaw === "string" ? JSON.parse(pendingRaw) : pendingRaw) as { encryptedSecret: string; createdAt: number }
       if (!pending?.encryptedSecret || Date.now() - pending.createdAt > 600_000) {
-        await db.del(`user:${user.id}:totp:pending`)
+        // Do not delete a replacement enrollment created concurrently.
         return json({ message: "Your setup session expired. Start again." }, 410)
+      }
+      if (typeof body?.enrollmentId !== "string" || body.enrollmentId !== enrollmentId(pending.encryptedSecret)) {
+        return json({ message: "This setup was replaced or is out of date. Start setup again and use the new key." }, 409)
       }
       const secret = decryptTotpSecret(pending.encryptedSecret)
       const matchedCounter = getMatchingTotpCounter(secret, code)
-      if (matchedCounter === null) return json({ message: "That code is incorrect. Check your authenticator and try again." }, 400)
+      if (matchedCounter === null) return json({ message: "That code is incorrect. Check that your phone uses automatic date and time and that you selected the latest ChatPlus entry. Try a fresh six-digit code." }, 400)
 
       const recoveryCodes = generateRecoveryCodes()
       const enabledAt = Date.now()
