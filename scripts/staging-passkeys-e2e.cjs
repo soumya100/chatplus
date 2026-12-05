@@ -114,18 +114,29 @@ async function main() {
     assert.ok((await list()).some(key => key.id === credentialId && key.name === renamed));
     await signOut();
     await page.goto(base + "/login");
-    const assertion = page.waitForRequest(request => {
-      if (new URL(request.url()).pathname !== "/api/auth/passkeys/login" || request.method() !== "POST") return false;
-      return request.postDataJSON()?.action === "verify";
-    });
+    let verifiedAssertion;
+    const captureAssertion = request => {
+      if (new URL(request.url()).pathname !== "/api/auth/passkeys/login" || request.method() !== "POST") return;
+      const payload = request.postDataJSON();
+      if (payload?.action === "verify") verifiedAssertion = payload;
+    };
+    page.on("request", captureAssertion);
     await page.getByRole("button", { name: "Sign in with a passkey", exact: true }).click();
     if (expectMfa) await completeMfa(true);
     else await page.waitForURL("**/dashboard**", { timeout: 30000 });
-    const verifiedAssertion = (await assertion).postDataJSON();
+    page.off("request", captureAssertion);
+    assert.ok(verifiedAssertion, "Browser must submit a WebAuthn assertion");
     const session = await readSession();
     assert.equal(session.user?.id, accountId);
     assert.ok(!session.user.mfaPending);
     assert.ok((await list()).find(key => key.id === credentialId)?.lastUsedAt, "Successful assertion updates last-used timestamp");
+    // Replay while the credential is still registered, so revocation cannot
+    // accidentally make this challenge-replay assertion pass.
+    const replay = await context.request.post(base + "/api/auth/passkeys/login", {
+      headers: { origin: base }, data: verifiedAssertion,
+    });
+    assert.equal(replay.status(), 400, "Previously verified WebAuthn challenge must not be reusable");
+    assert.equal((await readSession()).user?.id, accountId);
     await page.goto(base + "/dashboard/security");
     await page.getByRole("button", { name: "Revoke " + renamed, exact: true }).click();
     await page.getByRole("button", { name: "Revoke passkey", exact: true }).click();
@@ -133,11 +144,6 @@ async function main() {
     assert.ok(!(await list()).some(key => key.id === credentialId));
     needsCleanup = false;
     await signOut();
-    const replay = await context.request.post(base + "/api/auth/passkeys/login", {
-      headers: { origin: base }, data: verifiedAssertion,
-    });
-    assert.equal(replay.status(), 400, "Previously verified WebAuthn challenge must not be reusable");
-    assert.ok(!(await readSession()).user?.id);
     await page.goto(base + "/login");
     const button = page.getByRole("button", { name: "Sign in with a passkey", exact: true });
     await button.click();
