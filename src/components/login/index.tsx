@@ -269,7 +269,7 @@ const Login: FC<LoginProps> = ({ passkeysAvailable = false }) => {
                   <div className="space-y-1.5">
                     <div className="flex justify-between items-center">
                       <label htmlFor="login-password" className="block text-xs font-medium text-slate-300">Password</label>
-                      <Link href="/forgot-password" className="text-xs font-medium text-indigo-300 hover:text-indigo-200">Forgot password?</Link>
+                      <Link prefetch={false} href="/forgot-password" className="text-xs font-medium text-indigo-300 hover:text-indigo-200">Forgot password?</Link>
                     </div>
                     <div className="relative">
                       <Lock className="absolute left-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
@@ -313,7 +313,7 @@ const Login: FC<LoginProps> = ({ passkeysAvailable = false }) => {
               </button>
 
               <div className="text-center pt-1">
-                <p className="text-xs text-slate-400">Don&apos;t have an account? <Link href="/signup" className="font-semibold text-indigo-400 hover:text-indigo-300 underline underline-offset-4">Create an account</Link></p>
+                <p className="text-xs text-slate-400">Don&apos;t have an account? <Link prefetch={false} href="/signup" className="font-semibold text-indigo-400 hover:text-indigo-300 underline underline-offset-4">Create an account</Link></p>
               </div>
             </>
           )}
