@@ -8,6 +8,11 @@ on:
         required: true
         default: "180"
         type: string
+      validate_passkeys:
+        description: "Run passkey virtual-authenticator journey on enabled staging"
+        required: false
+        default: false
+        type: boolean
       confirm_staging:
         description: "Type staging-only to confirm this is an isolated staging deployment"
         required: true
@@ -106,3 +111,16 @@ jobs:
 
       - name: Run authenticated authorization, SuperAdmin, session and soak checks
         run: node scripts/staging-validation.cjs
+
+      - name: Run dedicated passkey registration and revocation journey
+        if: inputs.validate_passkeys
+        env:
+          CHATAPP_PASSKEY_TEST_EMAIL: ${{ secrets.CHATAPP_PASSKEY_TEST_EMAIL }}
+          CHATAPP_PASSKEY_TEST_PASSWORD: ${{ secrets.CHATAPP_PASSKEY_TEST_PASSWORD }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF_NAME" = "staging"
+          test -n "$CHATAPP_PASSKEY_TEST_EMAIL"
+          test -n "$CHATAPP_PASSKEY_TEST_PASSWORD"
+          export NODE_PATH="$(npm root -g)"
+          node scripts/staging-passkeys-e2e.cjs
