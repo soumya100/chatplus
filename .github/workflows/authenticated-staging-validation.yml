@@ -9,7 +9,7 @@ on:
         default: "180"
         type: string
       validate_passkeys:
-        description: "Run passkey virtual-authenticator journey on enabled staging"
+        description: "Run passkey virtual-authenticator journeys with and without MFA on enabled staging"
         required: false
         default: false
         type: boolean
@@ -122,5 +122,21 @@ jobs:
           test "$GITHUB_REF_NAME" = "staging"
           test -n "$CHATAPP_PASSKEY_TEST_EMAIL"
           test -n "$CHATAPP_PASSKEY_TEST_PASSWORD"
+          export NODE_PATH="$(npm root -g)"
+          node scripts/staging-passkeys-e2e.cjs
+
+      - name: Run dedicated MFA-enabled passkey journey
+        if: inputs.validate_passkeys
+        env:
+          CHATAPP_PASSKEY_TEST_EMAIL: ${{ secrets.CHATAPP_PASSKEY_MFA_TEST_EMAIL }}
+          CHATAPP_PASSKEY_TEST_PASSWORD: ${{ secrets.CHATAPP_PASSKEY_MFA_TEST_PASSWORD }}
+          CHATAPP_PASSKEY_TEST_TOTP_SECRET: ${{ secrets.CHATAPP_PASSKEY_MFA_TEST_TOTP_SECRET }}
+          CHATAPP_PASSKEY_EXPECT_MFA: "true"
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF_NAME" = "staging"
+          test -n "$CHATAPP_PASSKEY_TEST_EMAIL"
+          test -n "$CHATAPP_PASSKEY_TEST_PASSWORD"
+          test -n "$CHATAPP_PASSKEY_TEST_TOTP_SECRET"
           export NODE_PATH="$(npm root -g)"
           node scripts/staging-passkeys-e2e.cjs

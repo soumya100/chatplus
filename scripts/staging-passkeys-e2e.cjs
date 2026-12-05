@@ -1,6 +1,7 @@
 // Run only against a dedicated, explicitly confirmed staging environment.
 const assert = require("node:assert/strict");
 const { chromium } = require("playwright");
+const { totpAt, freshTotp, invalidTotp } = require("./staging-passkey-totp.cjs");
 const { validateStagingOrigin, prepareBrowserContext } = require("./staging-target.cjs");
 
 async function main() {
@@ -8,6 +9,14 @@ async function main() {
   const email = process.env.CHATAPP_PASSKEY_TEST_EMAIL;
   const password = process.env.CHATAPP_PASSKEY_TEST_PASSWORD;
   assert.ok(email && password, "Dedicated passkey fixture credentials are required");
+  const expectMfa = process.env.CHATAPP_PASSKEY_EXPECT_MFA === "true";
+  const totpSecret = process.env.CHATAPP_PASSKEY_TEST_TOTP_SECRET;
+  if (expectMfa) {
+    assert.ok(totpSecret, "Dedicated MFA fixture requires an authenticator secret");
+    totpAt(totpSecret, 1); // Validate the fixture configuration without logging it.
+  }
+  let lastCounter = -1;
+  let needsCleanup = false;
   const browser = await chromium.launch({ headless: true });
   const context = await browser.newContext();
   let credentialId;
@@ -16,15 +25,46 @@ async function main() {
   let authenticatorId;
   const name = "E2E passkey " + Date.now();
   const renamed = name + " renamed";
+  async function readSession() {
+    const response = await context.request.get(base + "/api/auth/session");
+    assert.equal(response.status(), 200);
+    return response.json();
+  }
+  async function assertPending() {
+    await page.getByRole("heading", { name: "Verify it's you", exact: true }).waitFor({ timeout: 30000 });
+    const session = await readSession();
+    assert.equal(session.user?.mfaPending, true, "MFA-enabled fixture must require a second factor");
+    assert.ok(!session.user?.id && !session.user?.isSuperAdmin, "Pending session must not expose an authenticated identity");
+    const protectedApi = await context.request.get(base + "/api/auth/passkeys");
+    assert.equal(protectedApi.status(), 401, "MFA-pending session cannot access passkey settings");
+    const dashboard = await context.request.get(base + "/dashboard", { maxRedirects: 0 });
+    assert.ok([302, 303, 307, 308].includes(dashboard.status()), "MFA-pending dashboard request must redirect");
+    assert.ok(new URL(dashboard.headers().location, base).pathname === "/login");
+  }
+  async function completeMfa(checkInvalid = false) {
+    await assertPending();
+    const input = page.locator("#mfa-code");
+    const submit = page.getByRole("button", { name: "Verify and continue", exact: true });
+    if (checkInvalid) {
+      await input.fill(invalidTotp(totpSecret));
+      await submit.click();
+      await page.getByText("That code could not be verified.", { exact: false }).waitFor({ timeout: 15000 });
+      await assertPending();
+    }
+    const next = await freshTotp(totpSecret, lastCounter);
+    lastCounter = next.counter;
+    await input.fill(next.code);
+    await submit.click();
+    await page.waitForURL("**/dashboard**", { timeout: 30000 });
+  }
   async function passwordLogin() {
     await page.goto(base + "/login");
     await page.locator("#login-email").fill(email);
     await page.locator('input[type="password"]').fill(password);
     await page.getByRole("button", { name: "Sign In with Password", exact: true }).click();
-    await page.waitForURL("**/dashboard**", { timeout: 30000 });
-    const response = await context.request.get(base + "/api/auth/session");
-    assert.equal(response.status(), 200);
-    const session = await response.json();
+    if (expectMfa) await completeMfa();
+    else await page.waitForURL("**/dashboard**", { timeout: 30000 });
+    const session = await readSession();
     assert.ok(session.user?.id && !session.user.mfaPending, "Fixture must have a full session");
     return session.user.id;
   }
@@ -56,8 +96,12 @@ async function main() {
       options: { protocol: "ctap2", transport: "internal", hasResidentKey: true, hasUserVerification: true, isUserVerified: true, automaticPresenceSimulation: true }
     }));
     const accountId = await passwordLogin();
+    const security = await context.request.get(base + "/api/auth/totp");
+    assert.equal(security.status(), 200);
+    assert.equal((await security.json()).twoFactorEnabled, expectMfa, "Fixture MFA state must match the selected journey");
     await page.goto(base + "/dashboard/security");
     await page.getByLabel("Passkey name", { exact: true }).fill(name);
+    needsCleanup = true;
     await page.getByRole("button", { name: "Add passkey", exact: true }).click();
     await page.getByText("Passkey added.", { exact: true }).waitFor({ timeout: 60000 });
     const saved = (await list()).find(key => key.name === name);
@@ -70,9 +114,15 @@ async function main() {
     assert.ok((await list()).some(key => key.id === credentialId && key.name === renamed));
     await signOut();
     await page.goto(base + "/login");
+    const assertion = page.waitForRequest(request => {
+      if (new URL(request.url()).pathname !== "/api/auth/passkeys/login" || request.method() !== "POST") return false;
+      return request.postDataJSON()?.action === "verify";
+    });
     await page.getByRole("button", { name: "Sign in with a passkey", exact: true }).click();
-    await page.waitForURL("**/dashboard**", { timeout: 30000 });
-    const session = await (await context.request.get(base + "/api/auth/session")).json();
+    if (expectMfa) await completeMfa(true);
+    else await page.waitForURL("**/dashboard**", { timeout: 30000 });
+    const verifiedAssertion = (await assertion).postDataJSON();
+    const session = await readSession();
     assert.equal(session.user?.id, accountId);
     assert.ok(!session.user.mfaPending);
     assert.ok((await list()).find(key => key.id === credentialId)?.lastUsedAt, "Successful assertion updates last-used timestamp");
@@ -81,7 +131,13 @@ async function main() {
     await page.getByRole("button", { name: "Revoke passkey", exact: true }).click();
     await page.getByText("Passkey revoked.", { exact: true }).waitFor({ timeout: 60000 });
     assert.ok(!(await list()).some(key => key.id === credentialId));
+    needsCleanup = false;
     await signOut();
+    const replay = await context.request.post(base + "/api/auth/passkeys/login", {
+      headers: { origin: base }, data: verifiedAssertion,
+    });
+    assert.equal(replay.status(), 400, "Previously verified WebAuthn challenge must not be reusable");
+    assert.ok(!(await readSession()).user?.id);
     await page.goto(base + "/login");
     const button = page.getByRole("button", { name: "Sign in with a passkey", exact: true });
     await button.click();
@@ -89,11 +145,11 @@ async function main() {
     const denied = await (await context.request.get(base + "/api/auth/session")).json();
     assert.ok(!denied.user?.id, "Revoked credential must not create a session");
     assert.ok(await button.isEnabled(), "Failed login must restore the login controls");
-    console.log("Passkey staging E2E passed: enroll, rename, sign in, last-used, revoke, rejected sign-in.");
+    console.log("Passkey staging E2E passed: enroll, rename, sign in, last-used, replay rejection, revoke, rejected sign-in; MFA " + (expectMfa ? "enforced" : "disabled fixture") + ".");
   } finally {
     // Best-effort cleanup of only the unique credential created by this run.
     try {
-      if (page) {
+      if (page && needsCleanup) {
         await signOut();
         await passwordLogin();
         const keys = await list();
@@ -113,4 +169,8 @@ async function main() {
     }
   }
 }
-main().catch(error => { console.error("Passkey staging E2E failed:", error.message); process.exitCode = 1; });
+// Playwright error call logs can contain typed credentials and TOTP values.
+main().catch(error => {
+  console.error("Passkey staging E2E failed:", error.code === "ERR_ASSERTION" ? error.message : error.name);
+  process.exitCode = 1;
+});
