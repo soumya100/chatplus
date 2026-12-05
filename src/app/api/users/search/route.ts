@@ -1,5 +1,7 @@
 import { authOptions } from "@/lib/auth"
 import { db } from "@/lib/db"
+import { findDiscoveryCandidates } from "@/lib/user-discovery"
+import { rateLimit } from "@/lib/ratelimit"
 import { getServerSession } from "next-auth"
 
 export const dynamic = 'force-dynamic'
@@ -18,61 +20,12 @@ export async function GET(req: Request) {
             return Response.json([])
         }
 
-        // 1. Gather all user IDs registered in system
-        let userIds = (await db.smembers('users')) as string[]
-        if (!userIds || userIds.length === 0) {
-            userIds = []
-        }
+        if (query.length > 100) return Response.json({ message: "Search query too long" }, { status: 400 })
+        const limit = await rateLimit(session.user.id, "user_search", { limit: 60, windowSeconds: 60 })
+        if (!limit.success) return Response.json({ message: "Too many searches. Please try again shortly." }, { status: 429, headers: { "Retry-After": "60" } })
 
-        // Also check direct exact index matches in case user wasn't in users set
-        const exactEmailId = (await db.get(`user:email:${query}`)) as string | null
-        const exactNameId = (await db.get(`user:name:${query}`)) as string | null
-
-        const candidateIds = Array.from(new Set([
-            ...userIds,
-            ...(exactEmailId ? [exactEmailId] : []),
-            ...(exactNameId ? [exactNameId] : [])
-        ]))
-
-        if (candidateIds.length === 0) {
-            return Response.json([])
-        }
-
-        // 2. Batch fetch profiles
-        const pipeline = db.pipeline()
-        for (const uid of candidateIds) {
-            pipeline.get(`user:${uid}`)
-        }
-        const rawResults = await pipeline.exec()
-
-        // 3. Filter matching users (by name, stripped username, or email)
-        const matchedUsers: User[] = []
-        for (const raw of rawResults) {
-            if (!raw) continue
-            try {
-                const u = (typeof raw === 'string' ? JSON.parse(raw) : raw) as User
-                if (!u || !u.id) continue
-
-                const nameLower = (u.name || '').toLowerCase()
-                const nameStripped = nameLower.replace(/\s+/g, '')
-                const emailLower = (u.email || '').toLowerCase()
-
-                if (
-                    nameLower.includes(query) ||
-                    nameStripped.includes(query) ||
-                    emailLower.includes(query)
-                ) {
-                    matchedUsers.push(u)
-                }
-            } catch {}
-        }
-
-        if (matchedUsers.length === 0) {
-            return Response.json([])
-        }
-
-        // Limit to top 15 results
-        const limitedMatches = matchedUsers.slice(0, 15)
+        const limitedMatches = (await findDiscoveryCandidates(query)).slice(0, 15)
+        if (!limitedMatches.length) return Response.json([], { headers: { "Cache-Control": "private, no-store" } })
 
         // 4. Batch query relationship status (friends / requests)
         const statusPipeline = db.pipeline()
@@ -84,9 +37,9 @@ export async function GET(req: Request) {
         const statusResults = await statusPipeline.exec()
 
         const finalResults = limitedMatches.map((u, i) => {
-            const isFriend = statusResults[i * 3] === 1
-            const isPending = statusResults[i * 3 + 1] === 1
-            const hasRequestedMe = statusResults[i * 3 + 2] === 1
+            const isFriend = Number(statusResults[i * 3]) === 1
+            const isPending = Number(statusResults[i * 3 + 1]) === 1
+            const hasRequestedMe = Number(statusResults[i * 3 + 2]) === 1
             const isSelf = u.id === session.user.id
 
             return {
@@ -101,7 +54,7 @@ export async function GET(req: Request) {
             }
         })
 
-        return Response.json(finalResults)
+        return Response.json(finalResults, { headers: { "Cache-Control": "private, no-store" } })
     } catch (error) {
         console.error("User search error:", error)
         return new Response(JSON.stringify({ message: "Search failed" }), { status: 500 })

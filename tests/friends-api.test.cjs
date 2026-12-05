@@ -14,7 +14,7 @@ test("friends add: unauthenticated, malformed and invalid payloads fail closed",
   assert.equal((await status(await add.POST(h.request({ email: "friend@example.test" })))).status, 401);
   h.reset();
   assert.equal((await status(await add.POST(h.requestRaw("{invalid")))).status, 400);
-  assert.equal((await status(await add.POST(h.request({ email: "a" })))).status, 422, "identifier below 2 characters");
+  assert.equal((await status(await add.POST(h.request({ email: "   " })))).status, 422, "blank identifier");
 });
 
 test("friends add: sliding-window limit of 5 requests per minute is enforced", async () => {
@@ -32,7 +32,8 @@ test("friends add: resolves targets by email index, username index and profile f
   h.reset();
   h.setUser("member", { name: "Member", email: "private-member@example.test" });
   h.seedKv("user:email:by-email@example.test", "member");
-  h.seedKv("user:name:member", "admin");
+  h.setUser("member", { name: "Member", email: "by-email@example.test" });
+  h.seedKv("user:name:member", "member");
 
   const byEmail = await status(await add.POST(h.request({ email: "by-email@example.test" })));
   assert.equal(byEmail.status, 200);
@@ -40,10 +41,11 @@ test("friends add: resolves targets by email index, username index and profile f
 
   h.reset();
   h.seedKv("user:email:by-email@example.test", "member");
-  h.seedKv("user:name:member", "admin");
+  h.setUser("member", { name: "Member", email: "by-email@example.test" });
+  h.seedKv("user:name:member", "member");
   const byName = await status(await add.POST(h.request({ email: "MEMBER" })));
   assert.equal(byName.status, 200);
-  assert.ok(h.getSetMembers("user:admin:incoming_friend_requests").includes("owner"));
+  assert.ok(h.getSetMembers("user:member:incoming_friend_requests").includes("owner"));
 
   h.reset();
   h.seedSet("users", ["other"]);
@@ -147,4 +149,34 @@ test("friends list: returns full profiles of current friends and skips unknown i
   assert.equal(friends[0].name, "Member");
   assert.equal("password" in friends[0], false);
   assert.equal("security" in friends[0], false);
+});
+
+test("friends add: exact email ignores stale mismatched index and selected ID resolves duplicate display names", async () => {
+  h.reset();
+  h.setUser("target", { name:"Alex", email:"alex@example.test" });
+  h.setUser("other", { name:"Alex", email:"other@example.test" });
+  h.seedSet("users",["other","target"]);
+  h.seedKv("user:email:alex@example.test","other");
+  h.seedKv("user:name:alex","other");
+  assert.equal((await status(await add.POST(h.request({email:"Alex"})))).status,409);
+  assert.equal((await status(await add.POST(h.request({email:" ALEX@example.test "} )))).status,200);
+  assert.deepEqual(h.getSetMembers("user:target:incoming_friend_requests"),["owner"]);
+  assert.deepEqual(h.getSetMembers("user:other:incoming_friend_requests"),[]);
+  assert.equal((await status(await add.POST(h.request({userId:"other"})))).status,200);
+  assert.deepEqual(h.getSetMembers("user:other:incoming_friend_requests"),["owner"]);
+});
+
+test("friends add: invalid, missing and suspended selected accounts cannot receive requests",async()=>{
+  h.reset();
+  h.setUser("suspended",{name:"Suspended",email:"suspended@example.test",suspendedAt:Date.now()});
+  for (const id of ["missing","suspended"]) assert.equal((await status(await add.POST(h.request({userId:id})))).status,400);
+  assert.equal((await status(await add.POST(h.request({userId:"user:email:someone"})))).status,422);
+  assert.deepEqual(h.getSetMembers("user:suspended:incoming_friend_requests"),[]);
+});
+
+test("friends add: single-character existing display name is supported",async()=>{
+  h.reset();
+  h.setUser("target",{name:"A",email:"a@example.test"});
+  h.seedSet("users",["target"]);
+  assert.equal((await status(await add.POST(h.request({email:"a"})))).status,200);
 });

@@ -1,6 +1,7 @@
 import { fetchRedis } from "@/helpers/redis"
 import { authOptions } from "@/lib/auth"
 import { db } from "@/lib/db"
+import { findDiscoveryCandidates, getDiscoverableUser, matchRank } from "@/lib/user-discovery"
 import { pusherServer } from "@/lib/pusher"
 import { toPusherKey } from "@/lib/utils"
 import { addFriendValidator } from "@/lib/validations/add-friends"
@@ -31,44 +32,21 @@ export async function POST(req: Request) {
             })
         }
 
-        const rawIdentifier = typeof body === 'object' && body !== null && typeof body.email === 'object' && body.email !== null
-            ? body.email.email
-            : body?.email ?? body
-
-        const { email: identifier } = addFriendValidator.parse({ email: rawIdentifier })
-        const normalized = identifier.trim().toLowerCase()
-
-        // 1. Check if identifier matches an email index
-        let idToAdd = (await fetchRedis('get', `user:email:${normalized}`)) as string | null
-
-        // 2. Check if identifier matches a username index
-        if (!idToAdd) {
-            idToAdd = (await fetchRedis('get', `user:name:${normalized}`)) as string | null
-        }
-
-        // 3. Fallback: Search all registered users by full name, stripped username, or email
-        if (!idToAdd) {
-            const allUserIds = (await db.smembers('users')) as string[]
-            if (allUserIds && allUserIds.length > 0) {
-                const pipeline = db.pipeline()
-                allUserIds.forEach((uid) => pipeline.get(`user:${uid}`))
-                const results = await pipeline.exec()
-                for (const raw of results) {
-                    if (!raw) continue
-                    try {
-                        const u = (typeof raw === 'string' ? JSON.parse(raw) : raw) as User
-                        if (
-                            u &&
-                            (u.name?.toLowerCase().trim() === normalized ||
-                             u.name?.toLowerCase().replace(/\s+/g, '') === normalized ||
-                             u.email?.toLowerCase().trim() === normalized)
-                        ) {
-                            idToAdd = u.id
-                            break
-                        }
-                    } catch {}
-                }
-            }
+        let idToAdd: string | undefined
+        if (body && typeof body === "object" && Object.prototype.hasOwnProperty.call(body, "userId")) {
+            const userId = z.string().regex(/^[A-Za-z0-9_-]{1,100}$/).parse(body.userId)
+            idToAdd = (await getDiscoverableUser(userId))?.id
+        } else {
+            const rawIdentifier = typeof body === 'object' && body !== null && typeof body.email === 'object' && body.email !== null
+                ? body.email.email
+                : body?.email ?? body
+            const { email: identifier } = addFriendValidator.parse({ email: rawIdentifier })
+            const normalized = identifier.trim().toLowerCase()
+            const candidates = (await findDiscoveryCandidates(normalized)).filter(user => matchRank(user, normalized) <= 1)
+            const exactEmails = candidates.filter(user => matchRank(user, normalized) === 0)
+            const exactMatches = exactEmails.length ? exactEmails : candidates
+            if (exactMatches.length > 1) return new Response('Multiple users match this name. Select the correct user from search or enter their email.', { status: 409 })
+            idToAdd = exactMatches[0]?.id
         }
 
         // If this person doesn't exist
@@ -112,7 +90,7 @@ export async function POST(req: Request) {
                 senderImage: session.user.image,
                 senderName: session.user.name
             }
-        )
+        ).catch(() => console.warn("Friend request persisted; realtime notification unavailable"))
 
         return new Response('OK')
 

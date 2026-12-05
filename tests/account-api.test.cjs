@@ -382,3 +382,36 @@ test("uploadMedia keeps the allow-list and the 30 MB ceiling intact", async () =
   );
   assert.equal(h.uploadCalls.length, 0);
 });
+
+test("new account B discovers and sends a request to newly registered account A before A ever logs in",async()=>{
+  h.reset();
+  const a=await status(await register.POST(h.request({name:"Account A",email:"A@example.test",password:"Sup3rSecret!",emailVerificationToken:verifyEmailForTest("a@example.test")})));
+  const b=await status(await register.POST(h.request({name:"Account B",email:"b@example.test",password:"Sup3rSecret!",emailVerificationToken:verifyEmailForTest("b@example.test")})));
+  assert.equal(a.status,201);
+  assert.equal(b.status,201);
+  assert.notEqual(a.data.user.id,b.data.user.id);
+  h.setSession(b.data.user.id,"Account B",{email:"b@example.test"});
+  // Simulate an older account missing its directory membership; exact email still works.
+  h.seedSet("users",[b.data.user.id]);
+  const found=await status(await search.GET(h.request(undefined,"GET","http://localhost/api/users/search?q="+encodeURIComponent(" A@EXAMPLE.TEST "))));
+  assert.equal(found.status,200);
+  assert.deepEqual(found.data.map(user=>user.id),[a.data.user.id]);
+  const add=h.loadRoute("src/app/api/friends/add/route.ts");
+  assert.equal((await status(await add.POST(h.request({userId:a.data.user.id})))).status,200);
+  assert.deepEqual(h.getSetMembers("user:"+a.data.user.id+":incoming_friend_requests"),[b.data.user.id]);
+});
+
+test("users search: exact email bypasses oversized directory and stale or suspended profiles are excluded",async()=>{
+  h.reset();
+  const ids=Array.from({length:120},(_,i)=>"similar-"+i);
+  h.seedSet("users",[...ids,"target","suspended"]);
+  for(const id of ids) h.setUser(id,{name:"Similar",email:"target@example.test."+id});
+  h.setUser("target",{name:"Target",email:"target@example.test"});
+  h.setUser("suspended",{name:"Target",email:"suspended@example.test",suspendedAt:Date.now()});
+  h.seedKv("user:email:target@example.test","target");
+  const exact=await h.body(await search.GET(h.request(undefined,"GET","http://localhost/api/users/search?q=target%40example.test")));
+  assert.deepEqual(exact.map(user=>user.id),["target"]);
+  const ranked=await h.body(await search.GET(h.request(undefined,"GET","http://localhost/api/users/search?q=target")));
+  assert.equal(ranked[0].id,"target");
+  assert.ok(!ranked.some(user=>user.id==="suspended"));
+});

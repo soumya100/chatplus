@@ -34,14 +34,18 @@ const AddFriendButton: FC<AddFriendProps> = ({ closeModalHandler }) => {
   const [query, setQuery] = useState<string>('')
   const [searchResults, setSearchResults] = useState<SearchUserResult[]>([])
   const [isSearching, setIsSearching] = useState<boolean>(false)
+  const [searchError, setSearchError] = useState<string | null>(null)
+  const [retrySearch, setRetrySearch] = useState(0)
   const [sendingToId, setSendingToId] = useState<string | null>(null)
   const [acceptingId, setAcceptingId] = useState<string | null>(null)
 
-  // Real-time debounced user search
+  // Cancel superseded searches and distinguish failures from a genuine empty result.
   useEffect(() => {
     const trimmed = query.trim()
+    const controller = new AbortController()
+    setSearchError(null)
+    setSearchResults([])
     if (!trimmed) {
-      setSearchResults([])
       setIsSearching(false)
       return
     }
@@ -50,25 +54,29 @@ const AddFriendButton: FC<AddFriendProps> = ({ closeModalHandler }) => {
     const timeout = setTimeout(async () => {
       try {
         const res = await axios.get<SearchUserResult[]>(
-          `/api/users/search?q=${encodeURIComponent(trimmed)}`
+          `/api/users/search?q=${encodeURIComponent(trimmed)}`,
+          { signal: controller.signal }
         )
-        setSearchResults(res.data || [])
+        if (!controller.signal.aborted) setSearchResults(res.data || [])
       } catch (err) {
-        console.error('Search users error:', err)
+        if (controller.signal.aborted) return
+        setSearchError(axios.isAxiosError(err) && err.response?.status === 429
+          ? 'Too many searches. Please wait a minute and retry.'
+          : 'Unable to search users. Please try again.')
       } finally {
-        setIsSearching(false)
+        if (!controller.signal.aborted) setIsSearching(false)
       }
     }, 250)
 
-    return () => clearTimeout(timeout)
-  }, [query])
+    return () => { clearTimeout(timeout); controller.abort() }
+  }, [query, retrySearch])
 
   const sendFriendRequest = async (identifier: string, targetUserId?: string) => {
     setSendingToId(targetUserId || identifier)
     try {
-      await axios.post('/api/friends/add', {
-        email: identifier.trim().toLowerCase(),
-      })
+      await axios.post('/api/friends/add', targetUserId
+        ? { userId: targetUserId }
+        : { email: identifier.trim().toLowerCase() })
       toast.success('Friend request sent successfully!')
       if (targetUserId) {
         setSearchResults((prev) =>
@@ -118,7 +126,7 @@ const AddFriendButton: FC<AddFriendProps> = ({ closeModalHandler }) => {
           id='user-search-input'
           type='text'
           value={query}
-          onChange={(e) => setQuery(e.target.value)}
+          onChange={(e) => { setSearchResults([]); setSearchError(null); setIsSearching(Boolean(e.target.value.trim())); setQuery(e.target.value) }}
           placeholder='Type a name or username (e.g. John, soumya)...'
           aria-label='Search users by name, username or email'
           className='w-full rounded-xl border border-gray-200 dark:border-zinc-700 bg-gray-50 dark:bg-zinc-800/80 py-2.5 pl-9 pr-9 text-sm text-gray-900 dark:text-gray-100 placeholder:text-gray-400 focus:outline-none focus:ring-2 focus:ring-indigo-600 focus:border-transparent transition'
@@ -157,6 +165,11 @@ const AddFriendButton: FC<AddFriendProps> = ({ closeModalHandler }) => {
             <p className='text-[11px] text-gray-400 mt-1'>
               Type at least 1 character to discover registered users instantly
             </p>
+          </div>
+        ) : searchError ? (
+          <div role='alert' className='py-6 px-4 text-center'>
+            <p className='text-sm text-red-600 dark:text-red-400'>{searchError}</p>
+            <Button size='sm' className='mt-3' onClick={() => setRetrySearch(value => value + 1)}>Retry search</Button>
           </div>
         ) : searchResults.length === 0 ? (
           <div className='py-6 px-4 rounded-xl bg-gray-50 dark:bg-zinc-800/50 border border-gray-200 dark:border-zinc-700 text-center'>
