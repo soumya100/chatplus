@@ -62,3 +62,10 @@ test("credential management enforces owner and origin inside Redis transaction",
   assert.match(login, /passkeysAvailable && window.isSecureContext/)
   assert.doesNotMatch(login, /fetch\("\/api\/auth\/passkeys\/login", \{ cache:/)
 })
+
+
+test("login recovery and signup links do not speculatively prefetch sensitive auth pages", () => {
+  const login = read("src/components/login/index.tsx")
+  assert.match(login, /<Link prefetch=\{false\} href="\/forgot-password"/)
+  assert.match(login, /<Link prefetch=\{false\} href="\/signup"/)
+})
