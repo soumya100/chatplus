@@ -13,7 +13,7 @@ const schema = z.discriminatedUnion("action", [
         action: z.literal("update"),
         name: z.string().trim().min(2).max(50).optional(),
         description: z.string().trim().max(500).optional(),
-        image: z.string().url().optional(),
+        image: z.string().max(90000).refine(value => value === "" || /^data:image\/(?:webp|png|jpeg);base64,[A-Za-z0-9+/]+={0,2}$/.test(value), "Invalid group photo").optional(),
         settings: z.object({
             onlyAdminsCanEditInfo: z.boolean().optional(),
             onlyAdminsCanAddMembers: z.boolean().optional(),
@@ -256,12 +256,12 @@ export async function POST(req: Request, { params }: { params: Promise<{ groupId
             }
 
             await Promise.allSettled([
-                pusherServer.trigger(toPusherKey(`private-chat:group--${groupId}`), "group_updated", updatedGroup),
+                pusherServer.trigger(toPusherKey(`private-chat:group--${groupId}`), "group_updated", Buffer.byteLength(JSON.stringify(updatedGroup), "utf8") > 8000 ? { id: groupId, refresh: true } : updatedGroup),
                 ...removedIds.map(id => pusherServer.trigger(
                     toPusherKey(`private-user:${id}:groups`), "group_removed", { groupId }
                 )),
                 ...updatedGroup.memberIds.map(id => pusherServer.trigger(
-                    toPusherKey(`private-user:${id}:groups`), "group_updated", updatedGroup
+                    toPusherKey(`private-user:${id}:groups`), "group_updated", Buffer.byteLength(JSON.stringify(updatedGroup), "utf8") > 8000 ? { id: groupId, refresh: true } : updatedGroup
                 ))
             ])
             return Response.json({ success: true, group: updatedGroup, removed: removedIds })

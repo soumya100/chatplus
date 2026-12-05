@@ -183,7 +183,13 @@ function zrem(key, member) {
 function zremrangebyscore(key, min, max) {
   sweep(key);
   const rows = zsets.get(key) || [];
-  const kept = rows.filter(row => !(row.score >= min && row.score <= max));
+  const lower = parseBound(min, -Infinity);
+  const upper = parseBound(max, Infinity);
+  const kept = rows.filter(row => {
+    const afterMin = typeof lower === "object" ? row.score > lower.value : row.score >= lower;
+    const beforeMax = typeof upper === "object" ? row.score < upper.value : row.score <= upper;
+    return !(afterMin && beforeMax);
+  });
   zsets.set(key, kept);
   return rows.length - kept.length;
 }
@@ -292,8 +298,11 @@ const db = {
   async get(key) {
     return readRaw(key);
   },
-  async set(key, value) {
+  async set(key, value, options = {}) {
+    if (options.nx && keyExists(key)) return null;
+    if (options.xx && !keyExists(key)) return null;
     writeRaw(key, value);
+    if (options.ex !== undefined) applyExpire(key, Number(options.ex));
     return "OK";
   },
   async del(key) {
@@ -366,13 +375,18 @@ const db = {
     return Math.max(0, Math.ceil((expiresAt - Date.now()) / 1000));
   },
   async zadd(key, value) { return zadd(key, value); },
-  async zrem(key, member) { return zrem(key, member); },
+  async zrem(key, ...members) { return members.reduce((removed, member) => removed + zrem(key, member), 0); },
   async zremrangebyscore(key, min, max) { return zremrangebyscore(key, min, max); },
   async zcard(key) { return zcard(key); },
   async zscore(key, member) { return zscore(key, member); },
   async zrange(key, start, end, options) { return zrange(key, start, end, options); },
   async eval(script, keys, args) {
     if (scriptRaceHook) scriptRaceHook(script, keys, args);
+    if (script.includes("community-attachment-lease-release-v1")) {
+      if (readRaw(keys[0]) !== args[0]) return 0;
+      deleteRaw(keys[0]);
+      return 1;
+    }
     if (script.includes("create-community-group-cas-v1")) {
       if (forcedConflicts > 0) { forcedConflicts -= 1; return 0; }
       const current = readRaw(keys[0]);

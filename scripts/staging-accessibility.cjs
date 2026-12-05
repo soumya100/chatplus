@@ -2,7 +2,8 @@ const assert = require("node:assert/strict");
 
 const { chromium } = require("playwright");
 const axe = require("axe-core");
-const baseUrl = (process.env.CHATAPP_STAGING_URL || "").replace(/\/$/, "");
+const { validateStagingOrigin, prepareBrowserContext } = require("./staging-target.cjs");
+const baseUrl = validateStagingOrigin();
 const email = process.env.CHATAPP_TEST_SUPERADMIN_EMAIL;
 const password = process.env.CHATAPP_TEST_SUPERADMIN_PASSWORD;
 const communityId = process.env.CHATAPP_TEST_COMMUNITY_ID;
@@ -25,10 +26,11 @@ async function audit(page, label) {
 
 async function login(page) {
   await page.goto(baseUrl + "/login", { waitUntil: "networkidle" });
+  assert.equal(new URL(page.url()).origin, baseUrl, "Refusing to enter credentials after a cross-origin redirect");
   await page.locator("#login-email").fill(email);
   await page.locator("#login-password").fill(password);
   await page.locator('button[type="submit"]').click();
-  await page.waitForURL(url => url.pathname.startsWith("/dashboard"), { timeout: 30000 });
+  await page.waitForURL(url => url.origin === baseUrl && url.pathname.startsWith("/dashboard"), { timeout: 30000 });
 }
 
 async function main() {
@@ -37,7 +39,9 @@ async function main() {
   assert.ok(communityId, "CHATAPP_TEST_COMMUNITY_ID must identify a dedicated staging community");
   assert.equal(new URL(baseUrl).protocol, "https:", "Staging accessibility checks require HTTPS");
   const browser = await chromium.launch({ headless: true, args: ["--no-sandbox"] });
-  const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
+  const context = await browser.newContext({ viewport: { width: 390, height: 844 } });
+  await prepareBrowserContext(context, baseUrl);
+  const page = await context.newPage();
   const pageErrors = [];
   page.on("pageerror", error => pageErrors.push(error.message));
 
@@ -55,17 +59,25 @@ async function main() {
     const community = (communityResponse.communities || []).find(item => item.id === communityId);
     assert.ok(community, "Configured staging community must be visible to the SuperAdmin");
     await page.locator("aside button").filter({ hasText: community.name }).first().click();
-      await page.getByRole("button", { name: "Announcements" }).click();
-      await audit(page, "Community announcements (mobile)");
-      await page.getByRole("button", { name: "Groups" }).click();
-      await audit(page, "Community groups (mobile)");
+      await page.getByRole("button", { name: "Overview", exact: true }).click();
+      await audit(page, "Community overview (mobile)");
+      await page.getByRole("button", { name: "Polls & events", exact: true }).click();
+      await page.getByRole("dialog", { name: "Community activity" }).waitFor();
+      await audit(page, "Community activity (mobile)");
+      await page.getByRole("button", { name: "Close", exact: true }).click();
+      const navigation = page.getByRole("navigation", { name: "Community sections" });
+      for (const section of ["Announcements", "Polls", "Events", "Groups"]) {
+        await navigation.getByRole("button", { name: section, exact: true }).click();
+        if (section === "Polls" || section === "Events") await page.getByRole("region", {name:"Community "+section.toLowerCase()}).waitFor();
+        await audit(page, "Community "+section.toLowerCase()+" (mobile)");
+      }
       const createGroupButton = page.getByRole("button", { name: "Create group", exact: true }).first();
       if (await createGroupButton.count()) {
         await createGroupButton.click();
         await audit(page, "Community create-group form (mobile)");
         await page.getByRole("button", { name: "Cancel" }).click();
       }
-      await page.getByRole("button", { name: "Members" }).click();
+      await navigation.getByRole("button", { name: "Members", exact: true }).click();
       await audit(page, "Community members (mobile)");
 
     await page.setViewportSize({ width: 1440, height: 900 });

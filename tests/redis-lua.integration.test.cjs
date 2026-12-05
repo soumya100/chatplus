@@ -275,18 +275,102 @@ test("Redis Lua integration: member add compare-and-sets both the group and the 
 });
 
 
-test("Redis Lua integration: community announcements use compare-and-set to prevent lost updates", { skip: !enabled }, async () => {
+test("Redis Lua integration: community broadcast checks linkage, deduplicates and persists all deliveries", { skip: !enabled }, async () => {
   const script = lua("src/app/api/community/[communityId]/announcements/route.ts", "appendAnnouncement");
   await redis(["FLUSHDB"]);
-  const key = "community:c1";
-  const before = JSON.stringify({ id: "c1", memberIds: ["owner"], adminIds: ["owner"], announcements: [] });
-  const after = JSON.stringify({ id: "c1", memberIds: ["owner"], adminIds: ["owner"], announcements: [{ id: "a1", text: "Release" }] });
+  const key = "community:c1", dedupe = "community:c1:broadcast:owner:req1";
+  const before = JSON.stringify({ id: "c1", groupIds: ["g1", "g2"], announcements: [] });
+  const announcement = JSON.stringify({ id: "a1", text: "Release" });
+  const after = JSON.stringify({ id: "c1", groupIds: ["g1", "g2"], announcements: [JSON.parse(announcement)] });
+  const keys = [key, dedupe];
+  const deliveries = ["g1", "g2"].map(id => {
+    keys.push("group:"+id, "chat:group--"+id+":messages", "chat:group--"+id+":delivery:outbox");
+    const message = JSON.stringify({ id: "a1-"+id, text: "Release", timestamp: 100 });
+    return { chatId: "group--"+id, unreadKeys: [9], notificationKeys: [10], notification: message, expected: JSON.stringify({ id, communityId: "c1" }), timestamp: 100, message, outbox: JSON.stringify({event:"incoming-message",payload:JSON.parse(message)}) };
+  });
+  keys.push("user:member:unread", "user:member:community-notifications");
   await redis(["SET", key, before]);
-  const committed = await evalLua(script, [key], [before, after]);
-  assert.equal(committed, "1");
-  const stale = await evalLua(script, [key], [before, JSON.stringify({ id: "c1", announcements: [{ id: "a2" }] })]);
-  assert.equal(stale, "0", "stale concurrent writers must not overwrite announcements");
+  await redis(["SET", keys[2], deliveries[0].expected]);
+  await redis(["SET", keys[5], JSON.stringify({id:"g2",communityId:"other"})]);
+  const args = [before, after, JSON.stringify(deliveries), announcement];
+  assert.equal(await evalLua(script, keys, args), "0");
+  assert.equal(await redis(["GET", key]), before);
+  assert.equal(await redis(["ZCARD", keys[3]]), "0");
+  await redis(["SET", keys[5], deliveries[1].expected]);
+  await redis(["SET", keys[6], "wrong-type"]);
+  assert.equal(await evalLua(script, keys, args), "-1");
+  assert.equal(await redis(["GET", key]), before);
+  assert.equal(await redis(["ZCARD", keys[3]]), "0");
+  await redis(["DEL", keys[6]]);
+  await redis(["HSET", keys[8], "group--g2", "invalid"]);
+  assert.equal(await evalLua(script, keys, args), "-1");
+  assert.equal(await redis(["GET", key]), before);
+  assert.equal(await redis(["ZCARD", keys[3]]), "0");
+  await redis(["HSET", keys[8], "group--g2", "01"]);
+  assert.equal(await evalLua(script, keys, args), "-1");
+  assert.equal(await redis(["GET", key]), before);
+  assert.equal(await redis(["ZCARD", keys[3]]), "0");
+  await redis(["DEL", keys[8]]);
+  await redis(["SET", keys[9], "wrong-type"]);
+  assert.equal(await evalLua(script, keys, args), "-1");
+  assert.equal(await redis(["GET", key]), before);
+  assert.equal(await redis(["ZCARD", keys[3]]), "0");
+  await redis(["DEL", keys[9]]);
+  await redis(["ZADD", keys[9], String(100 - 31*86400000), "stale-alert"]);
+  assert.equal(await evalLua(script, keys, args), "1");
+  assert.equal(await redis(["ZSCORE", keys[9], "stale-alert"]), "");
+  const ttl = Number(await redis(["TTL", keys[9]]));
+  assert.ok(ttl > 2591900 && ttl <= 2592000);
   assert.equal(await redis(["GET", key]), after);
+  assert.equal(await redis(["GET", dedupe]), announcement);
+  for (const index of [3,4,6,7]) assert.equal(await redis(["ZCARD", keys[index]]), "1");
+  assert.equal(await evalLua(script, keys, args), "0");
+  assert.equal(await evalLua(script, keys, [after, after, args[2], announcement]), "2");
+  assert.equal(await redis(["ZCARD", keys[9]]), "2");
+  assert.equal(await redis(["ZREM", keys[9], deliveries[0].notification]), "1");
+  assert.equal(await redis(["ZCARD", keys[9]]), "1");
+  for (const id of ["g1","g2"]) assert.equal(await redis(["HGET", keys[8], "group--"+id]), "1");
+  for (const index of [3,4,6,7]) assert.equal(await redis(["ZCARD", keys[index]]), "1");
+});
+
+test("Redis Lua integration: maximum community broadcast preserves 5100 recipient-group deliveries", { skip: !enabled }, async () => {
+  const script = lua("src/app/api/community/[communityId]/announcements/route.ts", "appendAnnouncement");
+  await redis(["FLUSHDB"]);
+  const ids = Array.from({length:20}, (_,i) => "g"+i);
+  const members = Array.from({length:2000}, (_,i) => "u"+i);
+  const key = "community:large", dedupe = key+":broadcast:owner:req1";
+  const before = JSON.stringify({id:"large", groupIds:ids, memberIds:members, announcements:[]});
+  const announcement = JSON.stringify({id:"broadcast1", text:"Release"});
+  const after = JSON.stringify({...JSON.parse(before), announcements:[JSON.parse(announcement)]});
+  const keys = [key,dedupe];
+  const deliveries = ids.map((id,i) => {
+    const groupMembers = Array.from({length:255}, (_,j) => members[(i*255+j)%2000]);
+    keys.push("group:"+id,"chat:group--"+id+":messages","chat:group--"+id+":delivery:outbox");
+    const expected = JSON.stringify({id,communityId:"large",memberIds:groupMembers});
+    const message = JSON.stringify({id:"broadcast1-"+id,text:"Release",timestamp:100});
+    return {expected,chatId:"group--"+id,timestamp:100,message,outbox:message,notification:message,unreadKeys:[],notificationKeys:[],groupMembers};
+  });
+  const indexes = new Map();
+  for (const delivery of deliveries) for (const id of delivery.groupMembers) {
+    if (!indexes.has(id)) { keys.push("user:"+id+":unread","user:"+id+":community-notifications"); indexes.set(id,[keys.length-1,keys.length]); }
+    const [unread,notification] = indexes.get(id);
+    delivery.unreadKeys.push(unread); delivery.notificationKeys.push(notification);
+  }
+  await redis(["SET",key,before]);
+  await Promise.all(deliveries.map((delivery,i)=>redis(["SET",keys[2+i*3],delivery.expected])));
+  const args = [before,after,JSON.stringify(deliveries),announcement];
+  const start = performance.now();
+  assert.equal(await evalLua(script,keys,args),"1");
+  const elapsed = performance.now()-start;
+  console.log("Maximum community broadcast: "+elapsed.toFixed(1)+" ms, "+keys.length+" Redis keys, 5100 recipient-group deliveries");
+  assert.ok(elapsed < 10000, "disposable Redis transaction must complete within 10 seconds");
+  assert.equal(await evalLua(script,keys,[after,after,args[2],announcement]),"2");
+  let count = 0;
+  for (let offset = 0; offset < members.length; offset += 50) {
+    const counts = await Promise.all(members.slice(offset,offset+50).map(id=>redis(["ZCARD","user:"+id+":community-notifications"])));
+    count += counts.reduce((total,value)=>total+Number(value),0);
+  }
+  assert.equal(count,5100);
 });
 
 test("Redis Lua integration: password reset token consumption is atomic and single-use", { skip: !enabled }, async () => {
@@ -450,4 +534,210 @@ test("Redis Lua integration: issuing a new password reset invalidates the previo
   const staleCleanup = await evalLua(cleanup, [previousKey, latestKey], ["previous-hash"]);
   assert.equal(staleCleanup, "0", "failed delivery for an older request must not erase a newer token");
   assert.equal(await redis(["GET", latestKey]), "next-hash");
+});
+
+
+test("Redis Lua integration: MFA challenge, counter and recovery consumption are atomic", { skip: !enabled }, async () => {
+  const counter = lua("src/lib/totp.ts", "consumeTotpCounterScript");
+  const recovery = lua("src/lib/totp.ts", "consumeRecoveryCodeScript");
+  await redis(["FLUSHDB"]);
+  const key = "user:auth-user", challenge = "auth:mfa:challenge:test";
+  const binding = ["encrypted-secret", "7", "auth-user"];
+  await redis(["SET", key, JSON.stringify({ id: "auth-user", password: "private-hash", auth: { sessionVersion: 7 }, security: { twoFactorEnabled: true, totpSecretEncrypted: binding[0], lastTotpCounter: 10, recoveryCodeHashes: ["a", "b"], legacyRecoveryCodeHashes: ["legacy"] } })]);
+  await redis(["SET", challenge, "other", "EX", "300"]);
+  const args = ["11", ...binding, "", "verify"];
+  assert.equal(await evalLua(counter, [key, challenge], args), "0");
+  await redis(["SET", challenge, "auth-user", "EX", "300"]);
+  const results = await Promise.all([evalLua(counter, [key, challenge], args), evalLua(counter, [key, challenge], args)]);
+  assert.deepEqual(results.sort(), ["0", "1"]);
+  assert.equal(await redis(["EXISTS", challenge]), "0");
+  assert.equal(await evalLua(counter, [key], args), "0");
+  assert.equal(await evalLua(counter, [key], ["12", binding[0], "6", binding[2], "", "verify"]), "0");
+  assert.equal(await evalLua(recovery, [key], ["a", ...binding, "", "verify"]), "1");
+  assert.equal(await evalLua(recovery, [key], ["a", ...binding, "", "verify"]), "0");
+  assert.equal(await evalLua(recovery, [key], ["unmatched", ...binding, "legacy", "verify"]), "1");
+  assert.equal(await evalLua(recovery, [key], ["unmatched", ...binding, "legacy", "verify"]), "0");
+  const stored = JSON.parse(await redis(["GET", key]));
+  assert.deepEqual(stored.security.recoveryCodeHashes, ["b"]);
+  assert.equal(stored.password, "private-hash");
+});
+
+test("Redis Lua integration: enrollment and disable preserve user records and revoke sessions", { skip: !enabled }, async () => {
+  const enable = lua("src/app/api/auth/totp/route.ts", "enableTotpScript");
+  const disable = lua("src/lib/totp.ts", "consumeRecoveryCodeScript");
+  await redis(["FLUSHDB"]);
+  const key = "user:auth-user", pending = "user:auth-user:totp:pending";
+  const secret = "encrypted-secret-test", now = Date.now();
+  await redis(["SET", key, JSON.stringify({ id: "auth-user", name: "Keep this name", password: "private-hash", preferences: { theme: "dark" } })]);
+  const args = [secret, String(now), "100", JSON.stringify(["a", "b"]), "auth-user", "0"];
+  await redis(["SET", pending, JSON.stringify({ encryptedSecret: secret, createdAt: now, sessionVersion: 9 })]);
+  assert.equal(await evalLua(enable, [pending, key], args), "0", "stale enrollment revision cannot enable MFA");
+  await redis(["SET", pending, JSON.stringify({ encryptedSecret: secret, createdAt: now, sessionVersion: 0 })]);
+  assert.equal(await evalLua(enable, [pending, key], args), "1");
+  assert.equal(await redis(["EXISTS", pending]), "0");
+  assert.equal(await evalLua(enable, [pending, key], args), "0");
+  let stored = JSON.parse(await redis(["GET", key]));
+  assert.equal(stored.auth.sessionVersion, 1);
+  assert.equal(stored.security.lastTotpCounter, 100);
+  assert.deepEqual(stored.security.recoveryCodeHashes, ["a", "b"]);
+  const disableArgs = ["a", secret, "1", "auth-user", "", "disable"];
+  assert.equal(await evalLua(disable, [key], ["wrong", ...disableArgs.slice(1)]), "0");
+  const results = await Promise.all([evalLua(disable, [key], disableArgs), evalLua(disable, [key], disableArgs)]);
+  assert.deepEqual(results.sort(), ["0", "1"]);
+  stored = JSON.parse(await redis(["GET", key]));
+  assert.equal(stored.auth.sessionVersion, 2);
+  assert.equal(stored.security.twoFactorEnabled, undefined);
+  assert.equal(stored.security.totpSecretEncrypted, undefined);
+  assert.equal(stored.security.recoveryCodeHashes, undefined);
+  assert.equal(stored.name, "Keep this name");
+  assert.equal(stored.password, "private-hash");
+  assert.equal(stored.preferences.theme, "dark");
+});
+
+test("Redis Lua integration: legacy MFA migration is atomic and preserves unused recovery hashes", { skip: !enabled }, async () => {
+  const migrate = lua("src/lib/migrate-legacy-mfa.ts", "migrate");
+  await redis(["FLUSHDB"]);
+  const key = "user:u1", recovery = "auth:totp:recovery:u1";
+  const original = { id: "u1", password: "private-hash", auth: { sessionVersion: 4, totp: { enabled: true, encryptedSecret: "old", enabledAt: 123 } } };
+  const args = ["u1", "old", "4", "new", "456", "100"];
+  await redis(["SET", key, JSON.stringify(original)]);
+  await redis(["SADD", recovery, "legacy-a", "legacy-b"]);
+  assert.equal(await evalLua(migrate, [key, recovery], ["u1", "old", "3", ...args.slice(3)]), "0");
+  await redis(["SET", key, JSON.stringify({ ...original, security: { twoFactorEnabled: true } })]);
+  assert.equal(await evalLua(migrate, [key, recovery], args), "-1");
+  assert.equal(await redis(["SCARD", recovery]), "2");
+  await redis(["SET", key, JSON.stringify(original)]);
+  const results = await Promise.all([evalLua(migrate, [key, recovery], args), evalLua(migrate, [key, recovery], args)]);
+  assert.deepEqual(results.sort(), ["0", "1"]);
+  const stored = JSON.parse(await redis(["GET", key]));
+  assert.equal(stored.auth.sessionVersion, 5);
+  assert.equal(stored.auth.totp, undefined);
+  assert.equal(stored.security.totpSecretEncrypted, "new");
+  assert.equal(stored.security.lastTotpCounter, 100);
+  assert.deepEqual(stored.security.legacyRecoveryCodeHashes.sort(), ["legacy-a", "legacy-b"]);
+  assert.equal(stored.password, "private-hash");
+  assert.equal(await redis(["EXISTS", recovery]), "0");
+});
+
+test("Redis Lua integration: email OTP attempts and single-use consumption are atomic", { skip: !enabled }, async () => {
+  const script = lua("src/lib/auth.ts", "consumeLoginOtp");
+  await redis(["FLUSHDB"]);
+  const key = "login:otp:email-hash";
+  const token = "a".repeat(64);
+  const now = Date.now();
+  const validHash = "valid-code-hash";
+  await redis(["SET", key, JSON.stringify({ hash: validHash, challengeToken: token, attempts: 0, createdAt: now }), "EX", "600"]);
+
+  const wrong = await evalLua(script, [key], [token, "wrong-code-hash", String(now + 1000)]);
+  assert.equal(wrong, "0");
+  let record = JSON.parse(await redis(["GET", key]));
+  assert.equal(record.attempts, 1, "an invalid attempt is incremented atomically");
+
+  const wrongChallenge = await evalLua(script, [key], ["b".repeat(64), validHash, String(now + 1000)]);
+  assert.equal(wrongChallenge, "0");
+  record = JSON.parse(await redis(["GET", key]));
+  assert.equal(record.attempts, 1, "a mismatched challenge token cannot alter the challenge");
+
+  const [invalidConcurrent, validConcurrent] = await Promise.all([
+    evalLua(script, [key], [token, "another-wrong-hash", String(now + 2000)]),
+    evalLua(script, [key], [token, validHash, String(now + 2000)]),
+  ]);
+  assert.ok([invalidConcurrent, validConcurrent].includes("1"), "the valid request consumes the challenge");
+  assert.equal(await redis(["EXISTS", key]), "0", "a racing invalid attempt cannot recreate a consumed OTP");
+
+  await redis(["SET", key, JSON.stringify({ hash: validHash, challengeToken: token, attempts: 0, createdAt: now - 700000 }), "EX", "600"]);
+  assert.equal(await evalLua(script, [key], [token, validHash, String(now)]), "0");
+  assert.equal(await redis(["EXISTS", key]), "0", "expired challenges are removed");
+});
+
+test("Redis Lua integration: community poll and event fanout share votes and fail closed on unlink", { skip: !enabled }, async () => {
+  const script = lua("src/app/api/community/[communityId]/features/route.ts", "atomicFeatureUpdate");
+  await redis(["FLUSHDB"]);
+  const community = JSON.stringify({id:"c1",groupIds:["g1","g2"],memberIds:["owner","member"]});
+  const keys = ["community:c1:features","community:c1"];
+  await redis(["SET",keys[1],community]);
+  const deliveries = ["g1","g2"].map(id => {
+    const expected = JSON.stringify({id,communityId:"c1"});
+    const message = JSON.stringify({id:"m-"+id,featureId:"poll1",communityId:"c1",timestamp:100});
+    keys.push("group:"+id,"chat:group--"+id+":messages","chat:group--"+id+":delivery:outbox");
+    return {expected,timestamp:100,message,outbox:JSON.stringify({event:"incoming-message",payload:JSON.parse(message)})};
+  });
+  await redis(["SET",keys[2],deliveries[0].expected]);
+  await redis(["SET",keys[5],JSON.stringify({id:"g2",communityId:"other"})]);
+  const poll = {id:"poll1",question:"Choose?",multiple:false,options:[{id:"a",label:"A",votes:[]},{id:"b",label:"B",votes:[]}]};
+  const create = () => evalLua(script,keys,["owner","createPoll",JSON.stringify(poll),JSON.stringify(deliveries),community]).then(JSON.parse);
+  assert.equal((await create()).error,"Community changed");
+  assert.equal(await redis(["EXISTS",keys[0]]),"0");
+  await redis(["SET",keys[5],deliveries[1].expected]);
+  assert.equal((await create()).result.id,"poll1");
+  for (const i of [3,4,6,7]) assert.equal(await redis(["ZCARD",keys[i]]),"1");
+  const update = (user,action,payload) => evalLua(script,keys.slice(0,2),[user,action,JSON.stringify(payload),"[]",community]).then(JSON.parse);
+  await update("member","votePoll",{pollId:"poll1",optionIds:["a"]});
+  const changed = await update("member","votePoll",{pollId:"poll1",optionIds:["b"]});
+  assert.deepEqual(changed.result.options.map(o=>o.votes),[[],["member"]]);
+  assert.equal((await update("member","votePoll",{pollId:"poll1",optionIds:["invalid"]})).error,"Invalid poll selection");
+  const event = {id:"event1",title:"Planning",startsAt:Date.now()+60000,timeOptions:[],responses:{going:[],maybe:[],"not-going":[]}};
+  await update("owner","createEvent",event);
+  await update("member","respondEvent",{eventId:"event1",response:"going"});
+  const attendance = await update("member","respondEvent",{eventId:"event1",response:"maybe"});
+  assert.deepEqual(attendance.result.responses,{going:[],maybe:["member"],"not-going":[]});
+  await redis(["SET",keys[1],JSON.stringify({id:"c1",memberIds:["owner"]})]);
+  assert.equal((await update("member","votePoll",{pollId:"poll1",optionIds:["a"]})).error,"Community changed");
+});
+
+test("Redis Lua integration: community feature creation commits notifications and deduplicates retries", { skip: !enabled }, async () => {
+  const script = lua("src/app/api/community/[communityId]/features/route.ts", "atomicFeatureUpdate");
+  await redis(["FLUSHDB"]);
+  const community = JSON.stringify({id:"c1",groupIds:["g1"],memberIds:["owner","member"]});
+  const group = JSON.stringify({id:"g1",communityId:"c1",memberIds:["owner","member"]});
+  const keys = ["community:c1:features","community:c1","group:g1","chat:group--g1:messages","chat:group--g1:delivery:outbox","user:member:unread","user:member:community-notifications","community:c1:feature-request:owner:req1"];
+  const poll = {id:"poll1",question:"Choose?",multiple:false,options:[{id:"a",label:"A",votes:[]},{id:"b",label:"B",votes:[]}]};
+  const message = JSON.stringify({id:"m1",featureId:"poll1",communityId:"c1",timestamp:100});
+  const deliveries = [{chatId:"group--g1",expected:group,timestamp:100,message,outbox:message,notification:message,unreadKeys:[6],notificationKeys:[7]}];
+  await redis(["SET",keys[1],community]);
+  await redis(["SET",keys[2],group]);
+  const args = ["owner","createPoll",JSON.stringify(poll),JSON.stringify(deliveries),community,"8","a".repeat(64)];
+  await redis(["SET",keys[6],"wrong-type"]);
+  assert.equal(JSON.parse(await evalLua(script,keys,args)).error,"Delivery storage unavailable");
+  assert.equal(await redis(["EXISTS",keys[0]]),"0");
+  assert.equal(await redis(["EXISTS",keys[7]]),"0");
+  await redis(["DEL",keys[6]]);
+  const results = await Promise.all([evalLua(script,keys,args),evalLua(script,keys,args)]);
+  assert.equal(results.map(JSON.parse).filter(x=>x.replayed).length,1);
+  assert.equal(JSON.parse(await redis(["GET",keys[0]])).polls.length,1);
+  for (const i of [3,4,6]) assert.equal(await redis(["ZCARD",keys[i]]),"1");
+  assert.equal(await redis(["HGET",keys[5],"group--g1"]),"1");
+  assert.equal(JSON.parse(await evalLua(script,keys,[...args.slice(0,6),"b".repeat(64)])).error,"Request ID already used");
+  assert.equal(await redis(["ZCARD",keys[6]]),"1");
+  assert.equal(await redis(["HGET",keys[5],"group--g1"]),"1");
+});
+
+test("Redis Lua integration: attachment claim is atomic with community broadcast and expiry registration", { skip: !enabled }, async () => {
+  const script=lua("src/app/api/community/[communityId]/announcements/route.ts","appendAnnouncement");
+  await redis(["FLUSHDB"]);
+  const community=JSON.stringify({id:"c1",groupIds:["g1"],announcements:[]});
+  const group=JSON.stringify({id:"g1",communityId:"c1"});
+  const attachment={id:"a1",communityId:"c1",blobUrl:"https://store.public.blob.vercel-storage.com/community-encrypted/a1.bin",expiresAt:Date.now()+90000,fileName:"notes.txt",fileSize:10};
+  const announcement=JSON.stringify({id:"n1",text:"Attachment",attachment:{id:"a1",fileName:"notes.txt",fileSize:10}});
+  const next=JSON.stringify({...JSON.parse(community),announcements:[JSON.parse(announcement)]});
+  const message=JSON.stringify({id:"m1",receiverId:"group--g1",mediaUrl:"/api/community/c1/announcements?attachment=a1"});
+  const deliveries=[{expected:group,chatId:"group--g1",timestamp:100,message,outbox:message}];
+  const keys=["community:c1","community:c1:broadcast:owner:req","group:g1","chat:group--g1:messages","chat:group--g1:delivery:outbox","community:c1:attachment:a1","media:orphans","community:attachment-expiry"];
+  const args=[community,next,JSON.stringify(deliveries),announcement,JSON.stringify(attachment),"6","7","8"];
+  await redis(["SET",keys[0],community]); await redis(["SET",keys[2],group]);
+  assert.equal(await evalLua(script,keys,args),"-1");
+  assert.equal(await redis(["GET",keys[0]]),community);
+  assert.equal(await redis(["ZCARD",keys[3]]),"0");
+  await redis(["ZADD",keys[6],"100",attachment.blobUrl]);
+  await redis(["SET",keys[7],"bad"]);
+  assert.equal(await evalLua(script,keys,args),"-1");
+  assert.equal(await redis(["EXISTS",keys[5]]),"0");
+  await redis(["DEL",keys[7]]);
+  assert.equal(await evalLua(script,keys,args),"1");
+  assert.deepEqual(JSON.parse(await redis(["GET",keys[5]])),attachment);
+  assert.equal(await redis(["ZCARD",keys[6]]),"0");
+  assert.equal(await redis(["ZCARD",keys[7]]),"1");
+  assert.equal(await redis(["ZCARD",keys[3]]),"1");
+  assert.equal(await evalLua(script,keys,[next,...args.slice(1)]),"2");
+  assert.equal(await redis(["ZCARD",keys[3]]),"1");
 });

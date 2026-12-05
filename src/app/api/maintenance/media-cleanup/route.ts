@@ -1,5 +1,6 @@
 import { db } from "@/lib/db"
 import { del } from "@vercel/blob"
+import { isCommunityEncryptedBlobUrl } from "@/lib/community-attachment"
 
 export const runtime = "nodejs"
 export const dynamic = "force-dynamic"
@@ -68,6 +69,22 @@ export async function GET(request: Request) {
         } catch (error) {
             failed += 1
             console.error("[media-cleanup] Abandoned upload retained for retry:", error)
+        }
+    }
+
+    // The attachment record expires separately; once due, delete only
+    // encrypted community objects. Failed deletions remain queued.
+    const expiredAttachments = await db.zrange("community:attachment-expiry", "-inf", Date.now(), { byScore: true, offset: 0, count: BATCH_SIZE }) as unknown[]
+    for (const url of expiredAttachments) {
+        try {
+            if (isCommunityEncryptedBlobUrl(url)) {
+                await del(url)
+                deleted += 1
+            }
+            await db.zrem("community:attachment-expiry", String(url))
+        } catch {
+            failed += 1
+            console.warn("[media-cleanup] Encrypted attachment deletion deferred")
         }
     }
 
