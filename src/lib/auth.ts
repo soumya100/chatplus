@@ -12,7 +12,19 @@ import { rateLimit } from "@/lib/ratelimit"
 import { verifyUserSecondFactor } from "@/lib/totp"
 import { migrateLegacyMfa } from "@/lib/migrate-legacy-mfa"
 import { passkeyPolicy } from "@/lib/passkey-policy"
-import { consumePasskeyTicket } from "@/lib/passkey-store"
+import { consumePasskeyTicket, getPasskey } from "@/lib/passkey-store"
+
+type PasskeyProof = { credentialId: string; origin: string; authVersion: number }
+
+async function validPasskeyProof(credentialId: string, origin: string, userId: string) {
+    try {
+        if (passkeyPolicy().origin !== origin) return false
+        const credential = await getPasskey(credentialId)
+        return credential?.userId === userId && credential.origin === origin
+    } catch {
+        return false
+    }
+}
 
 // Constant-time dummy hash used to neutralize timing discrepancies for unknown accounts.
 const DUMMY_BCRYPT_HASH = "$2a$12$e80yq7yvN6Z8aC0x6mE7b.z6d5O/81s4Wz7rB5Z3f6T7U2e1q0n8."
@@ -79,7 +91,8 @@ const providers: NextAuthOptions["providers"] = [
                 const user = (typeof raw === "string" ? JSON.parse(raw) : raw) as User | null
                 if (!user || user.id !== ticket.userId || (user as User & { suspendedAt?: number }).suspendedAt || Number(user.auth?.sessionVersion || 0) !== ticket.authVersion) throw new Error(genericError)
                 // The existing JWT callback enforces MFA for this primary factor too.
-                return { id: user.id, name: user.name, email: user.email, image: user.image }
+                return { id: user.id, name: user.name, email: user.email, image: user.image,
+                    passkeyProof: { credentialId: ticket.credentialId, origin: ticket.origin, authVersion: ticket.authVersion } }
             }
             if (!credentials.email) throw new Error(genericError)
             const email = credentials.email.trim().toLowerCase()
@@ -164,6 +177,11 @@ export const authOptions: NextAuthOptions = {
                 const storedUser = await fetchRedis("get", `user:${user.id}`) as string | User | null
                 if (!storedUser) return { ...token, id: "", exp: 0 }
                 let persisted = (typeof storedUser === "string" ? JSON.parse(storedUser) : storedUser) as User & { security?: { twoFactorEnabled?: boolean } }
+                const proof = (user as typeof user & { passkeyProof?: PasskeyProof }).passkeyProof
+                if (proof && (proof.authVersion !== Number(persisted.auth?.sessionVersion || 0) ||
+                    !await validPasskeyProof(proof.credentialId, proof.origin, user.id))) {
+                    return { ...token, id: "", mfaPending: false, exp: 0 }
+                }
                 if (persisted.id === user.id && persisted.auth?.totp?.enabled && !(persisted as any).suspendedAt) {
                     try {
                         await migrateLegacyMfa(user.id, persisted)
@@ -177,7 +195,14 @@ export const authOptions: NextAuthOptions = {
                 }
                 if (persisted.id !== user.id || persisted.auth?.totp?.enabled || (persisted as any)?.suspendedAt) return { ...token, id: "", exp: 0 }
 
+                if (proof && !await validPasskeyProof(proof.credentialId, proof.origin, user.id)) {
+                    return { ...token, id: "", mfaPending: false, exp: 0 }
+                }
                 const mfaPending = Boolean(persisted.security?.twoFactorEnabled)
+                // Keep the verified credential bound to the pending MFA attempt.
+                // Do not expose this proof to the browser session or accept it from session updates.
+                token.pendingPasskeyId = mfaPending ? proof?.credentialId : undefined
+                token.pendingPasskeyOrigin = mfaPending ? proof?.origin : undefined
                 token.id = mfaPending ? "" : user.id
                 token.mfaPending = mfaPending
                 token.mfaUserId = mfaPending ? user.id : undefined
@@ -204,6 +229,15 @@ export const authOptions: NextAuthOptions = {
                     return { ...token, id: "", mfaPending: false, mfaUserId: undefined, exp: 0 }
                 }
 
+                const pendingPasskeyId = token.pendingPasskeyId
+                const pendingPasskeyOrigin = token.pendingPasskeyOrigin
+                const passkeyStillValid = async () => pendingPasskeyId === undefined ||
+                    (typeof pendingPasskeyId === "string" && typeof pendingPasskeyOrigin === "string" &&
+                        await validPasskeyProof(pendingPasskeyId, pendingPasskeyOrigin, pendingUserId))
+                if (!await passkeyStillValid()) {
+                    return { ...token, id: "", mfaPending: false, mfaUserId: undefined, exp: 0 }
+                }
+
                 if (trigger === "update" && typeof (session as any)?.mfaCode === "string") {
                     const limit = await rateLimit(pendingUserId, "mfa-verify", { limit: 8, windowSeconds: 900 })
                     if (limit.success) {
@@ -213,6 +247,11 @@ export const authOptions: NextAuthOptions = {
                             Number(token.authVersion || 0) === Number(pendingUser.auth?.sessionVersion || 0) &&
                             !(pendingUser.passwordChangedAt && Number(token.mfaChallengeIssuedAt || 0) < Number(pendingUser.passwordChangedAt)) &&
                             await verifyUserSecondFactor(pendingUserId, pendingUser, String((session as any).mfaCode), challengeId)) {
+                            if (!await passkeyStillValid()) {
+                                return { ...token, id: "", mfaPending: false, mfaUserId: undefined, exp: 0 }
+                            }
+                            token.pendingPasskeyId = undefined
+                            token.pendingPasskeyOrigin = undefined
                             token.mfaChallengeId = undefined
                             token.id = pendingUserId
                             token.mfaPending = false

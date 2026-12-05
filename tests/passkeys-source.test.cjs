@@ -69,3 +69,14 @@ test("login recovery and signup links do not speculatively prefetch sensitive au
   assert.match(login, /<Link prefetch=\{false\} href="\/forgot-password"/)
   assert.match(login, /<Link prefetch=\{false\} href="\/signup"/)
 })
+
+
+test("passkey proof is revalidated before creating a session and completing pending MFA", () => {
+  const source = read("src/lib/auth.ts")
+  assert.match(source, /passkeyProof: \{ credentialId: ticket.credentialId, origin: ticket.origin, authVersion: ticket.authVersion \}/)
+  assert.match(source, /proof.authVersion !== Number\(persisted.auth\?\.sessionVersion \|\| 0\)/)
+  assert.match(source, /token.pendingPasskeyId = mfaPending \? proof\?\.credentialId : undefined/)
+  assert.match(source, /credential\?\.userId === userId && credential.origin === origin/)
+  assert.equal((source.match(/if \(!await passkeyStillValid\(\)\)/g) || []).length, 2)
+  assert.match(source, /token.pendingPasskeyId = undefined/)
+})
