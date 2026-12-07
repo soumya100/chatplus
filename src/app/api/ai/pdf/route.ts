@@ -42,6 +42,7 @@ const sourceSchema = z.object({
 }, "Source URL must use HTTP or HTTPS")
 
 const requestSchema = z.object({
+  standalone: z.boolean().optional(),
   messages: z.array(z.object({
     role: z.enum(["user", "assistant"]),
     content: z.string().max(16000),
@@ -146,7 +147,7 @@ async function loadDocumentFonts(texts: string[]) {
 }
 
 function markdownBlocks(value: string): PdfBlock[] {
-  const blocks: PdfBlock[] = []
+  const blocks: PdfBlock[] = standalone ? [] : []
   let inCode = false
   let codeLines: string[] = []
 
@@ -234,7 +235,7 @@ function readJpegDimensions(data: Buffer): { width: number; height: number; comp
   return null
 }
 
-function buildPdf(messages: ExportMessage[], fontEntries: Awaited<ReturnType<typeof loadDocumentFonts>>): Uint8Array {
+function buildPdf(messages: ExportMessage[], fontEntries: Awaited<ReturnType<typeof loadDocumentFonts>>, standalone = false): Uint8Array {
   const blocks: PdfBlock[] = [
     { type: "heading", text: "ChatPlus AI — Conversation export", level: 1 },
     { type: "paragraph", text: `Generated ${new Date().toISOString()}` },
@@ -242,7 +243,7 @@ function buildPdf(messages: ExportMessage[], fontEntries: Awaited<ReturnType<typ
   ]
 
   messages.forEach((message, index) => {
-    blocks.push({
+    if (!standalone) blocks.push({
       type: "heading",
       text: `${message.role === "user" ? "You" : "ChatPlus AI"} — Message ${index + 1}`,
       level: 2,
@@ -280,7 +281,7 @@ function buildPdf(messages: ExportMessage[], fontEntries: Awaited<ReturnType<typ
   })
 
   return buildDocumentPDFBytes({
-    title: "ChatPlus AI conversation",
+    title: standalone ? "ChatPlus AI document" : "ChatPlus AI conversation",
     blocks,
     fontEntries,
   }, {
@@ -327,7 +328,7 @@ export async function POST(request: Request) {
       ...(message.sources || []).flatMap(source => [source.title, source.url, source.snippet]),
     ])
     const fontEntries = await loadDocumentFonts(texts)
-    const pdf = buildPdf(body.messages, fontEntries)
+    const pdf = buildPdf(body.messages, fontEntries, body.standalone)
     if (pdf.byteLength > MAX_PDF_BYTES) {
       return Response.json({ message: "The generated PDF is too large. Try exporting a shorter conversation." }, { status: 413 })
     }
@@ -335,7 +336,7 @@ export async function POST(request: Request) {
       status: 200,
       headers: {
         "Content-Type": "application/pdf",
-        "Content-Disposition": 'attachment; filename="chatplus-conversation.pdf"',
+        "Content-Disposition": body.standalone ? 'attachment; filename="chatplus-document.pdf"' : 'attachment; filename="chatplus-conversation.pdf"',
         "Content-Length": String(pdf.byteLength),
         "Cache-Control": "private, no-store, max-age=0",
         "X-Content-Type-Options": "nosniff",
