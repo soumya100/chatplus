@@ -260,6 +260,25 @@ function runAudit() {
     );
   }
 
+  // Print actionable details at every severity without changing the gate policy.
+  // JSON encoding keeps registry-supplied strings on a single log line.
+  for (const advisory of advisories) {
+    const findings = Array.isArray(advisory.findings) ? advisory.findings : [];
+    const detail = {
+      id: advisory.id ?? null,
+      package: advisory.module_name ?? null,
+      severity: advisory.severity ?? null,
+      title: advisory.title ?? null,
+      installedVersions: [...new Set(findings.map(finding => finding.version).filter(Boolean))],
+      vulnerableVersions: advisory.vulnerable_versions ?? null,
+      patchedVersions: advisory.patched_versions ?? null,
+      paths: [...new Set(findingPaths(advisory))],
+      productionReachable: isReachableFromProductionDependencies(advisory),
+      url: advisory.url ?? null,
+    };
+    console.warn("DEPENDENCY ADVISORY: " + JSON.stringify(detail));
+  }
+
   const belowThresholdCounts = classified.reportedBelowThreshold.reduce((counts, advisory) => {
     const severity = String(advisory.severity || "unknown").toLowerCase();
     counts[severity] = (counts[severity] || 0) + 1;

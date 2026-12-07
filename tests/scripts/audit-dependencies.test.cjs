@@ -383,3 +383,30 @@ test("unknown topology blocks even when the module is registered as dev-only", (
   );
   assert.equal(result.stdout.includes("Dependency audit gate passed"), false);
 });
+
+test("audit reports actionable details for below-threshold advisories without changing the gate", () => {
+  const advisory = {
+    id: 123456,
+    module_name: "example-package",
+    severity: "moderate",
+    title: "Example advisory",
+    vulnerable_versions: "<2.0.0",
+    patched_versions: ">=2.0.0",
+    url: "https://github.com/advisories/GHSA-example",
+    findings: [{ version: "1.5.0", paths: ["next>example-package"] }],
+  };
+  const result = runAuditScript({ stdout: output([advisoryEvent(advisory), summaryEvent()]), status: 4 });
+  assert.equal(result.status, 0);
+  const prefix = "DEPENDENCY ADVISORY: ";
+  const line = result.stderr.split("\n").find(value => value.startsWith(prefix));
+  assert.ok(line);
+  const detail = JSON.parse(line.slice(prefix.length));
+  assert.equal(detail.package, "example-package");
+  assert.equal(detail.severity, "moderate");
+  assert.deepEqual(detail.installedVersions, ["1.5.0"]);
+  assert.equal(detail.vulnerableVersions, "<2.0.0");
+  assert.equal(detail.patchedVersions, ">=2.0.0");
+  assert.deepEqual(detail.paths, ["next>example-package"]);
+  assert.equal(detail.productionReachable, true);
+  assert.equal(detail.url, advisory.url);
+});
