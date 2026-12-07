@@ -83,7 +83,10 @@ export function parseArtifact(format: ArtifactFormat, response: string): AIArtif
 
 export function artifactContent(artifact: AIArtifact): string {
   if (artifact.markdown) return "# " + artifact.title + "\n\n" + artifact.markdown
-  const escape = (value: unknown) => String(value ?? "").replace(/\|/g, "\\|").replace(/\r?\n/g, " ")
+  const escape = (value: unknown) => String(value ?? "")
+    .replace(/\\/g, "\\\\")
+    .replace(/\|/g, "\\|")
+    .replace(/\r?\n/g, " ")
   return "# " + artifact.title + "\n\n" + (artifact.sheets || []).map(sheet => {
     const [headers, ...rows] = sheet.rows
     return "## " + sheet.name + "\n\n" + [
