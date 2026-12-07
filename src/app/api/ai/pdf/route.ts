@@ -147,7 +147,7 @@ async function loadDocumentFonts(texts: string[]) {
 }
 
 function markdownBlocks(value: string): PdfBlock[] {
-  const blocks: PdfBlock[] = standalone ? [] : []
+  const blocks: PdfBlock[] = []
   let inCode = false
   let codeLines: string[] = []
 
@@ -236,7 +236,7 @@ function readJpegDimensions(data: Buffer): { width: number; height: number; comp
 }
 
 function buildPdf(messages: ExportMessage[], fontEntries: Awaited<ReturnType<typeof loadDocumentFonts>>, standalone = false): Uint8Array {
-  const blocks: PdfBlock[] = [
+  const blocks: PdfBlock[] = standalone ? [] : [
     { type: "heading", text: "ChatPlus AI — Conversation export", level: 1 },
     { type: "paragraph", text: `Generated ${new Date().toISOString()}` },
     { type: "spacer", height: 12 },
