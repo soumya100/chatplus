@@ -34,7 +34,7 @@ test.describe('Module E: AI Assistant & Document Generation', () => {
     await page.getByRole('button', { name: /send message|submit/i }).first().click();
 
     // Verify response streams
-    await expect(page.getByTestId("ai-artifact").last()).toBeVisible({ timeout: 60_000 });
+    await expect(page.locator('[data-testid="ai-artifact"]').last()).toBeVisible({ timeout: 60_000 });
 
     const download = await downloadPromise;
     expect(download.suggestedFilename()).toMatch(/\.pdf$/i);
@@ -54,7 +54,7 @@ test.describe('Module E: AI Assistant & Document Generation', () => {
     await page.getByRole('button', { name: /send message|submit/i }).first().click();
 
     // Verify tabular response renders
-    await expect(page.getByTestId("ai-artifact").last()).toBeVisible({ timeout: 60_000 });
+    await expect(page.locator('[data-testid="ai-artifact"]').last()).toBeVisible({ timeout: 60_000 });
 
     const download = await downloadPromise;
     expect(download.suggestedFilename()).toMatch(/\.xlsx$/i);
