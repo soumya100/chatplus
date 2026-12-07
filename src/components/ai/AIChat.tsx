@@ -8,9 +8,11 @@ import Image from "next/image"
 import { Check, CheckCircle2, ChevronDown, Code2, Copy, Download, FileText, Globe2, Image as ImageIcon, Loader2, MoreHorizontal, Paperclip, Pencil, Send, Sparkles, StopCircle, ThumbsDown, ThumbsUp, Trash2, User, Wand2, X } from "lucide-react"
 import { AIAttachment, AI_ATTACHMENT_MAX_FILES, AI_ATTACHMENT_MAX_FILE_SIZE, AI_ATTACHMENT_MAX_TOTAL_SIZE, classifyAIAttachment, sanitizeAIFilename, uploadAIAttachment } from "@/lib/ai/attachments"
 import MarkdownMessage from "./MarkdownMessage"
+import { artifactContent, artifactFilename, artifactFormats, detectArtifactFormat, parseArtifact, type AIArtifact, type ArtifactFormat } from "@/lib/ai/artifacts"
+import { buildLocalArtifact } from "@/lib/ai/artifact-files"
 
 type SearchSource = { title: string; url: string; snippet: string; publishedDate?: string }
-type ChatMessage = { role: "user" | "assistant"; content: string; sources?: SearchSource[]; imageData?: string; imagePending?: boolean; imagePrompt?: string; attachments?: AIAttachment[]; createdAt?: string }
+type ChatMessage = { role: "user" | "assistant"; content: string; artifact?: AIArtifact; sources?: SearchSource[]; imageData?: string; imagePending?: boolean; imagePrompt?: string; attachments?: AIAttachment[]; createdAt?: string }
 type PendingAttachment = AIAttachment & { status: "uploading" | "uploaded" | "error"; progress: number; previewUrl?: string; sourceFile?: File; error?: string }
 type Model = "lightning" | "super"
 type AssistantMode = "general" | "coding"
@@ -24,6 +26,7 @@ export default function AIChat() {
   const [mode, setMode] = useState<AssistantMode>("coding")
   const [webSearch, setWebSearch] = useState(false)
   const [imageMode, setImageMode] = useState(false)
+  const [documentFormat, setDocumentFormat] = useState<ArtifactFormat | "">("")
   const [busy, setBusy] = useState(false)
   const [exporting, setExporting] = useState(false)
   const [error, setError] = useState("")
@@ -104,6 +107,7 @@ export default function AIChat() {
           messages: nextMessages.slice(-500).map(message => ({
             role: message.role,
             content: message.content,
+            ...(message.artifact ? { artifact: message.artifact } : {}),
             ...(message.createdAt ? { createdAt: message.createdAt } : {}),
             ...(message.attachments?.length ? { attachments: message.attachments } : {}),
             ...(message.sources?.length ? { sources: message.sources } : {}),
@@ -222,8 +226,10 @@ export default function AIChat() {
     baseMessages: ChatMessage[] = messages,
     uploadedAttachments: AIAttachment[] = [],
     clearComposer = true,
+    requestedFormat?: ArtifactFormat,
   ) {
     if (busy) return
+    const artifactFormat = requestedFormat || detectArtifactFormat(prompt)
     const createdAt = new Date().toISOString()
     const nextMessages: ChatMessage[] = [...baseMessages, {
       role: "user",
@@ -246,6 +252,7 @@ export default function AIChat() {
           model,
           mode,
           webSearch,
+          ...(artifactFormat ? { artifactFormat } : {}),
           summary: conversationSummary,
           messages: (() => {
             // Keep the latest turns verbatim while enforcing a shared character
@@ -286,21 +293,27 @@ export default function AIChat() {
       const decoder = new TextDecoder()
       let buffer = ""
       let answer = ""
+      let finished = false
+      let truncated = false
       let sources: SearchSource[] = []
       const processEvent = (eventText: string) => {
         for (const line of eventText.split("\n")) {
           if (!line.startsWith("data:")) continue
           const data = line.slice(5).trim()
-          if (!data || data === "[DONE]") continue
+          if (!data) continue
+          if (data === "[DONE]") { finished = true; continue }
           try {
             const chunk = JSON.parse(data)
             if (chunk.type === "sources" && Array.isArray(chunk.sources)) {
               sources = chunk.sources
-              setMessages([...nextMessages, { role: "assistant", content: answer, sources, createdAt }])
+              if (!artifactFormat) setMessages([...nextMessages, { role: "assistant", content: answer, sources, createdAt }])
               continue
             }
-            answer += chunk.choices?.[0]?.delta?.content || ""
-            setMessages([...nextMessages, { role: "assistant", content: answer, sources, createdAt }])
+            const choice = chunk.choices?.[0]
+            if (choice?.finish_reason === "stop") finished = true
+            else if (choice?.finish_reason) truncated = true
+            answer += choice?.delta?.content || ""
+            if (!artifactFormat) setMessages([...nextMessages, { role: "assistant", content: answer, sources, createdAt }])
           } catch {
             // Ignore keep-alives and non-JSON event lines.
           }
@@ -310,6 +323,7 @@ export default function AIChat() {
         const result = await reader.read()
         if (result.done) break
         buffer += decoder.decode(result.value, { stream: true })
+        buffer = buffer.replace(/\r\n/g, "\n")
         const events = buffer.split("\n\n")
         buffer = events.pop() || ""
         for (const eventText of events) processEvent(eventText)
@@ -318,24 +332,23 @@ export default function AIChat() {
       if (buffer.trim()) processEvent(buffer)
       if (!answer.trim()) throw new Error("The model returned an empty response. Please try again.")
 
-      const finalMessages: ChatMessage[] = [...nextMessages, { role: "assistant", content: answer, sources, createdAt: new Date().toISOString() }]
+      if (controller.signal.aborted) return
+      if (artifactFormat && (!finished || truncated)) throw new Error("The document response was interrupted or incomplete. Please retry.")
+      const artifact = artifactFormat ? parseArtifact(artifactFormat, answer) : undefined
+      const assistantMessage: ChatMessage = {
+        role: "assistant", content: artifact ? artifactContent(artifact) : answer, sources,
+        ...(artifact ? { artifact } : {}), createdAt: new Date().toISOString(),
+      }
+      if (assistantMessage.content.length > 40_000) throw new Error("The document is too large for this conversation. Ask for a smaller document.")
+      const finalMessages = [...nextMessages, assistantMessage]
       setMessages(finalMessages)
+      if (clearComposer) { clearAttachments(); setDocumentFormat("") }
+      if (artifact) {
+        // The document is rendered from validated data, not model-generated code.
+        // Preserve the card even if a browser blocks automatic download or rendering fails.
+        await downloadArtifact(assistantMessage, controller.signal)
+      }
       await persistConversation(finalMessages)
-      if (clearComposer) clearAttachments()
-
-      // Turn explicit PDF-generation requests into a real file download.
-      // The assistant response is rendered as the document body by the PDF
-      // export service; this is separate from exporting the whole conversation.
-      const requestsPdf = /\b(?:generate|create|make|export|download|convert|prepare)\b[\s\S]{0,100}\bpdf\b|\bpdf\b[\s\S]{0,80}\b(?:file|document|version|format)\b/i.test(prompt)
-      if (requestsPdf) {
-        await downloadAssistantPdf(finalMessages[finalMessages.length - 1])
-      }
-
-      // Automatically create a real XLSX file for explicit spreadsheet requests.
-      const requestsSpreadsheet = /\b(?:generate|create|make|build|export|download|prepare|convert)\b[\s\S]{0,120}\b(?:excel|xlsx|spreadsheet|workbook|csv)\b|\b(?:excel|xlsx|spreadsheet|workbook|csv)\b[\s\S]{0,100}\b(?:file|sheet|document|table|format)\b/i.test(prompt)
-      if (requestsSpreadsheet) {
-        await downloadAssistantExcel(finalMessages[finalMessages.length - 1])
-      }
     } catch (cause) {
       if (!controller.signal.aborted) {
         setMessages(baseMessages)
@@ -368,7 +381,7 @@ export default function AIChat() {
       await generateImage(prompt)
       return
     }
-    await sendMessage(prompt, messages, uploadedAttachments, true)
+    await sendMessage(prompt, messages, uploadedAttachments, true, documentFormat || undefined)
   }
 
   function handleScroll() {
@@ -409,6 +422,46 @@ export default function AIChat() {
       window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1200)
     } catch {
       setError("Unable to download this image. Use Open full size to save it from your browser.")
+    }
+  }
+
+  async function downloadArtifact(message: ChatMessage, signal?: AbortSignal) {
+    if (!message.artifact) return
+    setExporting(true)
+    setError("")
+    try {
+      const artifact = message.artifact
+      let blob: Blob
+      if (artifact.format === "pdf") {
+        const response = await fetch("/api/ai/pdf", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ standalone: true, messages: [{ role: "assistant", content: artifactContent(artifact), ...(message.sources?.length ? { sources: message.sources } : {}) }] }),
+          signal,
+        })
+        if (!response.ok) {
+          const payload = await response.json().catch(() => ({}))
+          throw new Error(payload.message || "Unable to render the PDF")
+        }
+        blob = await response.blob()
+        if (blob.type !== "application/pdf" || await blob.slice(0, 5).text() !== "%PDF-") throw new Error("The PDF renderer returned an invalid file")
+      } else {
+        blob = await buildLocalArtifact(artifact)
+      }
+      if (signal?.aborted) return
+      if (!blob.size) throw new Error("The document renderer returned an empty file")
+      const url = URL.createObjectURL(blob)
+      const anchor = document.createElement("a")
+      anchor.href = url
+      anchor.download = artifactFilename(artifact)
+      document.body.appendChild(anchor)
+      anchor.click()
+      anchor.remove()
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+    } catch (cause) {
+      if (!signal?.aborted) setError(cause instanceof Error ? cause.message + ". Use the document card to retry." : "Document generation failed. Use the document card to retry.")
+    } finally {
+      setExporting(false)
     }
   }
 
@@ -503,7 +556,7 @@ export default function AIChat() {
     const history = messages.slice(0, userIndex)
     setMessages(history)
     setFeedback({})
-    await sendMessage(userMessage.content, history, userMessage.attachments || [], true)
+    await sendMessage(userMessage.content, history, userMessage.attachments || [], true, messages[index].artifact?.format)
   }
 
   async function generateImage(prompt: string, appendUserMessage = true) {
@@ -706,7 +759,7 @@ export default function AIChat() {
                   {message.role === "assistant" && message.sources?.length ? <span className="rounded-full bg-indigo-500/10 px-2 py-0.5 text-[9px] font-semibold text-indigo-600 dark:text-indigo-300">Web sources</span> : null}
                 </div>
                 {message.content && (message.role === "assistant"
-                  ? <div aria-live="polite" className="w-full"><MarkdownMessage content={message.content}/><div className="mt-2 flex flex-wrap gap-2"><button type="button" onClick={() => void downloadAssistantPdf(message)} className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 px-2.5 py-1.5 text-[11px] font-semibold text-slate-600 transition hover:border-indigo-300 hover:text-indigo-600 dark:border-white/10 dark:text-slate-300 dark:hover:text-indigo-300"><FileText size={13}/> Download PDF</button><button type="button" onClick={() => void downloadAssistantExcel(message)} className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 px-2.5 py-1.5 text-[11px] font-semibold text-slate-600 transition hover:border-indigo-300 hover:text-indigo-600 dark:border-white/10 dark:text-slate-300 dark:hover:text-indigo-300"><Download size={13}/> Download Excel</button></div></div>
+                  ? message.artifact ? <div data-testid="ai-artifact" className="flex max-w-lg items-center gap-3 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm dark:border-white/10 dark:bg-zinc-900"><div className="rounded-xl bg-indigo-500/10 p-3 text-indigo-600 dark:text-indigo-300"><FileText size={24}/></div><div className="min-w-0 flex-1"><p className="break-words text-sm font-semibold text-slate-800 dark:text-white">{artifactFilename(message.artifact)}</p><p className="mt-1 text-xs text-slate-500 dark:text-slate-400">{message.artifact.format.toUpperCase()} document · generated from validated content</p></div><button type="button" disabled={busy || exporting} onClick={() => void downloadArtifact(message)} aria-label={"Download " + artifactFilename(message.artifact)} className="shrink-0 rounded-lg bg-indigo-600 px-3 py-2 text-xs font-semibold text-white disabled:opacity-50"><Download size={15} className="inline"/> Download</button></div> : <div aria-live="polite" className="w-full"><MarkdownMessage content={message.content}/><div className="mt-2 flex flex-wrap gap-2"><button type="button" onClick={() => void downloadAssistantPdf(message)} className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 px-2.5 py-1.5 text-[11px] font-semibold text-slate-600 transition hover:border-indigo-300 hover:text-indigo-600 dark:border-white/10 dark:text-slate-300 dark:hover:text-indigo-300"><FileText size={13}/> Download PDF</button><button type="button" onClick={() => void downloadAssistantExcel(message)} className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 px-2.5 py-1.5 text-[11px] font-semibold text-slate-600 transition hover:border-indigo-300 hover:text-indigo-600 dark:border-white/10 dark:text-slate-300 dark:hover:text-indigo-300"><Download size={13}/> Download Excel</button></div></div>
                   : <div className="max-w-full whitespace-pre-wrap break-words rounded-2xl rounded-tr-md border border-indigo-300/20 bg-gradient-to-br from-indigo-600 to-violet-600 px-4 py-3 text-sm leading-6 text-white shadow-lg shadow-indigo-600/10">{message.content}</div>)}
                 {!message.content && busy && index === messages.length - 1 && message.role === "assistant" && <div role="status" aria-label="ChatPlus is thinking" className="inline-flex items-center gap-2 rounded-xl bg-slate-100 px-3 py-2 text-xs text-slate-500 dark:bg-zinc-800 dark:text-slate-300"><span className="flex gap-1"><i className="h-1.5 w-1.5 animate-bounce rounded-full bg-indigo-500"/><i className="h-1.5 w-1.5 animate-bounce rounded-full bg-indigo-500 [animation-delay:120ms]"/><i className="h-1.5 w-1.5 animate-bounce rounded-full bg-indigo-500 [animation-delay:240ms]"/></span> Thinking…</div>}
                 {message.attachments?.length ? <div className={"flex w-full flex-wrap gap-2 " + (message.role === "user" ? "justify-end" : "")}>
@@ -806,8 +859,9 @@ export default function AIChat() {
                     </Menu.Items>
                   </Transition>
                 </Menu>
+                <select aria-label="Document output format" value={documentFormat} onChange={event => { setDocumentFormat(event.target.value as ArtifactFormat | ""); if (event.target.value) setImageMode(false) }} disabled={busy || imageMode} className="rounded-lg border border-slate-200 bg-white px-2 py-2 text-[11px] font-semibold text-slate-700 dark:border-white/10 dark:bg-zinc-800 dark:text-slate-200"><option value="">Auto document format</option>{artifactFormats.map(format => <option key={format} value={format}>{format.toUpperCase()}</option>)}</select>
                 <button type="button" onClick={() => { setWebSearch(value => !value); if (!webSearch) setImageMode(false) }} disabled={busy || imageMode} aria-pressed={webSearch} className={"inline-flex items-center gap-1.5 rounded-lg px-2.5 py-2 text-[11px] font-semibold transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 " + (webSearch ? "bg-indigo-500/10 text-indigo-600 dark:text-indigo-300" : "text-slate-500 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-white/10")}><Globe2 size={14}/> Web search</button>
-                <button type="button" onClick={() => { setImageMode(value => !value); if (!imageMode) setWebSearch(false) }} disabled={busy} aria-pressed={imageMode} className={"inline-flex items-center gap-1.5 rounded-lg px-2.5 py-2 text-[11px] font-semibold transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 " + (imageMode ? "bg-fuchsia-500/10 text-fuchsia-600 dark:text-fuchsia-300" : "text-slate-500 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-white/10")}><Wand2 size={14}/> Create image</button>
+                <button type="button" onClick={() => { setImageMode(value => !value); if (!imageMode) { setWebSearch(false); setDocumentFormat("") } }} disabled={busy} aria-pressed={imageMode} className={"inline-flex items-center gap-1.5 rounded-lg px-2.5 py-2 text-[11px] font-semibold transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 " + (imageMode ? "bg-fuchsia-500/10 text-fuchsia-600 dark:text-fuchsia-300" : "text-slate-500 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-white/10")}><Wand2 size={14}/> Create image</button>
               </div>
               <div className="flex items-center gap-2">
                 <span className="hidden text-[10px] text-slate-400 sm:inline">Enter to send · Shift + Enter for newline</span>
