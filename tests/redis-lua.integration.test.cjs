@@ -877,6 +877,9 @@ test("E2EE key distribution enforces mutual friendship, active signed identity, 
   assert.equal((await call("claim","claim1"))[0],"-1");
   assert.deepEqual(JSON.parse((await call("claim","exhausted"))[1]),{});
   assert.equal(await redis(["HLEN","claimed:bob"]),"2");
+  await redis(["SET","refill:bob",JSON.stringify({one_time_keys:{"signed_curve25519:c":{key:"new-prekey"}}})]);
+  const replenished=(await evalLua(script,[...baseKeys,"nonce:refill","bundle:bob","claimed:bob","refill:bob"],[...args,"claim",target.deviceId])).split("\n");
+  assert.deepEqual(JSON.parse(replenished[1]),{[target.deviceId]:{"signed_curve25519:c":{key:"new-prekey"}}});
   await redis(["HSET",baseKeys[3],target.deviceId,JSON.stringify({...target,revokedAt:Date.now()})]);
   assert.deepEqual(JSON.parse((await call("query","revoked-target"))[1]),{});
   await redis(["HSET",baseKeys[2],sender.deviceId,JSON.stringify({...sender,revokedAt:Date.now()})]);
@@ -897,4 +900,35 @@ test("E2EE initial upload retries never count already claimed prekeys as availab
   assert.equal(await evalLua(script,[account,registry,key,consumed],args),"2");
   await redis(["HSET",consumed,"b","1"]);
   assert.equal(await evalLua(script,[account,registry,key,consumed],args),"1");
+});
+
+
+test("E2EE replenishment preserves initial keys, rejects identity reuse, counts only unclaimed keys and enforces revocation", { skip: !enabled }, async () => {
+  await redis(["FLUSHDB"]);
+  const script = lua("src/lib/e2ee/prekey-store.ts", "replenishKeysAtomic");
+  const keys=["user:fixture","registry:fixture","bundle:fixture","claimed:fixture","refill:fixture"];
+  const device={deviceId:"fixture-device",ed25519:"signing",curve25519:"exchange",revokedAt:null};
+  const initial={one_time_keys:{a:{key:"a"}},fallback_keys:{f:{key:"fallback"}}};
+  await redis(["SET",keys[0],JSON.stringify({id:"fixture",auth:{sessionVersion:2}})]);
+  await redis(["HSET",keys[1],device.deviceId,JSON.stringify(device)]);
+  const base=["fixture","2",device.deviceId];
+  const count=()=>evalLua(script,keys,[...base,"count"]);
+  const refill=(upload)=>evalLua(script,keys,[...base,"refill",device.ed25519,device.curve25519,JSON.stringify(upload)]);
+  assert.equal(await count(),"-3");
+  await redis(["SET",keys[2],JSON.stringify(initial)]);
+  assert.equal(await count(),"2");
+  await redis(["HSET",keys[3],"a","1"]);
+  assert.equal(await count(),"1");
+  const next={one_time_keys:{b:{key:"b"},c:{key:"c"}}};
+  assert.deepEqual(await Promise.all([refill(next),refill(next)]),["3","3"]);
+  assert.equal(await redis(["GET",keys[2]]),JSON.stringify(initial));
+  assert.equal(await refill({one_time_keys:{b:{key:"changed"}}}),"-1");
+  assert.equal(await refill({one_time_keys:{d:{key:"a"}}}),"-1");
+  assert.equal(await refill({one_time_keys:{d:{key:"fallback"}}}),"-1");
+  await redis(["HSET",keys[3],"b","1"]);
+  assert.equal(await refill(next),"2");
+  assert.equal(await count(),"2");
+  await redis(["HSET",keys[1],device.deviceId,JSON.stringify({...device,revokedAt:Date.now()})]);
+  assert.equal(await refill({one_time_keys:{d:{key:"d"}}}),"0");
+  assert.equal(await count(),"0");
 });

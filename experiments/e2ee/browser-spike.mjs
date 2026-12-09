@@ -195,6 +195,23 @@ async function scenario(name, engine, options = {}) {
       altered.one_time_keys[first].key = Buffer.alloc(32, 11).toString("base64").replace(/=+$/, "");
       assert.equal(prekeyPolicy.verifyInitialKeyUpload(altered, {...identity, revokedAt:null}, actor.user), false);
     }
+    // Exercise the real SDK replenishment request after simulated low inventory.
+    const refill = await a.evaluate(async () => {
+      const { sdk, machine } = globalThis.fixture;
+      await machine.receiveSyncChanges("[]", new sdk.DeviceLists(), new Map([["signed_curve25519", 0]]));
+      const pending = (await machine.outgoingRequests()).find(req => req instanceof sdk.KeysUploadRequest);
+      if (!pending) throw new Error("SDK did not generate replacement prekeys");
+      return JSON.parse(pending.body);
+    });
+    assert.ok(!refill.device_keys, "replenishment must not replace device identity");
+    const parsedRefill = prekeyPolicy.refillUploadSchema.parse(refill);
+    assert.equal(prekeyPolicy.verifyRefillUpload(parsedRefill, {...aIdentity,revokedAt:null}, alice.user), true);
+    assert.ok(Object.keys(parsedRefill.one_time_keys || {}).length > 0);
+    for (const keyId of Object.keys(parsedRefill.one_time_keys || {})) assert.ok(!Object.hasOwn(aBundle.one_time_keys,keyId));
+    const changedRefill = structuredClone(parsedRefill);
+    const firstNewId = Object.keys(changedRefill.one_time_keys)[0];
+    changedRefill.one_time_keys[firstNewId].key = Buffer.alloc(32,19).toString("base64").replace(/=+$/,"");
+    assert.equal(prekeyPolicy.verifyRefillUpload(changedRefill,{...aIdentity,revokedAt:null},alice.user),false);
     await learn(a, bob, bBundle);
     await learn(b, alice, aBundle);
     assert.equal(await comparePeerIdentity(a, bob, { ...bIdentity, ed25519: aIdentity.ed25519 }), false, "mismatched independently obtained key must not be trusted");

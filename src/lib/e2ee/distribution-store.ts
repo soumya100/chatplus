@@ -48,11 +48,20 @@ for i = 8, #ARGV do
         if ARGV[7] == "query" then output[id] = signed
         else
           local ids = {}
-          for keyId, _ in pairs(bundle.one_time_keys or {}) do table.insert(ids, keyId) end
+          local pool = bundle.one_time_keys or {}
+          if KEYS[#ARGV + 2] then
+            local refillRaw = redis.call("GET", KEYS[#ARGV + 2])
+            if refillRaw then
+              for keyId, key in pairs(cjson.decode(refillRaw).one_time_keys or {}) do
+                if not pool[keyId] then pool[keyId] = key end
+              end
+            end
+          end
+          for keyId, _ in pairs(pool) do table.insert(ids, keyId) end
           table.sort(ids)
           for _, keyId in ipairs(ids) do
             if redis.call("HSETNX", KEYS[#ARGV + 1], keyId, "1") == 1 then
-              output[id] = {[keyId] = bundle.one_time_keys[keyId]}
+              output[id] = {[keyId] = pool[keyId]}
               break
             end
           end
@@ -74,7 +83,7 @@ export async function distributeKeys(actor: string, authVersion: number, origin:
     "user:" + actor + ":friends", "user:" + target + ":friends",
     "e2ee:distribution-nonce:" + digest(JSON.stringify([actor, own.deviceId, request.nonce])),
     ...ids.map(id => bundleKey(target, id))]
-  if (request.action === "claim") keys.push(consumedKey(target, request.targetDeviceId))
+  if (request.action === "claim") keys.push(consumedKey(target, request.targetDeviceId), "e2ee:refill-keys:" + digest(JSON.stringify([target, request.targetDeviceId])))
   const [status, raw] = await db.eval(distributeKeysAtomic, keys,
     [actor, target, String(authVersion), own.deviceId, own.ed25519, own.curve25519, request.action, ...ids]) as [number | string, unknown]
   const payload = typeof raw === "string" ? JSON.parse(raw) : raw

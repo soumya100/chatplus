@@ -66,3 +66,41 @@ export function verifyInitialKeyUpload(bundle: InitialKeyUpload, identity: Regis
   } catch { return false }
 }
 export function canonicalInitialKeyUpload(bundle: InitialKeyUpload) { return canonical(bundle) }
+
+
+// Replenishment contains only signed public keys; the original device bundle
+// is immutable. Fallback keys may be retained for SDK acknowledgement, but
+// are never returned by the key-distribution endpoint.
+export const refillUploadSchema = z.object({
+  one_time_keys: z.record(keyId, oneTimeKey).optional(),
+  fallback_keys: z.record(keyId, fallbackKey).optional(),
+}).strict().refine(bundle => {
+  const count = Object.keys(bundle.one_time_keys || {}).length
+  const fallbackCount = Object.keys(bundle.fallback_keys || {}).length
+  return count + fallbackCount > 0 && count <= 100 && fallbackCount <= 1
+}, "Invalid replenishment count")
+export const refillRequestSchema = z.object({
+  deviceId: z.string().regex(/^[A-Za-z0-9_-]{8,64}$/),
+  upload: refillUploadSchema,
+}).strict()
+export type RefillUpload = z.infer<typeof refillUploadSchema>
+
+export function verifyRefillUpload(bundle: RefillUpload, identity: RegistryIdentity, matrixUser: string): boolean {
+  try {
+    if (identity.revokedAt !== null) return false
+    const signingId = "ed25519:" + identity.deviceId
+    const pub = createPublicKey({ key: { kty: "OKP", crv: "Ed25519", x: Buffer.from(identity.ed25519, "base64").toString("base64url") }, format: "jwk" })
+    const oneTime = bundle.one_time_keys || {}
+    const fallback = bundle.fallback_keys || {}
+    const keys = [...Object.values(oneTime), ...Object.values(fallback)]
+    if (!keys.length || Object.keys(fallback).some(id => Object.hasOwn(oneTime, id)) ||
+        new Set(keys.map(k => k.key)).size !== keys.length || keys.some(k => k.key === identity.curve25519)) return false
+    return keys.every(value => {
+      const { signatures: sigs, ...payload } = value
+      const signer = sigs[matrixUser]
+      return Object.keys(sigs).length === 1 && Boolean(signer) && Object.keys(signer).length === 1 && Boolean(signer[signingId]) &&
+        verify(null, Buffer.from(canonical(payload), "utf8"), pub, Buffer.from(signer[signingId], "base64"))
+    })
+  } catch { return false }
+}
+export function canonicalRefillUpload(bundle: RefillUpload) { return canonical(bundle) }

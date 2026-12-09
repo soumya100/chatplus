@@ -193,7 +193,7 @@ export async function publishBrowserInitialKeys(accountId: string) {
     const data = await response.json()
     if (!response.ok) throw new Error(data.message || "Unable to publish initial keys.")
     const remaining = data.one_time_key_counts?.signed_curve25519
-    if (data.encryptionActive !== false || !Number.isInteger(remaining) || remaining < 0 || remaining > Object.keys(bundle.one_time_keys).length) throw new Error("Unexpected key publication response.")
+    if (data.encryptionActive !== false || !Number.isInteger(remaining) || remaining < 0 || remaining > 100) throw new Error("Unexpected key publication response.")
     await machine.markRequestAsSent(pending.id, pending.type, JSON.stringify({ one_time_key_counts: data.one_time_key_counts }))
     return "Initial public keys published. Message encryption remains inactive."
   })
@@ -281,6 +281,39 @@ export async function preparePeerSessions(accountId: string, target: string) {
     // missing sessions rather than reporting success on HTTP 200 alone.
     if (await machine.getMissingSessions([new sdk.UserId(peer.user)])) throw new Error("SDK still requires peer sessions. No messages were sent.")
     return "Peer session preparation completed. Message encryption remains inactive."
+  })
+  if (result === null) throw new Error("Register this browser first.")
+  return result
+}
+
+
+// Foreground maintenance only, after explicit initial publication. Use the
+// server's current inventory to drive the SDK, not hand-generated prekeys.
+// The per-account Web Lock in withRegisteredBrowser serializes tabs.
+export async function replenishBrowserKeys(accountId: string): Promise<string> {
+  const result = await withRegisteredBrowser(accountId, async (_scope, identity, _devices, machine) => {
+    const sdk = await import("@matrix-org/matrix-sdk-crypto-wasm")
+    const status = await fetch("/api/e2ee/keys?deviceId=" + encodeURIComponent(identity.deviceId), { cache: "no-store", credentials: "same-origin" })
+    const data = await status.json()
+    if (!status.ok) throw new Error(data.message || "Unable to check public key inventory.")
+    if (data.encryptionActive !== false || typeof data.published !== "boolean") throw new Error("Unexpected public key status.")
+    if (!data.published) return "Publish initial public keys first."
+    const count = data.one_time_key_counts?.signed_curve25519
+    if (!Number.isInteger(count) || count < 0 || count > 100) throw new Error("Invalid public key inventory.")
+    await machine.receiveSyncChanges("[]", new sdk.DeviceLists(), new Map([["signed_curve25519", count]]))
+    const pending = (await machine.outgoingRequests()).find(req => req instanceof sdk.KeysUploadRequest)
+    if (!pending) return "Public key inventory is up to date (" + count + " available)."
+    if (!(pending instanceof sdk.KeysUploadRequest) || !pending.id) throw new Error("Invalid SDK upload request.")
+    const upload = JSON.parse(pending.body)
+    if (upload.device_keys) return "Retry initial publication before replenishing."
+    if (!Object.keys(upload.one_time_keys || {}).length && !Object.keys(upload.fallback_keys || {}).length) throw new Error("Empty SDK upload.")
+    const response = await fetch("/api/e2ee/keys", { method: "POST", credentials: "same-origin", cache: "no-store", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ deviceId: identity.deviceId, upload }) })
+    const reply = await response.json()
+    if (!response.ok) throw new Error(reply.message || "Public key replenishment failed.")
+    const remaining = reply.one_time_key_counts?.signed_curve25519
+    if (reply.encryptionActive !== false || !Number.isInteger(remaining) || remaining < 0 || remaining > 100) throw new Error("Invalid replenishment acknowledgement.")
+    await machine.markRequestAsSent(pending.id, pending.type, JSON.stringify({ one_time_key_counts: reply.one_time_key_counts }))
+    return "Public key inventory refreshed (" + remaining + " available)."
   })
   if (result === null) throw new Error("Register this browser first.")
   return result
