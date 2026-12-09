@@ -11,6 +11,9 @@ declare module '@playwright/test' {
     setViewportSize(size: { width: number; height: number }): Promise<void>;
     evaluate<T = any>(pageFunction: any, ...args: any[]): Promise<T>;
     waitForEvent(event: string, options?: any): Promise<any>;
+    on(event: "download", listener: () => void): Page;
+    off(event: "download", listener: () => void): Page;
+    route(url: string, handler: (route: { request(): { postDataJSON(): any }; fulfill(options: { status: number; contentType: string; body: string }): Promise<void> }) => Promise<void>): Promise<void>;
     reload(options?: any): Promise<any>;
     keyboard: {
       press(key: string): Promise<void>;
