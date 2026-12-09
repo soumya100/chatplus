@@ -21,45 +21,68 @@ test.describe('Module E: AI Assistant & Document Generation', () => {
     await expect(composer).toBeVisible();
   });
 
-  test('TC-AI-004: PDF document request automatically initiates real PDF download', async ({ page }) => {
-    await page.goto('/dashboard/ai', { waitUntil: 'networkidle' });
+  for (const format of ['pdf', 'xlsx'] as const) {
+    test('TC-AI-004/005: ' + format.toUpperCase() + ' downloads only after explicit click', async ({ page }) => {
+      await page.goto('/dashboard/ai', { waitUntil: 'domcontentloaded' });
+      // Deterministic AI content; the actual application file renderer still runs.
+      const content = format === 'pdf'
+        ? { title: 'Manual PDF regression', markdown: '## Overview\nQuarterly performance goals.' }
+        : { title: 'Manual XLSX regression', sheets: [{ name: 'Expenses', rows: [['Item', 'Cost'], ['Tea', 12]] }] };
+      await page.route('**/api/ai/chat', async route => {
+        const body = route.request().postDataJSON();
+        expect(body.artifactFormat).toBe(format);
+        await route.fulfill({
+          status: 200,
+          contentType: 'text/event-stream',
+          body: 'data: ' + JSON.stringify({ choices: [{ delta: { content: JSON.stringify(content) }, finish_reason: 'stop' }] }) + '\n\ndata: [DONE]\n\n',
+        });
+      });
+      let downloads = 0;
+      const recordDownload = () => { downloads++; };
+      page.on('download', recordDownload);
+      try {
+        const composer = page.getByPlaceholder(/ask ai anything|message chatplus ai/i);
+        await composer.fill(format === 'pdf' ? 'Generate a PDF report' : 'Create an Excel workbook');
+        const card = page.locator('[data-testid="ai-artifact"]').filter({ hasText: format === 'pdf' ? 'Manual-PDF-regression.pdf' : 'Manual-XLSX-regression.xlsx' }).last();
+        await page.getByRole('button', { name: /send message|submit/i }).click();
+        await expect(card).toBeVisible();
+        const button = card.getByRole('button', { name: /^download /i });
+        await expect(button).toBeEnabled();
+        // Catch both downloads during generation and delayed browser downloads.
+        expect(downloads).toBe(0);
+        await expect(page.waitForEvent('download', { timeout: 750 })).rejects.toThrow(/timeout/i);
+        expect(downloads).toBe(0);
 
-    const composer = page.getByPlaceholder(/ask ai anything|message chatplus ai/i);
-    await composer.fill('Please generate a structured PDF document summarizing quarterly performance goals.');
+        const [download] = await Promise.all([page.waitForEvent('download', { timeout: 20_000 }), button.click()]);
+        expect(download.suggestedFilename()).toMatch(format === 'pdf' ? /\.pdf$/i : /\.xlsx$/i);
+        const file = await download.path();
+        expect(file).toBeTruthy();
+        expect(fs.readFileSync(file!).subarray(0, format === 'pdf' ? 5 : 2).toString()).toBe(format === 'pdf' ? '%PDF-' : 'PK');
+        expect(downloads).toBe(1);
+      } finally {
+        page.off('download', recordDownload);
+      }
+    });
+  }
 
-    // Listen for browser download event
-    const downloadPromise = page.waitForEvent('download', { timeout: 60_000 });
-
-    // Click submit
-    await page.getByRole('button', { name: /send message|submit/i }).first().click();
-
-    // Verify response streams
-    await expect(page.locator('[data-testid="ai-artifact"]').last()).toBeVisible({ timeout: 60_000 });
-
-    const download = await downloadPromise;
-    expect(download.suggestedFilename()).toMatch(/\.pdf$/i);
-    const file = await download.path();
-    expect(fs.readFileSync(file!).subarray(0, 5).toString()).toBe("%PDF-");
-  });
-
-  test('TC-AI-005: Spreadsheet request automatically initiates real XLSX download', async ({ page }) => {
-    await page.goto('/dashboard/ai', { waitUntil: 'networkidle' });
-
-    const composer = page.getByPlaceholder(/ask ai anything|message chatplus ai/i);
-    await composer.fill('Create an Excel spreadsheet of 3 monthly expenses with columns Item, Cost, Category.');
-
-    // Listen for spreadsheet download
-    const downloadPromise = page.waitForEvent('download', { timeout: 60_000 });
-
-    await page.getByRole('button', { name: /send message|submit/i }).first().click();
-
-    // Verify tabular response renders
-    await expect(page.locator('[data-testid="ai-artifact"]').last()).toBeVisible({ timeout: 60_000 });
-
-    const download = await downloadPromise;
-    expect(download.suggestedFilename()).toMatch(/\.xlsx$/i);
-    const file = await download.path();
-    expect(fs.readFileSync(file!).subarray(0, 2).toString()).toBe("PK");
+  test('TC-AI-007: Document format menu supports selection and keyboard dismissal on mobile', async ({ page }) => {
+    await page.setViewportSize({ width: 360, height: 780 });
+    await page.goto('/dashboard/ai', { waitUntil: 'domcontentloaded' });
+    const trigger = page.getByRole('button', { name: /document output format/i });
+    await trigger.click();
+    const list = page.getByRole('listbox', { name: /document formats/i });
+    await expect(list).toBeVisible();
+    await expect(list.getByRole('option')).toHaveCount(7);
+    await list.getByRole('option', { name: /excel workbook/i }).click();
+    await expect(trigger).toContainText('Excel');
+    await expect(list).toBeHidden();
+    await trigger.click();
+    await expect(list.getByRole('option', { name: /excel workbook/i })).toHaveAttribute('aria-selected', 'true');
+    await page.keyboard.press('Escape');
+    await expect(list).toBeHidden();
+    await trigger.click();
+    await list.getByRole('option', { name: /auto detect/i }).click();
+    await expect(trigger).toContainText('Documents');
   });
 
   test('TC-AI-006: Manual conversation PDF export downloads valid file', async ({ page }) => {
