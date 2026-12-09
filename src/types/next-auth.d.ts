@@ -22,6 +22,7 @@ declare module "next-auth" {
       id: UserId
       isSuperAdmin: boolean
       mfaPending?: boolean
+      authVersion?: number
       authenticatedAt?: number
     }
   }

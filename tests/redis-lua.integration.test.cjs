@@ -803,3 +803,29 @@ test("Redis passkeys: atomic challenge consumption rejects concurrent reuse", { 
   assert.equal(values.filter(value => value === challenge).length, 1);
   assert.equal(await redis(["EXISTS", key]), "0");
 });
+
+
+test("E2EE device registry atomically consumes proof challenges, rejects duplicates and stale sessions, and retains revocation", { skip: !enabled }, async () => {
+  await redis(["FLUSHDB"]);
+  const register = lua("src/lib/e2ee/device-store.ts", "registerDeviceAtomic");
+  const revoke = lua("src/lib/e2ee/device-store.ts", "revokeDeviceAtomic");
+  const account = "user:fixture", registry = "e2ee:devices:fixture", challengeKey = "e2ee:challenge:fixture";
+  const now = Date.now(), origin = "https://fixture.example";
+  const device = { deviceId: "fixture-device", name: "Fixture", ed25519: "public-signing", curve25519: "public-exchange" };
+  const challenge = { userId: "fixture", authVersion: 2, origin, challengeId: "fixture-challenge", expiresAt: now + 120000, device };
+  const record = { ...device, createdAt: now, revokedAt: null, trust: "unverified" };
+  const args = ["fixture", "2", challenge.challengeId, origin, String(now), JSON.stringify(record), "64", "10"];
+  await redis(["SET", account, JSON.stringify({ id: "fixture", auth: { sessionVersion: 3 } })]);
+  await redis(["SET", challengeKey, JSON.stringify(challenge)]);
+  assert.equal(await evalLua(register, [challengeKey, registry, account], args), "0");
+  await redis(["SET", account, JSON.stringify({ id: "fixture", auth: { sessionVersion: 2 } })]);
+  const results = await Promise.all([evalLua(register, [challengeKey, registry, account], args), evalLua(register, [challengeKey, registry, account], args)]);
+  assert.deepEqual(results.sort(), ["0", "1"]);
+  assert.equal(await redis(["EXISTS", challengeKey]), "0");
+  assert.equal(await evalLua(revoke, [registry, account], ["other", "2", device.deviceId, String(now)]), "0");
+  assert.equal(await evalLua(revoke, [registry, account], ["fixture", "2", device.deviceId, String(now)]), "1");
+  assert.equal(JSON.parse(await redis(["HGET", registry, device.deviceId])).revokedAt, now);
+  await redis(["SET", challengeKey, JSON.stringify(challenge)]);
+  assert.equal(await evalLua(register, [challengeKey, registry, account], args), "-1");
+  assert.equal(JSON.parse(await redis(["HGET", registry, device.deviceId])).revokedAt, now);
+});
