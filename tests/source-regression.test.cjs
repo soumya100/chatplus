@@ -741,3 +741,26 @@ test("consolidated email OTP login uses the same MFA gate as password login", ()
   assert.match(auth, /verifyUserSecondFactor/);
   assert.doesNotMatch(auth, /id:\s*"email-otp"/);
 });
+
+
+test("mobile navigation exposes AI Assistant above chats with active state and drawer dismissal", () => {
+  const mobile = read("src/common/MobileChatLayout/index.tsx");
+  const desktop = read("src/components/dashboardLayout/DashBoardLayout.tsx");
+  const layout = read("src/components/dashboardLayout/index.tsx");
+  const e2e = read("e2e/navigation.spec.ts");
+  const link = mobile.match(/<Link\s+href="\/dashboard\/ai"[\s\S]*?<\/Link>/)?.[0];
+  assert.ok(link, "mobile drawer must include an AI route");
+  assert.match(link, /AI Assistant/);
+  assert.match(link, /<Sparkles\b/);
+  assert.match(link, /aria-current=\{isAIActive \? 'page' : undefined\}/);
+  assert.match(link, /onClick=\{\(\) => setOpen\(false\)\}/);
+  assert.match(link, /min-h-\[44px\]/);
+  assert.match(link, /dark:text-/);
+  assert.match(mobile, /pathname === '\/dashboard\/ai' \|\| pathname\.startsWith\('\/dashboard\/ai\/'\)/);
+  assert.ok(mobile.indexOf(link) < mobile.indexOf("<ChatList"), "AI Assistant must not be pushed below a long chat list");
+  assert.match(desktop, /href='\/dashboard\/ai'/);
+  assert.match(layout, /className="md:hidden"/);
+  assert.match(e2e, /for \(const width of \[360, 393\]\)/);
+  assert.match(e2e, /await aiLink\.click\(\)/);
+  assert.match(e2e, /await expect\(drawer\)\.toBeHidden\(\)/);
+});
