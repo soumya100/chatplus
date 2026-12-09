@@ -98,7 +98,7 @@ export default function EncryptionDeviceSettings() {
           <p className="text-xs text-slate-500 dark:text-zinc-400">Clearing browser data can permanently lose these keys. Recovery and encrypted messaging are not active.</p>
         </form>
         {localIdentity && <details className="space-y-3 rounded-xl border border-slate-200 p-3 dark:border-zinc-700">
-          <summary className="cursor-pointer text-sm font-medium">This browser's public identity</summary>
+          <summary className="cursor-pointer text-sm font-medium">This browser&apos;s public identity</summary>
           <p className="text-xs text-slate-500 dark:text-zinc-400">For manual inspection only. This QR is not a verified device-linking or trust protocol. It contains public identity keys only.</p>
           <div className="w-fit rounded-xl bg-white p-3"><QRCodeSVG value={JSON.stringify(["chatplus-public-device-v1", localIdentity.deviceId, localIdentity.ed25519, localIdentity.curve25519])} size={176} level="M" title="Public encryption device identity, not a trust verification code"/></div>
           <p className="break-all font-mono text-xs">Ed25519: {localIdentity.ed25519}</p>
