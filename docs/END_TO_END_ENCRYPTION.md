@@ -1,0 +1,72 @@
+# ChatPlus end-to-end encryption — architecture and release gates
+
+Status: proposed architecture; no E2EE is active. This document does not claim that existing messages, groups, attachments, or AI conversations are end-to-end encrypted.
+
+## Scope and threat model
+
+Protect message contents against disclosure from Redis/backup access, Pusher delivery, blob storage, server logs, administrators and a delivery service that lacks endpoint keys. Preserve authenticated membership and authorization. The server still observes account identifiers, device routing, membership, timing, approximate message sizes and delivery metadata. E2EE cannot protect against a compromised endpoint, malicious recipient, screenshot, or malicious JavaScript served to the browser. Strengthen CSP, dependency integrity and deployment access accordingly. Login MFA/passkeys authenticate accounts; they are not chat encryption keys.
+
+## Existing data paths (staging base 0bb91efbf2fe01bb44f6694f208956fa7491a631)
+
+- `src/app/api/message/send/route.ts`: accepts text/media/replyTo, persists JSON and an outbox in Redis, broadcasts message through Pusher and sends user-channel notifications. Fingerprints currently incorporate plaintext.
+- `src/lib/validations/message.ts`: message contract includes text, media URL, names, replies and feature content.
+- `src/app/api/message/history/route.ts`: returns plaintext records and retries stored outbox events.
+- `src/app/api/message/search/route.ts`: performs plaintext server-side search.
+- `src/app/api/message/edit/route.ts` and `src/components/Chat/Messages.tsx`: edits, rendering, reply previews, forwarded content and history must be updated.
+- `src/components/Chat/ChatInput.tsx`: uploads attachments and sends direct and group content, including voice/video paths.
+- `src/components/Chat/index.tsx` and `src/lib/offline-message-queue.ts`: queue plaintext payloads and replay them from IndexedDB.
+- `src/components/dashboardLayout/ChatList.tsx` and dashboard page: recent messages and browser notifications expose plaintext.
+- `src/lib/community-attachment.ts`: AES-GCM using a server-held environment key, which is encryption at rest, not E2EE.
+- Group/community features, pinned messages, reports, media cleanup, cross-device sync and administrator access also require review.
+
+## Protocol selection gate
+
+Do not build a proprietary ECDH/AES protocol, reuse login secrets, use a single global chat key or store private keys in Redis. Evaluate a maintained, reviewed browser-compatible protocol implementation.
+
+Preferred spike: Matrix Rust crypto WASM (OlmMachine) using the official browser bindings, or the full matrix-js-sdk with a dedicated Matrix homeserver if that architecture is approved. The low-level state machine is not a drop-in encrypt/decrypt function: integrate its key query/upload/claim, to-device delivery, sync, cross-signing, verification, device revocation and persistence contracts. Compare security guarantees and group-session rotation with MLS (RFC 9420/RFC 9750); MLS needs an authentication service and delivery integration, not only a crypto library. Do not assume a native Node Signal addon works in a browser. Choose and pin a library only after a browser compatibility, license, maintenance, security advisory and threat-model review. Do not add a new external service without approval.
+
+References:
+- https://github.com/matrix-org/matrix-sdk-crypto-wasm
+- https://matrix-org.github.io/matrix-js-sdk/
+- https://www.rfc-editor.org/rfc/rfc9420.html
+- https://www.rfc-editor.org/rfc/rfc9750.html
+- https://github.com/signalapp/libsignal
+
+## Rollout milestones
+
+### 1. Browser protocol spike (blocking)
+Use a disposable test environment; test two distinct browser devices, asynchronous first contact, authenticated device discovery, duplicate and out-of-order delivery, restart and key persistence. Select the protocol and exact dependency versions after demonstrating Chromium/Firefox/WebKit plus Android support. No production enablement.
+
+### 2. Device trust and account lifecycle
+Each device creates protocol-owned private keys locally and publishes only public device material and protocol-specific prekeys/key packages. Bind public material to authenticated accounts and explicit device authorization; require recent authentication to register/revoke devices. Use protocol-native identity verification and cross-signing or comparable authenticated fingerprints/QR checks. Treat unexpected identity changes as actionable, not silent trust. Keep private state in a dedicated account/device-scoped browser store; prevent cross-account access and concurrent-tab corruption. Explain lost-device/recovery behavior. A recovery backup, if supported, is encrypted on the client with a user-controlled recovery secret; the server cannot reset or recover that secret. Do not conflate TOTP or passkey secrets with E2EE keys.
+
+### 3. Direct-message ciphertext transport
+Introduce a versioned, strictly validated encrypted envelope distinct from legacy records. Protocol-specific bytes and metadata must come from the chosen library. Server checks session, sender/device binding, current chat membership, replay/idempotency, limits and membership state, but never decrypts. Make encrypted mode a durable conversation policy; enforce it atomically on writes, including edits, forwards, queued retries and older clients. Do not fall back to plaintext when encryption fails or a device is missing. Pusher carries encrypted data or opaque notification IDs only; account for provider event size limits, retry outbox and history synchronization. Idempotency fingerprints operate on ciphertext envelope and routing fields; retries reuse committed ciphertext and protocol state rather than re-encrypting ambiguously. Authenticate context with protocol mechanisms, including conversation, sender, message and relevant version/epoch metadata. Fail closed on tampering, replay, unsupported versions and revoked devices.
+
+### 4. Client UI and content features
+Decrypt only in authorized browser clients after receiving ciphertext. Show a lock and accurate protection status only when the negotiated protocol and durable policy are active. Distinguish unverified device, missing key, changed identity, offline, decrypt failure, unsupported client and legacy content. Provide local search of decrypted messages; never send search terms or decrypted content to server search. Redact previews from server-generated notifications; no plaintext in outbox, telemetry, local unencrypted caches or service workers. Encrypt reply text and edits, use explicit user-controlled forwarding and preserve delete/expiry semantics without promising deletion of recipients' copies. Offline queues store already-encrypted payloads; do not queue plaintext when keys are unavailable. Use existing authentication/ACLs for metadata.
+
+### 5. Media and multiple devices
+Encrypt media locally before upload with protocol-appropriate authenticated encryption, unique file keys, integrity verification and encrypted filename/type/size metadata where feasible. Deliver file keys through the encrypted message only. Store ciphertext in authorized blob paths; no plaintext thumbnails/transcoding/virus scanning by the server. Add size limits and safe client MIME handling. Use device-specific delivery and verified device linking; explicitly define whether and how old history is transferred. Revocation prevents new content access, not access to plaintext previously obtained. Test browser storage clearing, logout/account switching, backup and recovery.
+
+### 6. Group and community rollout
+Use protocol-native group key management; rotate sessions/epochs on membership and device changes, including removals and admin changes. Removed members must not decrypt new messages; new members must not automatically receive prior keys. Define policy for polls, events, announcements, pinned messages, community broadcast, media, server-side moderation, and membership visibility before enabling them. Public/legacy communities may remain explicitly unencrypted. Do not enable encrypted mode for unsupported content types by silently sending plaintext.
+
+### 7. Migration and production gate
+Start with opt-in new direct conversations in isolated staging, then validated incremental rollout. Existing server-readable history remains labeled legacy; do not imply retroactive confidentiality. Preserve old records without sharing or rewriting plaintext into encrypted history automatically. Downgrades cannot silently permit new plaintext sends in encrypted conversations: rollback may pause encrypted sends and retain read/decrypt support. No production feature flag may enable until security review and tests pass. Do not represent server-side attachment encryption or TLS as E2EE. AI assistant remains separate: prompts and attachments sent to NVIDIA or other providers are not E2EE to chat recipients; no automatic forwarding of decrypted private messages to AI.
+
+## Required test evidence before launch
+
+| Gate | Evidence |
+| --- | --- |
+| Cryptography | Official protocol vectors, tamper rejection, wrong key/room/device, replay, out-of-order, simultaneous sends, restarts; verify actual protocol library behavior. |
+| Server confidentiality | Two independent browser sessions use unique sentinel plaintext. Inspect request bodies, Redis records, outbox, Pusher payloads, history responses, logs and notifications; sentinel absent, ciphertext decrypts only for authorized devices. |
+| Device lifecycle | Key replacement warning, verified device enrollment, unauthorized registration denied, revoked device cannot read future messages, new account cannot access previous account store, recovery tested. |
+| Authorization and downgrade | Nonmembers rejected, stale membership/epoch rejected, plaintext writes/edit/retry rejected in encrypted mode, unsupported versions fail closed, idempotent delivery. |
+| Media | Ciphertext upload, encrypted metadata, integrity verification, wrong key fails, object access and expiry enforced. |
+| Features | Local search, edit, replies, forward, delete, pin, offline retry, unread count, safe notification previews. |
+| Group | Add/remove/rotate, no future access for removed members, documented history policy, concurrent membership changes. |
+| Browser | Independent desktop Chrome/Firefox/WebKit, Android Chrome, mobile Safari, multitab, reload, offline/reconnect, keyboard and accessibility. |
+| CI/security | Node 22/24, typecheck, lint, build, real Redis tests, CodeQL, dependency audit, VAPT, external cryptographic review. |
+
+A green general CI run alone does not satisfy these gates. No E2EE claim is permitted until the relevant feature-specific evidence exists.
