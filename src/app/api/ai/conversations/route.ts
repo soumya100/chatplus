@@ -2,6 +2,7 @@ import { getServerSession } from "next-auth"
 import { z } from "zod"
 import { authOptions } from "@/lib/auth"
 import { db } from "@/lib/db"
+import { artifactSchema } from "@/lib/ai/artifacts"
 
 export const runtime = "nodejs"
 export const maxDuration = 30
@@ -25,6 +26,7 @@ const attachmentSchema = z.object({
 const messageSchema = z.object({
   role: z.enum(["user", "assistant"]),
   content: z.string().max(40_000),
+  artifact: artifactSchema.optional(),
   createdAt: z.string().max(40).optional(),
   attachments: z.array(attachmentSchema).max(5).optional(),
   sources: z.array(z.object({
@@ -35,7 +37,7 @@ const messageSchema = z.object({
   }).strict()).max(5).optional(),
   imageData: z.string().url().max(2048).optional(),
   imagePrompt: z.string().max(4000).optional(),
-}).strict().refine(message => message.content.trim().length > 0 || Boolean(message.attachments?.length) || Boolean(message.imageData), {
+}).strict().refine(message => !message.artifact || message.role === "assistant", "Only assistant messages can contain generated artifacts").refine(message => message.content.trim().length > 0 || Boolean(message.attachments?.length) || Boolean(message.imageData), {
   message: "A message must contain text, an attachment, or a generated image",
 })
 

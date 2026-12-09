@@ -16,7 +16,7 @@ function walk(directory) {
 test("the API route inventory is complete and every route exports an HTTP handler", () => {
   const apiRoot = path.join(root, "src/app/api");
   const routes = walk(apiRoot).filter(file => /route\.(ts|js)$/.test(file));
-  assert.equal(routes.length, 55, "update this inventory assertion when adding or removing API routes");
+  assert.equal(routes.length, 57, "update this inventory assertion when adding or removing API routes");
 
   for (const file of routes) {
     const source = fs.readFileSync(file, "utf8");
@@ -34,6 +34,7 @@ test("protected API routes have an explicit authentication boundary", () => {
     "auth/email-otp/route.ts",
     "auth/email-otp/verify/route.ts",
     "auth/email-login/route.ts",
+    "auth/passkeys/login/route.ts",
     "auth/password-reset/request/route.ts",
     "auth/password-reset/confirm/route.ts",
   ]);
@@ -559,7 +560,7 @@ test("AI PDF export is authenticated, bounded, quota-limited, and returns a priv
   assert.match(route, /Content-Disposition/);
   assert.match(route, /private, no-store/);
   assert.match(route, /3_700_000/);
-  assert.match(route, /buildPdf\(body\.messages, fontEntries\)/);
+  assert.match(route, /buildPdf\(body\.messages, fontEntries, body\.standalone\)/);
   assert.match(route, /async function loadDocumentFonts/);
   assert.match(route, /buildDocumentPDFBytes/);
   assert.match(route, /direction: "auto"/);
@@ -739,4 +740,27 @@ test("consolidated email OTP login uses the same MFA gate as password login", ()
   assert.match(auth, /token\.id = mfaPending \? "" : user\.id/);
   assert.match(auth, /verifyUserSecondFactor/);
   assert.doesNotMatch(auth, /id:\s*"email-otp"/);
+});
+
+
+test("mobile navigation exposes AI Assistant above chats with active state and drawer dismissal", () => {
+  const mobile = read("src/common/MobileChatLayout/index.tsx");
+  const desktop = read("src/components/dashboardLayout/DashBoardLayout.tsx");
+  const layout = read("src/components/dashboardLayout/index.tsx");
+  const e2e = read("e2e/navigation.spec.ts");
+  const link = mobile.match(/<Link\s+href="\/dashboard\/ai"[\s\S]*?<\/Link>/)?.[0];
+  assert.ok(link, "mobile drawer must include an AI route");
+  assert.match(link, /AI Assistant/);
+  assert.match(link, /<Sparkles\b/);
+  assert.match(link, /aria-current=\{isAIActive \? 'page' : undefined\}/);
+  assert.match(link, /onClick=\{\(\) => setOpen\(false\)\}/);
+  assert.match(link, /min-h-\[44px\]/);
+  assert.match(link, /dark:text-/);
+  assert.match(mobile, /pathname === '\/dashboard\/ai' \|\| pathname\.startsWith\('\/dashboard\/ai\/'\)/);
+  assert.ok(mobile.indexOf(link) < mobile.indexOf("<ChatList"), "AI Assistant must not be pushed below a long chat list");
+  assert.match(desktop, /href='\/dashboard\/ai'/);
+  assert.match(layout, /className="md:hidden"/);
+  assert.match(e2e, /for \(const width of \[360, 393\]\)/);
+  assert.match(e2e, /await aiLink\.click\(\)/);
+  assert.match(e2e, /await expect\(drawer\)\.toBeHidden\(\)/);
 });

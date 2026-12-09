@@ -9,6 +9,7 @@ name: ChatApp CI
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled]
     branches:
       - main
       - staging
@@ -609,15 +610,20 @@ jobs:
   # values are intentionally masked when pulled into GitHub Actions.
   deploy-vercel-preview:
     name: Deploy Vercel Preview (independent of CI result)
+    # Staging deploys automatically; PR previews are opt-in via deploy-preview.
+    concurrency:
+      group: vercel-preview-${{ github.event.pull_request.number || github.ref }}
+      cancel-in-progress: true
     if: >-
       always() &&
       (
         (github.event_name == 'push' && github.ref == 'refs/heads/staging') ||
         (github.event_name == 'pull_request' &&
-         github.event.pull_request.base.ref == 'staging') ||
-        (github.event_name == 'pull_request' &&
-         github.event.pull_request.head.ref == 'staging' &&
-         github.event.pull_request.base.ref == 'main')
+         github.event.pull_request.base.ref == 'staging' &&
+         github.event.pull_request.head.repo.full_name == github.repository &&
+         contains(github.event.pull_request.labels.*.name, 'deploy-preview') &&
+         (github.event.action != 'labeled' || github.event.label.name == 'deploy-preview') &&
+         github.event.action != 'unlabeled')
       )
     runs-on: ubuntu-latest
     timeout-minutes: 25

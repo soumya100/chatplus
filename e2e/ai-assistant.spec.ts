@@ -28,18 +28,18 @@ test.describe('Module E: AI Assistant & Document Generation', () => {
     await composer.fill('Please generate a structured PDF document summarizing quarterly performance goals.');
 
     // Listen for browser download event
-    const downloadPromise = page.waitForEvent('download', { timeout: 35_000 }).catch(() => null);
+    const downloadPromise = page.waitForEvent('download', { timeout: 60_000 });
 
     // Click submit
     await page.getByRole('button', { name: /send message|submit/i }).first().click();
 
     // Verify response streams
-    await expect(page.locator('.prose, [data-testid="ai-message"]').first()).toBeVisible({ timeout: 25_000 });
+    await expect(page.locator('[data-testid="ai-artifact"]').last()).toBeVisible({ timeout: 60_000 });
 
     const download = await downloadPromise;
-    if (download) {
-      expect(download.suggestedFilename()).toMatch(/\.pdf$/i);
-    }
+    expect(download.suggestedFilename()).toMatch(/\.pdf$/i);
+    const file = await download.path();
+    expect(fs.readFileSync(file!).subarray(0, 5).toString()).toBe("%PDF-");
   });
 
   test('TC-AI-005: Spreadsheet request automatically initiates real XLSX download', async ({ page }) => {
@@ -49,17 +49,17 @@ test.describe('Module E: AI Assistant & Document Generation', () => {
     await composer.fill('Create an Excel spreadsheet of 3 monthly expenses with columns Item, Cost, Category.');
 
     // Listen for spreadsheet download
-    const downloadPromise = page.waitForEvent('download', { timeout: 35_000 }).catch(() => null);
+    const downloadPromise = page.waitForEvent('download', { timeout: 60_000 });
 
     await page.getByRole('button', { name: /send message|submit/i }).first().click();
 
     // Verify tabular response renders
-    await expect(page.locator('table, .prose').first()).toBeVisible({ timeout: 25_000 });
+    await expect(page.locator('[data-testid="ai-artifact"]').last()).toBeVisible({ timeout: 60_000 });
 
     const download = await downloadPromise;
-    if (download) {
-      expect(download.suggestedFilename()).toMatch(/\.xlsx$/i);
-    }
+    expect(download.suggestedFilename()).toMatch(/\.xlsx$/i);
+    const file = await download.path();
+    expect(fs.readFileSync(file!).subarray(0, 2).toString()).toBe("PK");
   });
 
   test('TC-AI-006: Manual conversation PDF export downloads valid file', async ({ page }) => {
