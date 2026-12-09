@@ -862,7 +862,7 @@ test("E2EE key distribution enforces mutual friendship, active signed identity, 
   await redis(["HSET",baseKeys[2],sender.deviceId,JSON.stringify(sender)]);
   await redis(["HSET",baseKeys[3],target.deviceId,JSON.stringify(target)]);
   await redis(["SET","bundle:bob",JSON.stringify(bundle)]);
-  const call = (action,nonce) => evalLua(script,[...baseKeys,"nonce:"+nonce,"bundle:bob",...(action==="claim"?["claimed:bob"]:[])],[...args,action,target.deviceId]);
+  const call = async (action,nonce) => (await evalLua(script,[...baseKeys,"nonce:"+nonce,"bundle:bob",...(action==="claim"?["claimed:bob"]:[])],[...args,action,target.deviceId])).split("\n");
   assert.equal((await call("query","denied"))[0],"0");
   await redis(["SADD",baseKeys[4],"bob"]);
   assert.equal((await call("query","one-sided"))[0],"0");
