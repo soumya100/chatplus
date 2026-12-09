@@ -798,3 +798,21 @@ test("AI document generation is separated from user-initiated downloads", () => 
   assert.match(menu, /\["", \.\.\.artifactFormats\]/);
   assert.match(menu, /min-h-\[44px\]/);
 });
+
+
+test("browser encryption enrollment uses scoped local storage, signed proof and no private material in registry requests", () => {
+  const client = read("src/lib/e2ee/browser-enrollment.ts");
+  const ui = read("src/components/security/EncryptionDeviceSettings.tsx");
+  const route = read("src/app/api/e2ee/devices/route.ts");
+  assert.match(client, /navigator\.locks\.request/);
+  assert.match(client, /indexedDB\.open/);
+  assert.match(client, /await import\("@matrix-org\/matrix-sdk-crypto-wasm"\)/);
+  assert.match(client, /validateEnrollmentStatement\(challenge, accountId, location\.origin, identity\)/);
+  assert.match(client, /machine\.sign\(statement\)/);
+  assert.match(client, /action: "challenge", device: identity/);
+  assert.match(client, /action: "register", challengeId: challenge\.challengeId, signature: signature\.toBase64\(\)/);
+  assert.match(client, /finally \{ machine\.close\(\) \}/);
+  assert.match(ui, /Register browser/);
+  assert.match(ui, /This QR is not a verified device-linking or trust protocol/);
+  assert.match(route, /accountId: session\.user\.id/);
+});
