@@ -70,3 +70,7 @@ Start with opt-in new direct conversations in isolated staging, then validated i
 | CI/security | Node 22/24, typecheck, lint, build, real Redis tests, CodeQL, dependency audit, VAPT, external cryptographic review. |
 
 A green general CI run alone does not satisfy these gates. No E2EE claim is permitted until the relevant feature-specific evidence exists.
+
+## Phase 2 experiment
+
+The isolated browser interoperability fixture is under `experiments/e2ee/`. Candidate versions are Matrix Rust WASM 19.1.0 and Playwright 1.65.1. It intentionally does not wire into production, and uses permissive synthetic device trust only for protocol testing. Results must be verified from the E2EE protocol spike CI workflow; pending execution does not satisfy the release gate. Production library selection, device verification and authenticated transport remain blocking.

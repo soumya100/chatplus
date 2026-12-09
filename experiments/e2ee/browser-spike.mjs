@@ -1,0 +1,181 @@
+// Isolated interoperability experiment. Not imported by ChatPlus runtime.
+// Only synthetic identities and localhost; no credentials or external service.
+import assert from "node:assert/strict";
+import { createServer } from "node:http";
+import { readFile } from "node:fs/promises";
+import { resolve } from "node:path";
+import { chromium, firefox, webkit, devices } from "playwright";
+
+const root = resolve("node_modules/@matrix-org/matrix-sdk-crypto-wasm");
+const allowed = new Map([
+  ["/crypto/index.mjs", ["index.mjs", "text/javascript"]],
+  ["/crypto/pkg/matrix_sdk_crypto_wasm_bg.js", ["pkg/matrix_sdk_crypto_wasm_bg.js", "text/javascript"]],
+  ["/crypto/pkg/matrix_sdk_crypto_wasm_bg.wasm", ["pkg/matrix_sdk_crypto_wasm_bg.wasm", "application/wasm"]],
+]);
+const server = createServer(async (req, res) => {
+  if (req.url === "/") {
+    res.writeHead(200, { "Content-Type": "text/html", "Cache-Control": "no-store" });
+    res.end("<!doctype html><title>ChatPlus isolated crypto fixture</title>");
+    return;
+  }
+  const entry = allowed.get(req.url);
+  if (!entry) { res.writeHead(404); res.end(); return; }
+  try {
+    const bytes = await readFile(resolve(root, entry[0]));
+    res.writeHead(200, { "Content-Type": entry[1], "Cache-Control": "no-store" });
+    res.end(bytes);
+  } catch { res.writeHead(500); res.end(); }
+});
+await new Promise((resolve, reject) => {
+  server.once("error", reject);
+  server.listen(0, "127.0.0.1", resolve);
+});
+const origin = "http://127.0.0.1:" + server.address().port;
+const alice = { user: "@alice:fixture.invalid", device: "ALICE", store: "fixture-alice" };
+const bob = { user: "@bob:fixture.invalid", device: "BOB", store: "fixture-bob" };
+const outsider = { user: "@outsider:fixture.invalid", device: "OUTSIDER", store: "fixture-outsider" };
+const room = "!direct:fixture.invalid";
+const otherRoom = "!other:fixture.invalid";
+
+async function boot(page, identity) {
+  await page.goto(origin);
+  return page.evaluate(async ({ user, device, store }) => {
+    const sdk = await import("/crypto/index.mjs");
+    await sdk.initAsync();
+    // Fixed passphrase is ONLY for isolated disposable test stores.
+    const machine = await sdk.OlmMachine.initialize(new sdk.UserId(user), new sdk.DeviceId(device), store, "fixture-only-passphrase");
+    globalThis.fixture = { sdk, machine };
+    return machine.identityKeys.ed25519.toBase64();
+  }, identity);
+}
+
+async function upload(page) {
+  return page.evaluate(async () => {
+    const { sdk, machine } = globalThis.fixture;
+    const req = (await machine.outgoingRequests()).find(r => r.type === sdk.RequestType.KeysUpload);
+    if (!req) throw new Error("Missing device-key upload request");
+    const body = JSON.parse(req.body);
+    if (!body.device_keys || !Object.keys(body.one_time_keys || {}).length) throw new Error("Missing device/prekeys");
+    await machine.markRequestAsSent(req.id, req.type, JSON.stringify({
+      one_time_key_counts: { signed_curve25519: Object.keys(body.one_time_keys).length },
+    }));
+    return body;
+  });
+}
+
+async function learn(page, identity, bundle) {
+  await page.evaluate(async ({ identity, keys }) => {
+    const { sdk, machine } = globalThis.fixture;
+    const req = machine.queryKeysForUsers([new sdk.UserId(identity.user)]);
+    await machine.markRequestAsSent(req.id, req.type, JSON.stringify({
+      device_keys: { [identity.user]: { [identity.device]: keys } }, failures: {},
+    }));
+  }, { identity, keys: bundle.device_keys });
+}
+
+async function establish(sender, receiver, recipient, bundle, senderIdentity) {
+  const claim = await sender.evaluate(async user => {
+    const { sdk, machine } = globalThis.fixture;
+    const req = await machine.getMissingSessions([new sdk.UserId(user)]);
+    if (!req) throw new Error("Missing Olm claim");
+    return { id: req.id, type: req.type, body: JSON.parse(req.body) };
+  }, recipient.user);
+  assert.ok(claim.body.one_time_keys[recipient.user][recipient.device]);
+  const [id, key] = Object.entries(bundle.one_time_keys)[0];
+  await sender.evaluate(async ({ claim, recipient, id, key }) => {
+    await globalThis.fixture.machine.markRequestAsSent(claim.id, claim.type, JSON.stringify({
+      one_time_keys: { [recipient.user]: { [recipient.device]: { [id]: key } } }, failures: {},
+    }));
+  }, { claim, recipient, id, key });
+  const packets = await sender.evaluate(async ({ recipient, room }) => {
+    const { sdk, machine } = globalThis.fixture;
+    const settings = new sdk.EncryptionSettings();
+    settings.historyVisibility = sdk.HistoryVisibility.Joined;
+    // Fixture deliberately permits unverified test devices. NEVER copy this
+    // trust policy to production. Human verification is a separate blocker.
+    const requests = await machine.shareRoomKey(new sdk.RoomId(room), [new sdk.UserId(recipient.user)], settings);
+    return requests.map(req => ({ id: req.id, type: req.type, event: req.event_type, body: JSON.parse(req.body) }));
+  }, { recipient, room });
+  assert.ok(packets.length > 0, "room key must be shared through Olm");
+  for (const packet of packets) {
+    assert.equal(packet.event, "m.room.encrypted");
+    const encrypted = packet.body.messages[recipient.user]?.[recipient.device];
+    assert.ok(encrypted, "room key delivery must target recipient device");
+    assert.equal(encrypted.algorithm, "m.olm.v1.curve25519-aes-sha2");
+    await receiver.evaluate(async ({ packet, encrypted, senderIdentity }) => {
+      const { sdk, machine } = globalThis.fixture;
+      await machine.receiveSyncChanges(JSON.stringify([{
+        sender: senderIdentity.user, type: packet.event, content: encrypted,
+      }]), new sdk.DeviceLists(), new Map(), undefined);
+    }, { packet, encrypted, senderIdentity });
+    await sender.evaluate(async ({ id, type }) => {
+      await globalThis.fixture.machine.markRequestAsSent(id, type, "{}");
+    }, packet);
+  }
+}
+
+async function encrypt(page, body, eventId) {
+  return page.evaluate(async ({ body, eventId, room, sender }) => {
+    const { sdk, machine } = globalThis.fixture;
+    const content = JSON.parse(await machine.encryptRoomEvent(new sdk.RoomId(room), "m.room.message", JSON.stringify({ msgtype: "m.text", body })));
+    return { type: "m.room.encrypted", event_id: eventId, sender, origin_server_ts: Date.now(), content };
+  }, { body, eventId, room, sender: alice.user });
+}
+
+async function decrypt(page, event, roomId = room) {
+  return page.evaluate(async ({ event, roomId }) => {
+    const { sdk, machine } = globalThis.fixture;
+    const result = await machine.decryptRoomEvent(JSON.stringify(event), new sdk.RoomId(roomId),
+      new sdk.DecryptionSettings(sdk.TrustRequirement.Untrusted));
+    return JSON.parse(result.event).content.body;
+  }, { event, roomId });
+}
+
+async function scenario(name, engine, options = {}) {
+  const browser = await engine.launch();
+  try {
+    const a = await (await browser.newContext(options)).newPage();
+    const b = await (await browser.newContext(options)).newPage();
+    const x = await (await browser.newContext(options)).newPage();
+    // All pages use independent IndexedDB and WASM state.
+    const [aKey, bKey, xKey] = await Promise.all([boot(a, alice), boot(b, bob), boot(x, outsider)]);
+    assert.equal(new Set([aKey, bKey, xKey]).size, 3);
+    const [aBundle, bBundle] = await Promise.all([upload(a), upload(b)]);
+    await learn(a, bob, bBundle);
+    await learn(b, alice, aBundle);
+    await establish(a, b, bob, bBundle, alice);
+
+    const first = "fixture confidential " + crypto.randomUUID();
+    const second = "fixture second " + crypto.randomUUID();
+    const e1 = await encrypt(a, first, "$first:fixture.invalid");
+    const e2 = await encrypt(a, second, "$second:fixture.invalid");
+    assert.equal(e1.content.algorithm, "m.megolm.v1.aes-sha2");
+    assert.ok(e1.content.ciphertext);
+    assert.ok(!JSON.stringify(e1).includes(first));
+    assert.notEqual(e1.content.ciphertext, e2.content.ciphertext);
+    await assert.rejects(decrypt(x, e1), "unrelated device must not decrypt");
+    await assert.rejects(decrypt(b, e1, otherRoom), "wrong room must not decrypt");
+    const tampered = structuredClone(e1);
+    const ct = tampered.content.ciphertext;
+    const middle = Math.floor(ct.length / 2);
+    tampered.content.ciphertext = ct.slice(0, middle) + (ct[middle] === "A" ? "B" : "A") + ct.slice(middle + 1);
+    await assert.rejects(decrypt(b, tampered), "altered ciphertext must fail");
+    assert.equal(await decrypt(b, e2), second, "later message first");
+    assert.equal(await decrypt(b, e1), first, "out-of-order earlier message");
+    await b.evaluate(() => globalThis.fixture.machine.close());
+    assert.equal(await boot(b, bob), bKey, "device identity survives reload");
+    assert.equal(await decrypt(b, e1), first, "room keys survive reload");
+    console.log(name + ": independent devices, Olm key delivery, Megolm ciphertext, wrong-room/outsider/tamper rejection, out-of-order messages, IndexedDB restart PASS");
+  } finally {
+    await browser.close();
+  }
+}
+try {
+  const profiles = [
+    ["Chromium", chromium, {}], ["Firefox", firefox, {}], ["WebKit", webkit, {}],
+    ["Android Chrome emulation", chromium, devices["Pixel 5"]],
+  ];
+  for (const [name, engine, options] of profiles) await scenario(name, engine, options);
+} finally {
+  await new Promise(resolve => server.close(resolve));
+}
