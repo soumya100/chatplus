@@ -778,3 +778,23 @@ test("experimental encryption settings never advertise registered devices as ver
   assert.match(route, /encryptionActive: false/);
   assert.match(route, /recentDeviceSession\(session.user\)/);
 });
+
+
+test("AI document generation is separated from user-initiated downloads", () => {
+  const ui = read("src/components/ai/AIChat.tsx");
+  const menu = read("src/components/ai/DocumentFormatMenu.tsx");
+  const send = ui.slice(ui.indexOf("async function sendMessage("), ui.indexOf("async function submit("));
+  assert.ok(send.includes("await persistConversation(finalMessages)"));
+  assert.doesNotMatch(send, /downloadArtifact\(|anchor\.click\(|buildLocalArtifact\(/);
+  assert.equal((ui.match(/downloadArtifact\(/g) || []).length, 2, "only the handler definition and explicit download button may call it");
+  assert.match(ui, /onClick=\{\(\) => void downloadArtifact\(message\)\}/);
+  assert.match(ui, /setDownloadingArtifact\(message\)/);
+  assert.match(ui, /aria-busy=\{downloadingArtifact === message\}/);
+  assert.match(ui, /<DocumentFormatMenu\b/);
+  assert.doesNotMatch(ui, /<select aria-label="Document output format"/);
+  assert.match(menu, /<Listbox value=\{value\} onChange=\{onChange\}/);
+  assert.match(menu, /<Listbox\.Options\b/);
+  assert.match(menu, /<Listbox\.Option\b/);
+  assert.match(menu, /\["", \.\.\.artifactFormats\]/);
+  assert.match(menu, /min-h-\[44px\]/);
+});

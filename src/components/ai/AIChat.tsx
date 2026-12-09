@@ -8,8 +8,9 @@ import Image from "next/image"
 import { Check, CheckCircle2, ChevronDown, Code2, Copy, Download, FileText, Globe2, Image as ImageIcon, Loader2, MoreHorizontal, Paperclip, Pencil, Send, Sparkles, StopCircle, ThumbsDown, ThumbsUp, Trash2, User, Wand2, X } from "lucide-react"
 import { AIAttachment, AI_ATTACHMENT_MAX_FILES, AI_ATTACHMENT_MAX_FILE_SIZE, AI_ATTACHMENT_MAX_TOTAL_SIZE, classifyAIAttachment, sanitizeAIFilename, uploadAIAttachment } from "@/lib/ai/attachments"
 import MarkdownMessage from "./MarkdownMessage"
-import { artifactContent, artifactFilename, artifactFormats, detectArtifactFormat, parseArtifact, type AIArtifact, type ArtifactFormat } from "@/lib/ai/artifacts"
+import { artifactContent, artifactFilename, detectArtifactFormat, parseArtifact, type AIArtifact, type ArtifactFormat } from "@/lib/ai/artifacts"
 import { buildLocalArtifact } from "@/lib/ai/artifact-files"
+import DocumentFormatMenu, { documentFormatDetails } from "./DocumentFormatMenu"
 
 type SearchSource = { title: string; url: string; snippet: string; publishedDate?: string }
 type ChatMessage = { role: "user" | "assistant"; content: string; artifact?: AIArtifact; sources?: SearchSource[]; imageData?: string; imagePending?: boolean; imagePrompt?: string; attachments?: AIAttachment[]; createdAt?: string }
@@ -29,6 +30,7 @@ export default function AIChat() {
   const [documentFormat, setDocumentFormat] = useState<ArtifactFormat | "">("")
   const [busy, setBusy] = useState(false)
   const [exporting, setExporting] = useState(false)
+  const [downloadingArtifact, setDownloadingArtifact] = useState<ChatMessage | null>(null)
   const [error, setError] = useState("")
   const [lastImagePrompt, setLastImagePrompt] = useState("")
   const [attachments, setAttachments] = useState<PendingAttachment[]>([])
@@ -343,11 +345,8 @@ export default function AIChat() {
       const finalMessages = [...nextMessages, assistantMessage]
       setMessages(finalMessages)
       if (clearComposer) { clearAttachments(); setDocumentFormat("") }
-      if (artifact) {
-        // The document is rendered from validated data, not model-generated code.
-        // Preserve the card even if a browser blocks automatic download or rendering fails.
-        await downloadArtifact(assistantMessage, controller.signal)
-      }
+      // Keep the validated document in chat. Rendering and downloading are
+      // explicitly user-initiated from its card, never from message generation.
       await persistConversation(finalMessages)
     } catch (cause) {
       if (!controller.signal.aborted) {
@@ -425,8 +424,9 @@ export default function AIChat() {
     }
   }
 
-  async function downloadArtifact(message: ChatMessage, signal?: AbortSignal) {
-    if (!message.artifact) return
+  async function downloadArtifact(message: ChatMessage) {
+    if (!message.artifact || busy || exporting) return
+    setDownloadingArtifact(message)
     setExporting(true)
     setError("")
     try {
@@ -437,7 +437,6 @@ export default function AIChat() {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ standalone: true, messages: [{ role: "assistant", content: artifactContent(artifact), ...(message.sources?.length ? { sources: message.sources } : {}) }] }),
-          signal,
         })
         if (!response.ok) {
           const payload = await response.json().catch(() => ({}))
@@ -448,7 +447,6 @@ export default function AIChat() {
       } else {
         blob = await buildLocalArtifact(artifact)
       }
-      if (signal?.aborted) return
       if (!blob.size) throw new Error("The document renderer returned an empty file")
       const url = URL.createObjectURL(blob)
       const anchor = document.createElement("a")
@@ -459,8 +457,9 @@ export default function AIChat() {
       anchor.remove()
       window.setTimeout(() => URL.revokeObjectURL(url), 1000)
     } catch (cause) {
-      if (!signal?.aborted) setError(cause instanceof Error ? cause.message + ". Use the document card to retry." : "Document generation failed. Use the document card to retry.")
+      setError(cause instanceof Error ? cause.message + ". Use the document card to retry." : "Document generation failed. Use the document card to retry.")
     } finally {
+      setDownloadingArtifact(null)
       setExporting(false)
     }
   }
@@ -759,7 +758,17 @@ export default function AIChat() {
                   {message.role === "assistant" && message.sources?.length ? <span className="rounded-full bg-indigo-500/10 px-2 py-0.5 text-[9px] font-semibold text-indigo-600 dark:text-indigo-300">Web sources</span> : null}
                 </div>
                 {message.content && (message.role === "assistant"
-                  ? message.artifact ? <div data-testid="ai-artifact" className="flex max-w-lg items-center gap-3 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm dark:border-white/10 dark:bg-zinc-900"><div className="rounded-xl bg-indigo-500/10 p-3 text-indigo-600 dark:text-indigo-300"><FileText size={24}/></div><div className="min-w-0 flex-1"><p className="break-words text-sm font-semibold text-slate-800 dark:text-white">{artifactFilename(message.artifact)}</p><p className="mt-1 text-xs text-slate-500 dark:text-slate-400">{message.artifact.format.toUpperCase()} document · generated from validated content</p></div><button type="button" disabled={busy || exporting} onClick={() => void downloadArtifact(message)} aria-label={"Download " + artifactFilename(message.artifact)} className="shrink-0 rounded-lg bg-indigo-600 px-3 py-2 text-xs font-semibold text-white disabled:opacity-50"><Download size={15} className="inline"/> Download</button></div> : <div aria-live="polite" className="w-full"><MarkdownMessage content={message.content}/><div className="mt-2 flex flex-wrap gap-2"><button type="button" onClick={() => void downloadAssistantPdf(message)} className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 px-2.5 py-1.5 text-[11px] font-semibold text-slate-600 transition hover:border-indigo-300 hover:text-indigo-600 dark:border-white/10 dark:text-slate-300 dark:hover:text-indigo-300"><FileText size={13}/> Download PDF</button><button type="button" onClick={() => void downloadAssistantExcel(message)} className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 px-2.5 py-1.5 text-[11px] font-semibold text-slate-600 transition hover:border-indigo-300 hover:text-indigo-600 dark:border-white/10 dark:text-slate-300 dark:hover:text-indigo-300"><Download size={13}/> Download Excel</button></div></div>
+                  ? message.artifact ? <div data-testid="ai-artifact" className="flex w-full max-w-lg flex-wrap items-center gap-3 rounded-2xl border border-slate-200 bg-white p-3 shadow-sm sm:p-4 dark:border-white/10 dark:bg-zinc-900">
+                      <span className={`flex h-12 w-12 shrink-0 items-center justify-center rounded-xl ${documentFormatDetails[message.artifact.format].tone}`} aria-hidden="true"><FileText size={23}/></span>
+                      <div className="min-w-0 flex-1">
+                        <p className="break-words text-sm font-semibold leading-5 text-slate-900 dark:text-white">{artifactFilename(message.artifact)}</p>
+                        <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">{documentFormatDetails[message.artifact.format].label} · {downloadingArtifact === message ? "Preparing file…" : "Download on demand"}</p>
+                      </div>
+                      <button type="button" disabled={busy || exporting} onClick={() => void downloadArtifact(message)} aria-label={"Download " + artifactFilename(message.artifact)} aria-busy={downloadingArtifact === message} className="inline-flex min-h-[44px] shrink-0 items-center justify-center gap-2 rounded-xl bg-indigo-600 px-3.5 py-2 text-xs font-semibold text-white shadow-sm transition hover:bg-indigo-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 focus-visible:ring-offset-2 disabled:opacity-50 dark:focus-visible:ring-offset-zinc-900">
+                        {downloadingArtifact === message ? <Loader2 size={15} className="animate-spin" aria-hidden="true"/> : <Download size={15} aria-hidden="true"/>}
+                        {downloadingArtifact === message ? "Preparing…" : "Download"}
+                      </button>
+                    </div> : <div aria-live="polite" className="w-full"><MarkdownMessage content={message.content}/><div className="mt-2 flex flex-wrap gap-2"><button type="button" onClick={() => void downloadAssistantPdf(message)} className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 px-2.5 py-1.5 text-[11px] font-semibold text-slate-600 transition hover:border-indigo-300 hover:text-indigo-600 dark:border-white/10 dark:text-slate-300 dark:hover:text-indigo-300"><FileText size={13}/> Download PDF</button><button type="button" onClick={() => void downloadAssistantExcel(message)} className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 px-2.5 py-1.5 text-[11px] font-semibold text-slate-600 transition hover:border-indigo-300 hover:text-indigo-600 dark:border-white/10 dark:text-slate-300 dark:hover:text-indigo-300"><Download size={13}/> Download Excel</button></div></div>
                   : <div className="max-w-full whitespace-pre-wrap break-words rounded-2xl rounded-tr-md border border-indigo-300/20 bg-gradient-to-br from-indigo-600 to-violet-600 px-4 py-3 text-sm leading-6 text-white shadow-lg shadow-indigo-600/10">{message.content}</div>)}
                 {!message.content && busy && index === messages.length - 1 && message.role === "assistant" && <div role="status" aria-label="ChatPlus is thinking" className="inline-flex items-center gap-2 rounded-xl bg-slate-100 px-3 py-2 text-xs text-slate-500 dark:bg-zinc-800 dark:text-slate-300"><span className="flex gap-1"><i className="h-1.5 w-1.5 animate-bounce rounded-full bg-indigo-500"/><i className="h-1.5 w-1.5 animate-bounce rounded-full bg-indigo-500 [animation-delay:120ms]"/><i className="h-1.5 w-1.5 animate-bounce rounded-full bg-indigo-500 [animation-delay:240ms]"/></span> Thinking…</div>}
                 {message.attachments?.length ? <div className={"flex w-full flex-wrap gap-2 " + (message.role === "user" ? "justify-end" : "")}>
@@ -841,7 +850,8 @@ export default function AIChat() {
           <div className="rounded-2xl border border-slate-200 bg-white p-2 shadow-sm transition duration-150 focus-within:border-indigo-400 focus-within:ring-2 focus-within:ring-indigo-500/10 dark:border-white/10 dark:bg-zinc-900">
             <TextareaAutosize ref={promptRef} id="ai-prompt" value={input} onChange={event => setInput(event.target.value)} onPaste={handlePaste} onKeyDown={event => { if (event.key === "Enter" && !event.shiftKey && !busy) { event.preventDefault(); void submit(event as unknown as FormEvent) } }} minRows={1} maxRows={6} maxLength={imageMode ? 4000 : 12000} placeholder={imageMode ? "Describe the image you want to generate…" : attachments.length ? "Ask a question about your attachments…" : "Message ChatPlus AI…"} aria-label="Message ChatPlus AI" className="max-h-40 w-full resize-none bg-transparent px-3 py-2 text-sm leading-6 text-slate-900 outline-none placeholder:text-slate-400 dark:text-white"/>
             <div className="flex flex-wrap items-center justify-between gap-2 px-1 pb-1">
-              <div className="flex flex-wrap items-center gap-1.5">
+              <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                <DocumentFormatMenu value={documentFormat} disabled={busy || imageMode} onChange={format => { setDocumentFormat(format); if (format) setImageMode(false) }}/>
                 <button type="button" onClick={() => { if (imageMode) setImageMode(false); fileInputRef.current?.click() }} disabled={busy} aria-label="Attach files" title="Attach files or paste an image" className="rounded-lg p-2 text-slate-500 transition hover:bg-slate-100 hover:text-indigo-600 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 disabled:opacity-40 dark:text-slate-300 dark:hover:bg-white/10 dark:hover:text-indigo-300"><Paperclip size={16}/></button>
                 <Menu as="div" className="relative">
                   <Menu.Button type="button" aria-label="Choose assistant mode" className="inline-flex min-w-[154px] items-center justify-between gap-2 rounded-xl border border-slate-200 bg-white px-3 py-2 text-[11px] font-semibold text-slate-700 shadow-sm transition hover:border-indigo-300 hover:bg-indigo-50/60 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 dark:border-white/10 dark:bg-zinc-800 dark:text-slate-200 dark:hover:border-indigo-400/50 dark:hover:bg-zinc-700">
@@ -859,7 +869,6 @@ export default function AIChat() {
                     </Menu.Items>
                   </Transition>
                 </Menu>
-                <select aria-label="Document output format" value={documentFormat} onChange={event => { setDocumentFormat(event.target.value as ArtifactFormat | ""); if (event.target.value) setImageMode(false) }} disabled={busy || imageMode} className="rounded-lg border border-slate-200 bg-white px-2 py-2 text-[11px] font-semibold text-slate-700 dark:border-white/10 dark:bg-zinc-800 dark:text-slate-200"><option value="">Auto document format</option>{artifactFormats.map(format => <option key={format} value={format}>{format.toUpperCase()}</option>)}</select>
                 <button type="button" onClick={() => { setWebSearch(value => !value); if (!webSearch) setImageMode(false) }} disabled={busy || imageMode} aria-pressed={webSearch} className={"inline-flex items-center gap-1.5 rounded-lg px-2.5 py-2 text-[11px] font-semibold transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 " + (webSearch ? "bg-indigo-500/10 text-indigo-600 dark:text-indigo-300" : "text-slate-500 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-white/10")}><Globe2 size={14}/> Web search</button>
                 <button type="button" onClick={() => { setImageMode(value => !value); if (!imageMode) { setWebSearch(false); setDocumentFormat("") } }} disabled={busy} aria-pressed={imageMode} className={"inline-flex items-center gap-1.5 rounded-lg px-2.5 py-2 text-[11px] font-semibold transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 " + (imageMode ? "bg-fuchsia-500/10 text-fuchsia-600 dark:text-fuchsia-300" : "text-slate-500 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-white/10")}><Wand2 size={14}/> Create image</button>
               </div>
