@@ -816,3 +816,17 @@ test("browser encryption enrollment uses scoped local storage, signed proof and 
   assert.match(ui, /This QR is not a verified device-linking or trust protocol/);
   assert.match(route, /accountId: session\.user\.id/);
 });
+
+
+test("experimental device comparison is explicit, browser-local and never enables message encryption", () => {
+  const ui = read("src/components/security/EncryptionDeviceSettings.tsx");
+  const client = read("src/lib/e2ee/browser-enrollment.ts");
+  assert.match(ui, /I obtained this code independently from the other device/);
+  assert.match(ui, /Key change detected/);
+  assert.match(ui, /Compare and save/);
+  assert.match(ui, /Remove saved keys/);
+  assert.match(client, /JSON\.stringify\(\[scope, deviceId\]\)/);
+  assert.match(client, /comparePublicIdentity\(scope, identity\.deviceId, target, code, previous\)/);
+  assert.match(client, /own\.ed25519 !== identity\.ed25519 \|\| own\.curve25519 !== identity\.curve25519/);
+  assert.match(ui, /Messaging encryption remains inactive/);
+});

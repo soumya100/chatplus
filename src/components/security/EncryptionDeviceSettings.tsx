@@ -3,7 +3,8 @@
 import { useCallback, useEffect, useState } from "react"
 import { ShieldCheck, Smartphone, Loader2, RefreshCw } from "lucide-react"
 import { QRCodeSVG } from "qrcode.react"
-import { enrollCurrentBrowser } from "@/lib/e2ee/browser-enrollment"
+import { enrollCurrentBrowser, inspectBrowserIdentity, saveIdentityComparison, forgetIdentityComparison } from "@/lib/e2ee/browser-enrollment"
+import type { ComparisonStatus } from "@/lib/e2ee/identity-comparison"
 import type { EnrollmentPublicIdentity } from "@/lib/e2ee/enrollment-contract"
 
 type RegisteredDevice = { deviceId: string; name: string; createdAt: number; revokedAt: number | null; trust: "unverified" }
@@ -13,6 +14,12 @@ export default function EncryptionDeviceSettings() {
   const [accountId, setAccountId] = useState("")
   const [name, setName] = useState("")
   const [localIdentity, setLocalIdentity] = useState<EnrollmentPublicIdentity | null>(null)
+  const [identityCode, setIdentityCode] = useState("")
+  const [comparisons, setComparisons] = useState<Record<string, ComparisonStatus>>({})
+  const [comparing, setComparing] = useState<RegisteredDevice | null>(null)
+  const [peerCode, setPeerCode] = useState("")
+  const [confirmed, setConfirmed] = useState(false)
+  const [forgetting, setForgetting] = useState<RegisteredDevice | null>(null)
   const [loaded, setLoaded] = useState(false)
   const [devices, setDevices] = useState<RegisteredDevice[]>([])
   const [pending, setPending] = useState<RegisteredDevice | null>(null)
@@ -27,8 +34,20 @@ export default function EncryptionDeviceSettings() {
     const nextAccount = data.enabled === true && typeof data.accountId === "string" ? data.accountId : ""
     setAccountId(nextAccount)
     setLocalIdentity(null)
+    setIdentityCode("")
+    setComparisons({})
     setDevices(Array.isArray(data.devices) ? data.devices : [])
     setLoaded(true)
+    if (nextAccount) {
+      try {
+        const snapshot = await inspectBrowserIdentity(nextAccount)
+        setLocalIdentity(snapshot.localIdentity)
+        setIdentityCode(snapshot.code)
+        setComparisons(snapshot.comparisons)
+      } catch (cause) {
+        setError(cause instanceof Error ? cause.message : "Local identity inspection failed.")
+      }
+    }
   }, [])
   useEffect(() => {
     void load().catch(() => { setError("Unable to load encryption devices."); setLoaded(true) })
@@ -41,13 +60,44 @@ export default function EncryptionDeviceSettings() {
     setMessage("")
     setLocalIdentity(null)
     try {
-      const identity = await enrollCurrentBrowser(accountId, name)
+      await enrollCurrentBrowser(accountId, name)
       await load()
-      setLocalIdentity(identity)
       setMessage("Browser registered. Device remains unverified.")
       setName("")
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Unable to enroll browser.")
+    } finally { setBusy(false) }
+  }
+
+  async function compare() {
+    if (!comparing || !accountId || !confirmed || busy) return
+    setBusy(true)
+    setError("")
+    setMessage("")
+    try {
+      await saveIdentityComparison(accountId, comparing.deviceId, peerCode)
+      setComparing(null)
+      setPeerCode("")
+      setConfirmed(false)
+      await load()
+      setMessage("Public keys matched and saved on this browser. Messaging encryption remains inactive.")
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Identity comparison failed.")
+    } finally { setBusy(false) }
+  }
+
+  async function forget() {
+    if (!forgetting || !accountId || busy) return
+    setBusy(true)
+    setError("")
+    setMessage("")
+    try {
+      await forgetIdentityComparison(accountId, forgetting.deviceId)
+      setForgetting(null)
+      await load()
+      setMessage("Local comparison removed.")
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Unable to remove comparison.")
     } finally { setBusy(false) }
   }
 
@@ -99,8 +149,10 @@ export default function EncryptionDeviceSettings() {
         </form>
         {localIdentity && <details className="space-y-3 rounded-xl border border-slate-200 p-3 dark:border-zinc-700">
           <summary className="cursor-pointer text-sm font-medium">This browser&apos;s public identity</summary>
-          <p className="text-xs text-slate-500 dark:text-zinc-400">For manual inspection only. This QR is not a verified device-linking or trust protocol. It contains public identity keys only.</p>
-          <div className="w-fit rounded-xl bg-white p-3"><QRCodeSVG value={JSON.stringify(["chatplus-public-device-v1", localIdentity.deviceId, localIdentity.ed25519, localIdentity.curve25519])} size={176} level="M" title="Public encryption device identity, not a trust verification code"/></div>
+          <p className="text-xs text-slate-500 dark:text-zinc-400">Compare this code directly on another device you control, or transfer it using a separate trusted channel. This QR is not a verified device-linking or trust protocol. It contains public identity keys only.</p>
+          <div className="w-fit rounded-xl bg-white p-3"><QRCodeSVG value={identityCode} size={176} level="M" title="Public encryption device identity, not a trust verification code"/></div>
+          <button type="button" disabled={busy || !identityCode} onClick={() => void navigator.clipboard.writeText(identityCode).then(() => setMessage("Public identity code copied.")).catch(() => setError("Clipboard unavailable. Select and copy the identity code below."))} className="min-h-[44px] rounded-xl border border-slate-200 px-3 text-xs font-semibold dark:border-zinc-700">Copy identity code</button>
+          <textarea aria-label="Public identity code" readOnly value={identityCode} rows={3} className="w-full break-all rounded-lg border border-slate-200 bg-transparent p-2 font-mono text-xs dark:border-zinc-700"/>
           <p className="break-all font-mono text-xs">Ed25519: {localIdentity.ed25519}</p>
           <p className="break-all font-mono text-xs">Curve25519: {localIdentity.curve25519}</p>
         </details>}
@@ -112,11 +164,31 @@ export default function EncryptionDeviceSettings() {
             <div className="min-w-0 flex-1">
               <p className="break-words text-sm font-semibold text-slate-900 dark:text-white">{device.name}</p>
               <p className="break-all text-xs text-slate-500 dark:text-zinc-400">{device.deviceId} · Registered {new Date(device.createdAt).toLocaleDateString()}</p>
-              <p className="mt-1 text-xs text-amber-700 dark:text-amber-300">Unverified</p>
+              <p className={comparisons[device.deviceId] === "changed" ? "mt-1 text-xs font-semibold text-rose-700 dark:text-rose-300" : comparisons[device.deviceId] === "matched" ? "mt-1 text-xs text-emerald-700 dark:text-emerald-300" : "mt-1 text-xs text-amber-700 dark:text-amber-300"}>{localIdentity?.deviceId === device.deviceId ? "This browser · registered" : comparisons[device.deviceId] === "changed" ? "Key change detected — do not trust" : comparisons[device.deviceId] === "matched" ? "Keys compared on this browser" : "Unverified"}</p>
             </div>
-            <button type="button" aria-label={"Revoke encryption device " + device.name} disabled={busy || !!pending} onClick={() => setPending(device)} className="min-h-[44px] rounded-xl border border-rose-200 px-3 text-xs font-semibold text-rose-700 disabled:opacity-50 dark:border-rose-900 dark:text-rose-300">Revoke</button>
+            {localIdentity && localIdentity.deviceId !== device.deviceId && <div className="flex flex-wrap gap-2">
+              {comparisons[device.deviceId] === "matched" || comparisons[device.deviceId] === "changed" ?
+                <button type="button" disabled={busy || !!pending || !!comparing || !!forgetting} onClick={() => setForgetting(device)} className="min-h-[44px] rounded-xl border border-slate-200 px-3 text-xs font-semibold dark:border-zinc-700">Remove comparison</button> :
+                <button type="button" disabled={busy || !!pending || !!comparing || !!forgetting} onClick={() => { setComparing(device); setPeerCode(""); setConfirmed(false) }} className="min-h-[44px] rounded-xl border border-indigo-200 px-3 text-xs font-semibold text-indigo-700 dark:border-indigo-900 dark:text-indigo-300">Compare identity</button>}
+            </div>}
+            <button type="button" aria-label={"Revoke encryption device " + device.name} disabled={busy || !!pending || !!comparing || !!forgetting} onClick={() => setPending(device)} className="min-h-[44px] rounded-xl border border-rose-200 px-3 text-xs font-semibold text-rose-700 disabled:opacity-50 dark:border-rose-900 dark:text-rose-300">Revoke</button>
           </li>)}
         </ul>
+        {comparing && <form aria-label="Compare public device identity" onSubmit={event => { event.preventDefault(); void compare() }} className="space-y-3 rounded-xl border border-indigo-200 p-4 dark:border-indigo-900">
+          <p className="text-sm font-semibold">Compare {comparing.name}</p>
+          <p className="text-xs text-slate-500 dark:text-zinc-400">Open Security &amp; Login on that device. Copy its own public identity code directly from that browser. Do not use a code supplied by the directory or received through an unverified ChatPlus message.</p>
+          <label htmlFor="peer-identity-code" className="block text-sm font-medium">Other device identity code</label>
+          <textarea id="peer-identity-code" required rows={4} maxLength={512} value={peerCode} onChange={event => { setPeerCode(event.target.value); setConfirmed(false) }} disabled={busy} className="w-full rounded-xl border border-slate-300 bg-transparent p-3 font-mono text-xs dark:border-zinc-700"/>
+          <label className="flex items-start gap-2 text-sm"><input type="checkbox" checked={confirmed} disabled={busy} onChange={event => setConfirmed(event.target.checked)}/><span>I obtained this code independently from the other device.</span></label>
+          <div className="flex flex-wrap gap-2">
+            <button type="button" disabled={busy} onClick={() => { setComparing(null); setPeerCode(""); setConfirmed(false) }} className="min-h-[44px] rounded-xl border border-slate-200 px-4 text-sm dark:border-zinc-700">Cancel</button>
+            <button type="submit" disabled={busy || !confirmed || !peerCode.trim()} className="min-h-[44px] rounded-xl bg-indigo-600 px-4 text-sm font-semibold text-white disabled:opacity-50">Compare and save</button>
+          </div>
+        </form>}
+        {forgetting && <div role="group" aria-label="Remove local identity comparison" className="space-y-3 rounded-xl border border-amber-200 p-4 dark:border-amber-900">
+          <p className="text-sm">Remove the previously compared keys for <strong>{forgetting.name}</strong>? A new independent comparison will be required. Unexpected key changes may indicate impersonation.</p>
+          <div className="flex gap-2"><button type="button" disabled={busy} onClick={() => setForgetting(null)} className="min-h-[44px] rounded-xl border px-3 text-sm">Cancel</button><button type="button" disabled={busy} onClick={() => void forget()} className="min-h-[44px] rounded-xl bg-amber-700 px-3 text-sm text-white">Remove saved keys</button></div>
+        </div>}
         {pending && <div role="group" aria-label="Confirm encryption device revocation" className="space-y-3 rounded-xl border border-rose-200 p-4 dark:border-rose-900">
           <p className="text-sm">Revoke <strong>{pending.name}</strong>? This removes its active registration, but does not erase keys from that device or activate encryption.</p>
           <div className="flex flex-wrap gap-2">

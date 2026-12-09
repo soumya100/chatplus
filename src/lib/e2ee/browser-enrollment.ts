@@ -1,11 +1,13 @@
 "use client"
 
 import { validateEnrollmentStatement, type EnrollmentPublicIdentity, type EnrollmentChallenge } from "./enrollment-contract"
+import { comparePublicIdentity, publicIdentityCode, comparisonStatus, type IdentityPin } from "./identity-comparison"
 
 type LocalDevice = { scope: string; deviceId: string; storeSecret: string }
 type RemoteDevice = EnrollmentPublicIdentity & { revokedAt: number | null }
 const DB_NAME = "chatplus-e2ee-local-devices"
 const STORE = "identities"
+const COMPARISONS = "identity-comparisons"
 
 const hex = (bytes: Uint8Array) => Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("")
 async function accountScope(accountId: string) {
@@ -14,8 +16,11 @@ async function accountScope(accountId: string) {
 }
 function openDatabase(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
-    const request = indexedDB.open(DB_NAME, 1)
-    request.onupgradeneeded = () => request.result.createObjectStore(STORE, { keyPath: "scope" })
+    const request = indexedDB.open(DB_NAME, 2)
+    request.onupgradeneeded = () => {
+      if (!request.result.objectStoreNames.contains(STORE)) request.result.createObjectStore(STORE, { keyPath: "scope" })
+      if (!request.result.objectStoreNames.contains(COMPARISONS)) request.result.createObjectStore(COMPARISONS)
+    }
     request.onsuccess = () => resolve(request.result)
     request.onerror = () => reject(new Error("Unable to access local encryption storage."))
     request.onblocked = () => reject(new Error("Close other ChatPlus tabs and retry."))
@@ -91,4 +96,83 @@ export async function enrollCurrentBrowser(accountId: string, name: string): Pro
       return identity
     } finally { machine.close() }
   })
+}
+
+type IdentitySnapshot = { localIdentity: EnrollmentPublicIdentity | null; code: string; comparisons: Record<string, ReturnType<typeof comparisonStatus>> }
+
+async function readPins(scope: string, deviceId: string): Promise<IdentityPin[]> {
+  const db = await openDatabase()
+  try {
+    return await new Promise((resolve, reject) => {
+      const tx = db.transaction(COMPARISONS, "readonly")
+      const get = tx.objectStore(COMPARISONS).get(JSON.stringify([scope, deviceId]))
+      get.onsuccess = () => resolve(Array.isArray(get.result) ? get.result : [])
+      get.onerror = () => reject(new Error("Unable to load local identity comparisons."))
+    })
+  } finally { db.close() }
+}
+async function writePins(scope: string, deviceId: string, pins: IdentityPin[]) {
+  const db = await openDatabase()
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(COMPARISONS, "readwrite")
+      tx.objectStore(COMPARISONS).put(pins, JSON.stringify([scope, deviceId]))
+      tx.oncomplete = () => resolve()
+      tx.onabort = tx.onerror = () => reject(new Error("Unable to save local identity comparisons."))
+    })
+  } finally { db.close() }
+}
+
+// Read only existing browser identities. Never create a new device or send
+// private keys when inspecting/comparing the directory. Require the current
+// browser's actual SDK keys to match its active registry entry.
+async function withRegisteredBrowser<T>(accountId: string, fn: (scope: string, identity: EnrollmentPublicIdentity, devices: RemoteDevice[]) => Promise<T>): Promise<T | null> {
+  const scope = await accountScope(accountId)
+  return navigator.locks.request("chatplus-e2ee:" + scope, async () => {
+    const directory = await request()
+    if (directory.enabled !== true || directory.accountId !== accountId || !Array.isArray(directory.devices)) throw new Error("Encryption registry is unavailable for this account.")
+    const devices = directory.devices as RemoteDevice[]
+    const record = await localRecord(scope, false)
+    if (!record) return null
+    const own = devices.find(device => device.deviceId === record.deviceId)
+    if (!own || own.revokedAt !== null) return null
+    const sdk = await import("@matrix-org/matrix-sdk-crypto-wasm")
+    await sdk.initAsync()
+    const machine = await sdk.OlmMachine.initialize(new sdk.UserId("@u_" + scope + ":chatplus.invalid"), new sdk.DeviceId(record.deviceId), "chatplus-e2ee-" + scope, record.storeSecret)
+    try {
+      const identity = { deviceId: record.deviceId, name: own.name, ed25519: machine.identityKeys.ed25519.toBase64(), curve25519: machine.identityKeys.curve25519.toBase64() }
+      if (own.ed25519 !== identity.ed25519 || own.curve25519 !== identity.curve25519) throw new Error("Local browser keys do not match the registry. Verification stopped.")
+      return await fn(scope, identity, devices)
+    } finally { machine.close() }
+  })
+}
+
+export async function inspectBrowserIdentity(accountId: string): Promise<IdentitySnapshot> {
+  return await withRegisteredBrowser(accountId, async (scope, identity, devices) => {
+    const pins = await readPins(scope, identity.deviceId)
+    const comparisons = Object.fromEntries(devices.filter(device => device.deviceId !== identity.deviceId).map(device => [device.deviceId, comparisonStatus(device, pins.find(pin => pin.deviceId === device.deviceId))]))
+    return { localIdentity: identity, code: publicIdentityCode(scope, identity), comparisons }
+  }) ?? { localIdentity: null, code: "", comparisons: {} }
+}
+
+export async function saveIdentityComparison(accountId: string, targetId: string, code: string) {
+  const result = await withRegisteredBrowser(accountId, async (scope, identity, devices) => {
+    const target = devices.find(device => device.deviceId === targetId)
+    if (!target) throw new Error("Device registration not found.")
+    const pins = await readPins(scope, identity.deviceId)
+    const previous = pins.find(pin => pin.deviceId === targetId)
+    const pin = comparePublicIdentity(scope, identity.deviceId, target, code, previous)
+    await writePins(scope, identity.deviceId, [...pins.filter(item => item.deviceId !== targetId), pin])
+    return true
+  })
+  if (!result) throw new Error("Register this browser before comparing identities.")
+}
+
+export async function forgetIdentityComparison(accountId: string, targetId: string) {
+  const result = await withRegisteredBrowser(accountId, async (scope, identity) => {
+    const pins = await readPins(scope, identity.deviceId)
+    await writePins(scope, identity.deviceId, pins.filter(pin => pin.deviceId !== targetId))
+    return true
+  })
+  if (!result) throw new Error("Register this browser before managing comparisons.")
 }
