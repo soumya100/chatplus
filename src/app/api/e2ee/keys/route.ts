@@ -38,6 +38,6 @@ export async function POST(req: Request) {
     const result = await publishInitialKeys(session.user.id, session.user.authVersion!, origin, bundle)
     if (result === 0) return json({ message: "Device identity or key signatures rejected." }, 403)
     if (result < 0) return json({ message: "Initial keys already published. Key replenishment is not supported yet." }, 409)
-    return json({ one_time_key_counts: { signed_curve25519: Object.keys(bundle.one_time_keys).length }, encryptionActive: false })
+    return json({ one_time_key_counts: { signed_curve25519: result - 1 }, encryptionActive: false })
   } catch { return json({ message: "Public key publication unavailable." }, 503) }
 }

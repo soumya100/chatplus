@@ -191,7 +191,8 @@ export async function publishBrowserInitialKeys(accountId: string) {
     const response = await fetch("/api/e2ee/keys", { method: "POST", credentials: "same-origin", cache: "no-store", headers: { "Content-Type": "application/json" }, body: pending.body })
     const data = await response.json()
     if (!response.ok) throw new Error(data.message || "Unable to publish initial keys.")
-    if (data.encryptionActive !== false || data.one_time_key_counts?.signed_curve25519 !== Object.keys(bundle.one_time_keys).length) throw new Error("Unexpected key publication response.")
+    const remaining = data.one_time_key_counts?.signed_curve25519
+    if (data.encryptionActive !== false || !Number.isInteger(remaining) || remaining < 0 || remaining > Object.keys(bundle.one_time_keys).length) throw new Error("Unexpected key publication response.")
     await machine.markRequestAsSent(pending.id, pending.type, JSON.stringify({ one_time_key_counts: data.one_time_key_counts }))
     return "Initial public keys published. Message encryption remains inactive."
   })

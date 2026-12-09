@@ -839,10 +839,62 @@ test("E2EE initial key publication is atomic, immutable, idempotent and rejects 
   const args = ["fixture", "2", device.deviceId, device.ed25519, device.curve25519, '{"signed":"bundle"}'];
   await redis(["SET", account, JSON.stringify({ id: "fixture", auth: { sessionVersion: 2 } })]);
   await redis(["HSET", registry, device.deviceId, JSON.stringify(device)]);
-  assert.deepEqual(await Promise.all([evalLua(script,[account,registry,key],args),evalLua(script,[account,registry,key],args)]), ["1","1"]);
-  assert.equal(await evalLua(script,[account,registry,key],[...args.slice(0,5),'{"other":"bundle"}']), "-1");
-  assert.equal(await evalLua(script,[account,registry,key],["fixture","3",...args.slice(2)]), "0");
+  assert.deepEqual(await Promise.all([evalLua(script,[account,registry,key,"e2ee:claimed-prekeys:fixture"],args),evalLua(script,[account,registry,key,"e2ee:claimed-prekeys:fixture"],args)]), ["1","1"]);
+  assert.equal(await evalLua(script,[account,registry,key,"e2ee:claimed-prekeys:fixture"],[...args.slice(0,5),'{"other":"bundle"}']), "-1");
+  assert.equal(await evalLua(script,[account,registry,key,"e2ee:claimed-prekeys:fixture"],["fixture","3",...args.slice(2)]), "0");
   await redis(["HSET",registry,device.deviceId,JSON.stringify({...device,revokedAt:Date.now()})]);
-  assert.equal(await evalLua(script,[account,registry,key],args), "0");
+  assert.equal(await evalLua(script,[account,registry,key,"e2ee:claimed-prekeys:fixture"],args), "0");
   assert.equal(await redis(["GET",key]),args[5]);
+});
+
+
+test("E2EE key distribution enforces mutual friendship, active signed identity, replay and atomic single-use claims", { skip: !enabled }, async () => {
+  await redis(["FLUSHDB"]);
+  const script = lua("src/lib/e2ee/distribution-store.ts", "distributeKeysAtomic");
+  const sender = { deviceId:"sender-device", ed25519:"sender-signing", curve25519:"sender-exchange", revokedAt:null };
+  const target = { deviceId:"target-device", ed25519:"target-signing", curve25519:"target-exchange", revokedAt:null };
+  const signed = { device_id: target.deviceId, keys: { ["ed25519:"+target.deviceId]:target.ed25519, ["curve25519:"+target.deviceId]:target.curve25519 } };
+  const bundle = { device_keys:signed, one_time_keys:{"signed_curve25519:a":{key:"prekey-a"}, "signed_curve25519:b":{key:"prekey-b"}}, fallback_keys:{"signed_curve25519:f":{key:"fallback"}} };
+  const baseKeys=["user:alice","user:bob","registry:alice","registry:bob","user:alice:friends","user:bob:friends"];
+  const args=["alice","bob","2",sender.deviceId,sender.ed25519,sender.curve25519];
+  await redis(["SET",baseKeys[0],JSON.stringify({id:"alice",auth:{sessionVersion:2}})]);
+  await redis(["SET",baseKeys[1],JSON.stringify({id:"bob"})]);
+  await redis(["HSET",baseKeys[2],sender.deviceId,JSON.stringify(sender)]);
+  await redis(["HSET",baseKeys[3],target.deviceId,JSON.stringify(target)]);
+  await redis(["SET","bundle:bob",JSON.stringify(bundle)]);
+  const call = (action,nonce) => evalLua(script,[...baseKeys,"nonce:"+nonce,"bundle:bob",...(action==="claim"?["claimed:bob"]:[])],[...args,action,target.deviceId]);
+  assert.equal((await call("query","denied"))[0],"0");
+  await redis(["SADD",baseKeys[4],"bob"]);
+  assert.equal((await call("query","one-sided"))[0],"0");
+  await redis(["SADD",baseKeys[5],"alice"]);
+  const query=await call("query","query");
+  assert.equal(query[0],"1");
+  assert.deepEqual(JSON.parse(query[1]),{[target.deviceId]:signed});
+  assert.equal((await call("query","query"))[0],"-1");
+  const claims=await Promise.all([call("claim","claim1"),call("claim","claim2"),call("claim","claim3")]);
+  const values=claims.flatMap(result=>Object.values(JSON.parse(result[1])).flatMap(record=>Object.keys(record)));
+  assert.deepEqual(values.sort(),["signed_curve25519:a","signed_curve25519:b"]);
+  assert.equal((await call("claim","claim1"))[0],"-1");
+  assert.deepEqual(JSON.parse((await call("claim","exhausted"))[1]),{});
+  assert.equal(await redis(["HLEN","claimed:bob"]),"2");
+  await redis(["HSET",baseKeys[3],target.deviceId,JSON.stringify({...target,revokedAt:Date.now()})]);
+  assert.deepEqual(JSON.parse((await call("query","revoked-target"))[1]),{});
+  await redis(["HSET",baseKeys[2],sender.deviceId,JSON.stringify({...sender,revokedAt:Date.now()})]);
+  assert.equal((await call("claim","revoked-sender"))[0],"0");
+});
+
+test("E2EE initial upload retries never count already claimed prekeys as available", { skip: !enabled }, async () => {
+  await redis(["FLUSHDB"]);
+  const script = lua("src/lib/e2ee/prekey-store.ts", "publishInitialKeysAtomic");
+  const account="user:fixture", registry="registry:fixture", key="bundle:fixture", consumed="claimed:fixture";
+  const device={deviceId:"fixture-device",ed25519:"signing",curve25519:"exchange",revokedAt:null};
+  const bundle=JSON.stringify({one_time_keys:{a:{key:"a"},b:{key:"b"}}});
+  const args=["fixture","2",device.deviceId,device.ed25519,device.curve25519,bundle];
+  await redis(["SET",account,JSON.stringify({id:"fixture",auth:{sessionVersion:2}})]);
+  await redis(["HSET",registry,device.deviceId,JSON.stringify(device)]);
+  assert.equal(await evalLua(script,[account,registry,key,consumed],args),"3");
+  await redis(["HSET",consumed,"a","1"]);
+  assert.equal(await evalLua(script,[account,registry,key,consumed],args),"2");
+  await redis(["HSET",consumed,"b","1"]);
+  assert.equal(await evalLua(script,[account,registry,key,consumed],args),"1");
 });
