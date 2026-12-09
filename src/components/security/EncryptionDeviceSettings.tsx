@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useState } from "react"
 import { ShieldCheck, Smartphone, Loader2, RefreshCw } from "lucide-react"
 import { QRCodeSVG } from "qrcode.react"
-import { enrollCurrentBrowser, inspectBrowserIdentity, saveIdentityComparison, forgetIdentityComparison } from "@/lib/e2ee/browser-enrollment"
+import { enrollCurrentBrowser, inspectBrowserIdentity, saveIdentityComparison, forgetIdentityComparison, publishBrowserInitialKeys } from "@/lib/e2ee/browser-enrollment"
 import type { ComparisonStatus } from "@/lib/e2ee/identity-comparison"
 import type { EnrollmentPublicIdentity } from "@/lib/e2ee/enrollment-contract"
 
@@ -67,6 +67,16 @@ export default function EncryptionDeviceSettings() {
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Unable to enroll browser.")
     } finally { setBusy(false) }
+  }
+
+  async function publishKeys() {
+    if (!accountId || !localIdentity || busy) return
+    setBusy(true)
+    setError("")
+    setMessage("")
+    try { setMessage(await publishBrowserInitialKeys(accountId)) }
+    catch (cause) { setError(cause instanceof Error ? cause.message : "Public key publication failed.") }
+    finally { setBusy(false) }
   }
 
   async function compare() {
@@ -147,6 +157,11 @@ export default function EncryptionDeviceSettings() {
           </div>
           <p className="text-xs text-slate-500 dark:text-zinc-400">Clearing browser data can permanently lose these keys. Recovery and encrypted messaging are not active.</p>
         </form>
+        {localIdentity && <div className="space-y-2 rounded-xl border border-slate-200 p-3 dark:border-zinc-700">
+          <p className="text-sm font-medium">Initial public keys</p>
+          <p className="text-xs text-slate-500 dark:text-zinc-400">Publish the signed device and one-time public keys for this browser. Key claiming, replenishment and message encryption are not active.</p>
+          <button type="button" disabled={busy} onClick={() => void publishKeys()} className="min-h-[44px] rounded-xl border border-indigo-200 px-3 text-xs font-semibold text-indigo-700 disabled:opacity-50 dark:border-indigo-900 dark:text-indigo-300">Publish initial keys</button>
+        </div>}
         {localIdentity && <details className="space-y-3 rounded-xl border border-slate-200 p-3 dark:border-zinc-700">
           <summary className="cursor-pointer text-sm font-medium">This browser&apos;s public identity</summary>
           <p className="text-xs text-slate-500 dark:text-zinc-400">Compare this code directly on another device you control, or transfer it using a separate trusted channel. This QR is not a verified device-linking or trust protocol. It contains public identity keys only.</p>

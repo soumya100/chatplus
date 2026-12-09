@@ -11,6 +11,8 @@ import { chromium, firefox, webkit, devices } from "playwright";
 const policyDir = await mkdtemp(resolve(".policy-"));
 await copyFile(new URL("../../src/lib/e2ee/device-policy.ts", import.meta.url), resolve(policyDir, "policy.mts"));
 const policy = await import(pathToFileURL(resolve(policyDir, "policy.mts")).href);
+await copyFile(new URL("../../src/lib/e2ee/prekey-policy.ts", import.meta.url), resolve(policyDir, "prekey-policy.mts"));
+const prekeyPolicy = await import(pathToFileURL(resolve(policyDir, "prekey-policy.mts")).href);
 const root = resolve("node_modules/@matrix-org/matrix-sdk-crypto-wasm");
 const allowed = new Map([
   ["/crypto/index.mjs", ["index.mjs", "text/javascript"]],
@@ -184,6 +186,15 @@ async function scenario(name, engine, options = {}) {
     assert.equal(new Set([aKey, bKey, xKey]).size, 3);
     const [aIdentity, bIdentity] = await Promise.all([proveEnrollment(a, alice), proveEnrollment(b, bob)]);
     const [aBundle, bBundle] = await Promise.all([upload(a), upload(b)]);
+    for (const [bundle, identity, actor] of [[aBundle, aIdentity, alice], [bBundle, bIdentity, bob]]) {
+      const validated = prekeyPolicy.initialKeyUploadSchema.parse(bundle);
+      assert.equal(prekeyPolicy.verifyInitialKeyUpload(validated, {...identity, revokedAt:null}, actor.user), true, "actual SDK signed upload must validate");
+      assert.equal(prekeyPolicy.verifyInitialKeyUpload(validated, {...identity, revokedAt:Date.now()}, actor.user), false);
+      const altered = structuredClone(validated);
+      const first = Object.keys(altered.one_time_keys)[0];
+      altered.one_time_keys[first].key = Buffer.alloc(32, 11).toString("base64").replace(/=+$/, "");
+      assert.equal(prekeyPolicy.verifyInitialKeyUpload(altered, {...identity, revokedAt:null}, actor.user), false);
+    }
     await learn(a, bob, bBundle);
     await learn(b, alice, aBundle);
     assert.equal(await comparePeerIdentity(a, bob, { ...bIdentity, ed25519: aIdentity.ed25519 }), false, "mismatched independently obtained key must not be trusted");

@@ -829,3 +829,20 @@ test("E2EE device registry atomically consumes proof challenges, rejects duplica
   assert.equal(await evalLua(register, [challengeKey, registry, account], args), "-1");
   assert.equal(JSON.parse(await redis(["HGET", registry, device.deviceId])).revokedAt, now);
 });
+
+
+test("E2EE initial key publication is atomic, immutable, idempotent and rejects revoked devices", { skip: !enabled }, async () => {
+  await redis(["FLUSHDB"]);
+  const script = lua("src/lib/e2ee/prekey-store.ts", "publishInitialKeysAtomic");
+  const account = "user:fixture", registry = "e2ee:devices:fixture", key = "e2ee:initial-keys:fixture";
+  const device = { deviceId: "fixture-device", ed25519: "signing", curve25519: "exchange", revokedAt: null };
+  const args = ["fixture", "2", device.deviceId, device.ed25519, device.curve25519, '{"signed":"bundle"}'];
+  await redis(["SET", account, JSON.stringify({ id: "fixture", auth: { sessionVersion: 2 } })]);
+  await redis(["HSET", registry, device.deviceId, JSON.stringify(device)]);
+  assert.deepEqual(await Promise.all([evalLua(script,[account,registry,key],args),evalLua(script,[account,registry,key],args)]), ["1","1"]);
+  assert.equal(await evalLua(script,[account,registry,key],[...args.slice(0,5),'{"other":"bundle"}']), "-1");
+  assert.equal(await evalLua(script,[account,registry,key],["fixture","3",...args.slice(2)]), "0");
+  await redis(["HSET",registry,device.deviceId,JSON.stringify({...device,revokedAt:Date.now()})]);
+  assert.equal(await evalLua(script,[account,registry,key],args), "0");
+  assert.equal(await redis(["GET",key]),args[5]);
+});

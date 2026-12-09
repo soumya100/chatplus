@@ -126,7 +126,7 @@ async function writePins(scope: string, deviceId: string, pins: IdentityPin[]) {
 // Read only existing browser identities. Never create a new device or send
 // private keys when inspecting/comparing the directory. Require the current
 // browser's actual SDK keys to match its active registry entry.
-async function withRegisteredBrowser<T>(accountId: string, fn: (scope: string, identity: EnrollmentPublicIdentity, devices: RemoteDevice[]) => Promise<T>): Promise<T | null> {
+async function withRegisteredBrowser<T>(accountId: string, fn: (scope: string, identity: EnrollmentPublicIdentity, devices: RemoteDevice[], machine: import("@matrix-org/matrix-sdk-crypto-wasm").OlmMachine) => Promise<T>): Promise<T | null> {
   const scope = await accountScope(accountId)
   return navigator.locks.request("chatplus-e2ee:" + scope, async () => {
     const directory = await request()
@@ -142,7 +142,7 @@ async function withRegisteredBrowser<T>(accountId: string, fn: (scope: string, i
     try {
       const identity = { deviceId: record.deviceId, name: own.name, ed25519: machine.identityKeys.ed25519.toBase64(), curve25519: machine.identityKeys.curve25519.toBase64() }
       if (own.ed25519 !== identity.ed25519 || own.curve25519 !== identity.curve25519) throw new Error("Local browser keys do not match the registry. Verification stopped.")
-      return await fn(scope, identity, devices)
+      return await fn(scope, identity, devices, machine)
     } finally { machine.close() }
   })
 }
@@ -175,4 +175,26 @@ export async function forgetIdentityComparison(accountId: string, targetId: stri
     return true
   })
   if (!result) throw new Error("Register this browser before managing comparisons.")
+}
+
+
+// Publish only the SDK's pending initial public-key request. Never acknowledge
+// an upload locally until the server has durably accepted the signed bundle.
+export async function publishBrowserInitialKeys(accountId: string) {
+  const result = await withRegisteredBrowser(accountId, async (_scope, identity, _devices, machine) => {
+    const sdk = await import("@matrix-org/matrix-sdk-crypto-wasm")
+    const pending = (await machine.outgoingRequests()).find(req => req instanceof sdk.KeysUploadRequest)
+    if (!pending) return "No pending key upload."
+    if (!(pending instanceof sdk.KeysUploadRequest) || !pending.id) throw new Error("Invalid SDK key request.")
+    const bundle = JSON.parse(pending.body)
+    if (bundle.device_keys?.device_id !== identity.deviceId || !Object.keys(bundle.one_time_keys || {}).length) throw new Error("Only initial device-key publication is supported. Replenishment is not active.")
+    const response = await fetch("/api/e2ee/keys", { method: "POST", credentials: "same-origin", cache: "no-store", headers: { "Content-Type": "application/json" }, body: pending.body })
+    const data = await response.json()
+    if (!response.ok) throw new Error(data.message || "Unable to publish initial keys.")
+    if (data.encryptionActive !== false || data.one_time_key_counts?.signed_curve25519 !== Object.keys(bundle.one_time_keys).length) throw new Error("Unexpected key publication response.")
+    await machine.markRequestAsSent(pending.id, pending.type, JSON.stringify({ one_time_key_counts: data.one_time_key_counts }))
+    return "Initial public keys published. Message encryption remains inactive."
+  })
+  if (result === null) throw new Error("Register this browser first.")
+  return result
 }
