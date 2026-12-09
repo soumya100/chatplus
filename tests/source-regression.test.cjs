@@ -16,7 +16,7 @@ function walk(directory) {
 test("the API route inventory is complete and every route exports an HTTP handler", () => {
   const apiRoot = path.join(root, "src/app/api");
   const routes = walk(apiRoot).filter(file => /route\.(ts|js)$/.test(file));
-  assert.equal(routes.length, 57, "update this inventory assertion when adding or removing API routes");
+  assert.equal(routes.length, 58, "update this inventory assertion when adding or removing API routes");
 
   for (const file of routes) {
     const source = fs.readFileSync(file, "utf8");
@@ -763,4 +763,18 @@ test("mobile navigation exposes AI Assistant above chats with active state and d
   assert.match(e2e, /for \(const width of \[360, 393\]\)/);
   assert.match(e2e, /await aiLink\.click\(\)/);
   assert.match(e2e, /await expect\(drawer\)\.toBeHidden\(\)/);
+});
+
+
+test("experimental encryption settings never advertise registered devices as verified or messaging as encrypted", () => {
+  const ui = read("src/components/security/EncryptionDeviceSettings.tsx");
+  const settings = read("src/app/(dashboard)/dashboard/security/page.tsx");
+  const route = read("src/app/api/e2ee/devices/route.ts");
+  assert.match(settings, /<EncryptionDeviceSettings\s*\/>/);
+  assert.match(ui, /Message encryption is not active/);
+  assert.match(ui, /if \(!enabled && !error\) return null/);
+  assert.match(ui, /Confirm encryption device revocation/);
+  assert.match(ui, /action: "revoke", deviceId: pending.deviceId/);
+  assert.match(route, /encryptionActive: false/);
+  assert.match(route, /recentDeviceSession\(session.user\)/);
 });

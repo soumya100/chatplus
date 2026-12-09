@@ -2,10 +2,15 @@
 // Only synthetic identities and localhost; no credentials or external service.
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
-import { readFile } from "node:fs/promises";
+import { readFile, copyFile, mkdtemp, rm } from "node:fs/promises";
+import { pathToFileURL } from "node:url";
 import { resolve } from "node:path";
 import { chromium, firefox, webkit, devices } from "playwright";
 
+// Import the exact application policy in this isolated dependency environment.
+const policyDir = await mkdtemp(resolve(".policy-"));
+await copyFile(new URL("../../src/lib/e2ee/device-policy.ts", import.meta.url), resolve(policyDir, "policy.mts"));
+const policy = await import(pathToFileURL(resolve(policyDir, "policy.mts")).href);
 const root = resolve("node_modules/@matrix-org/matrix-sdk-crypto-wasm");
 const allowed = new Map([
   ["/crypto/index.mjs", ["index.mjs", "text/javascript"]],
@@ -31,9 +36,9 @@ await new Promise((resolve, reject) => {
   server.listen(0, "127.0.0.1", resolve);
 });
 const origin = "http://127.0.0.1:" + server.address().port;
-const alice = { user: "@alice:fixture.invalid", device: "ALICE", store: "fixture-alice" };
-const bob = { user: "@bob:fixture.invalid", device: "BOB", store: "fixture-bob" };
-const outsider = { user: "@outsider:fixture.invalid", device: "OUTSIDER", store: "fixture-outsider" };
+const alice = { user: "@alice:fixture.invalid", device: "ALICE_DEV", store: "fixture-alice" };
+const bob = { user: "@bob:fixture.invalid", device: "BOB_DEV1", store: "fixture-bob" };
+const outsider = { user: "@outsider:fixture.invalid", device: "OUTSIDER_DEV", store: "fixture-outsider" };
 const room = "!direct:fixture.invalid";
 const otherRoom = "!other:fixture.invalid";
 
@@ -47,6 +52,43 @@ async function boot(page, identity) {
     globalThis.fixture = { sdk, machine };
     return machine.identityKeys.ed25519.toBase64();
   }, identity);
+}
+
+async function publicIdentity(page, identity) {
+  return page.evaluate(({ device }) => {
+    const { machine } = globalThis.fixture;
+    return { deviceId: device, name: "Fixture device", ed25519: machine.identityKeys.ed25519.toBase64(), curve25519: machine.identityKeys.curve25519.toBase64() };
+  }, identity);
+}
+
+async function proveEnrollment(page, identity) {
+  const device = policy.devicePublicSchema.parse(await publicIdentity(page, identity));
+  const challenge = { userId: identity.user, authVersion: 2, origin: "https://fixture.invalid",
+    challengeId: crypto.randomUUID().replaceAll("-", "") + crypto.randomUUID().replaceAll("-", ""), expiresAt: Date.now() + 120_000, device };
+  const statement = policy.registrationStatement(challenge);
+  const signature = await page.evaluate(async ({ statement, identity }) => {
+    const { sdk, machine } = globalThis.fixture;
+    const signatures = await machine.sign(statement);
+    return signatures.getSignature(new sdk.UserId(identity.user), new sdk.DeviceKeyId("ed25519:" + identity.device)).toBase64();
+  }, { statement, identity });
+  assert.ok(policy.deviceRequestSchema.safeParse({ action: "register", challengeId: challenge.challengeId, signature }).success);
+  assert.equal(policy.verifyDeviceRegistration(challenge, signature), true, "actual browser SDK signature must pass application policy");
+  assert.equal(policy.verifyDeviceRegistration({ ...challenge, userId: "@other:fixture.invalid" }, signature), false);
+  assert.equal(policy.verifyDeviceRegistration({ ...challenge, authVersion: 3 }, signature), false);
+  assert.equal(policy.verifyDeviceRegistration({ ...challenge, device: { ...device, curve25519: Buffer.alloc(32, 9).toString("base64").replace(/=+$/, "") } }, signature), false);
+  return device;
+}
+
+// Simulates an independent, authenticated human comparison channel in the fixture.
+// Do not use the key directory itself as the verification source in production.
+async function comparePeerIdentity(page, identity, expected) {
+  return page.evaluate(async ({ identity, expected }) => {
+    const { sdk, machine } = globalThis.fixture;
+    const peer = await machine.getDevice(new sdk.UserId(identity.user), new sdk.DeviceId(identity.device));
+    if (!peer || peer.ed25519Key?.toBase64() !== expected.ed25519 || peer.curve25519Key?.toBase64() !== expected.curve25519) return false;
+    await peer.setLocalTrust(sdk.LocalTrust.Verified);
+    return peer.isLocallyTrusted();
+  }, { identity, expected });
 }
 
 async function upload(page) {
@@ -140,9 +182,13 @@ async function scenario(name, engine, options = {}) {
     // All pages use independent IndexedDB and WASM state.
     const [aKey, bKey, xKey] = await Promise.all([boot(a, alice), boot(b, bob), boot(x, outsider)]);
     assert.equal(new Set([aKey, bKey, xKey]).size, 3);
+    const [aIdentity, bIdentity] = await Promise.all([proveEnrollment(a, alice), proveEnrollment(b, bob)]);
     const [aBundle, bBundle] = await Promise.all([upload(a), upload(b)]);
     await learn(a, bob, bBundle);
     await learn(b, alice, aBundle);
+    assert.equal(await comparePeerIdentity(a, bob, { ...bIdentity, ed25519: aIdentity.ed25519 }), false, "mismatched independently obtained key must not be trusted");
+    assert.equal(await comparePeerIdentity(a, bob, bIdentity), true);
+    assert.equal(await comparePeerIdentity(b, alice, aIdentity), true);
     await establish(a, b, bob, bBundle, alice);
 
     const first = "fixture confidential " + crypto.randomUUID();
@@ -165,7 +211,7 @@ async function scenario(name, engine, options = {}) {
     await b.evaluate(() => globalThis.fixture.machine.close());
     assert.equal(await boot(b, bob), bKey, "device identity survives reload");
     assert.equal(await decrypt(b, e1), first, "room keys survive reload");
-    console.log(name + ": independent devices, Olm key delivery, Megolm ciphertext, wrong-room/outsider/tamper rejection, out-of-order messages, IndexedDB restart PASS");
+    console.log(name + ": independent devices, signed enrollment proof, key comparison, Olm key delivery, Megolm ciphertext, wrong-room/outsider/tamper rejection, out-of-order messages, IndexedDB restart PASS");
   } finally {
     await browser.close();
   }
@@ -178,4 +224,5 @@ try {
   for (const [name, engine, options] of profiles) await scenario(name, engine, options);
 } finally {
   await new Promise(resolve => server.close(resolve));
+  await rm(policyDir, { recursive: true, force: true });
 }
