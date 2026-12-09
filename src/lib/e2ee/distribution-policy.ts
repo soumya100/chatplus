@@ -1,6 +1,8 @@
 import { createPublicKey, verify } from "node:crypto"
 import { z } from "zod"
 import { deviceIdSchema } from "./device-policy"
+import { distributionStatement } from "./distribution-contract"
+export { distributionStatement } from "./distribution-contract"
 
 const accountId = z.string().regex(/^[A-Za-z0-9_-]{1,128}$/)
 const proof = {
@@ -15,11 +17,6 @@ export const distributionRequestSchema = z.discriminatedUnion("action", [
   z.object({ ...proof, action: z.literal("claim"), targetDeviceId: deviceIdSchema }).strict(),
 ])
 export type DistributionRequest = z.infer<typeof distributionRequestSchema>
-
-export function distributionStatement(origin: string, actor: string, authVersion: number, request: Omit<DistributionRequest, "signature"> & { targetDeviceId?: string }) {
-  return JSON.stringify(["chatplus-e2ee-key-distribution-v1", origin, actor, authVersion, request.action,
-    request.senderDeviceId, request.targetAccountId, request.targetDeviceId || "", request.timestamp, request.nonce])
-}
 
 export function verifyDistributionRequest(origin: string, actor: string, authVersion: number, request: DistributionRequest, signingKey: string, now = Date.now()) {
   try {

@@ -2,6 +2,7 @@
 
 import { validateEnrollmentStatement, type EnrollmentPublicIdentity, type EnrollmentChallenge } from "./enrollment-contract"
 import { comparePublicIdentity, publicIdentityCode, comparisonStatus, type IdentityPin } from "./identity-comparison"
+import { distributionStatement, validateDeviceQuery, validatePrekeyClaim, type DistributionProof } from "./distribution-contract"
 
 type LocalDevice = { scope: string; deviceId: string; storeSecret: string }
 type RemoteDevice = EnrollmentPublicIdentity & { revokedAt: number | null }
@@ -100,23 +101,23 @@ export async function enrollCurrentBrowser(accountId: string, name: string): Pro
 
 type IdentitySnapshot = { localIdentity: EnrollmentPublicIdentity | null; code: string; comparisons: Record<string, ReturnType<typeof comparisonStatus>> }
 
-async function readPins(scope: string, deviceId: string): Promise<IdentityPin[]> {
+async function readPins(scope: string, deviceId: string, peerScope?: string): Promise<IdentityPin[]> {
   const db = await openDatabase()
   try {
     return await new Promise((resolve, reject) => {
       const tx = db.transaction(COMPARISONS, "readonly")
-      const get = tx.objectStore(COMPARISONS).get(JSON.stringify([scope, deviceId]))
+      const get = tx.objectStore(COMPARISONS).get(peerScope ? JSON.stringify([scope, deviceId, peerScope]) : JSON.stringify([scope, deviceId]))
       get.onsuccess = () => resolve(Array.isArray(get.result) ? get.result : [])
       get.onerror = () => reject(new Error("Unable to load local identity comparisons."))
     })
   } finally { db.close() }
 }
-async function writePins(scope: string, deviceId: string, pins: IdentityPin[]) {
+async function writePins(scope: string, deviceId: string, pins: IdentityPin[], peerScope?: string) {
   const db = await openDatabase()
   try {
     await new Promise<void>((resolve, reject) => {
       const tx = db.transaction(COMPARISONS, "readwrite")
-      tx.objectStore(COMPARISONS).put(pins, JSON.stringify([scope, deviceId]))
+      tx.objectStore(COMPARISONS).put(pins, peerScope ? JSON.stringify([scope, deviceId, peerScope]) : JSON.stringify([scope, deviceId]))
       tx.oncomplete = () => resolve()
       tx.onabort = tx.onerror = () => reject(new Error("Unable to save local identity comparisons."))
     })
@@ -126,7 +127,7 @@ async function writePins(scope: string, deviceId: string, pins: IdentityPin[]) {
 // Read only existing browser identities. Never create a new device or send
 // private keys when inspecting/comparing the directory. Require the current
 // browser's actual SDK keys to match its active registry entry.
-async function withRegisteredBrowser<T>(accountId: string, fn: (scope: string, identity: EnrollmentPublicIdentity, devices: RemoteDevice[], machine: import("@matrix-org/matrix-sdk-crypto-wasm").OlmMachine) => Promise<T>): Promise<T | null> {
+async function withRegisteredBrowser<T>(accountId: string, fn: (scope: string, identity: EnrollmentPublicIdentity, devices: RemoteDevice[], machine: import("@matrix-org/matrix-sdk-crypto-wasm").OlmMachine, authVersion: number) => Promise<T>): Promise<T | null> {
   const scope = await accountScope(accountId)
   return navigator.locks.request("chatplus-e2ee:" + scope, async () => {
     const directory = await request()
@@ -142,7 +143,7 @@ async function withRegisteredBrowser<T>(accountId: string, fn: (scope: string, i
     try {
       const identity = { deviceId: record.deviceId, name: own.name, ed25519: machine.identityKeys.ed25519.toBase64(), curve25519: machine.identityKeys.curve25519.toBase64() }
       if (own.ed25519 !== identity.ed25519 || own.curve25519 !== identity.curve25519) throw new Error("Local browser keys do not match the registry. Verification stopped.")
-      return await fn(scope, identity, devices, machine)
+      return await fn(scope, identity, devices, machine, directory.authVersion)
     } finally { machine.close() }
   })
 }
@@ -195,6 +196,91 @@ export async function publishBrowserInitialKeys(accountId: string) {
     if (data.encryptionActive !== false || !Number.isInteger(remaining) || remaining < 0 || remaining > Object.keys(bundle.one_time_keys).length) throw new Error("Unexpected key publication response.")
     await machine.markRequestAsSent(pending.id, pending.type, JSON.stringify({ one_time_key_counts: data.one_time_key_counts }))
     return "Initial public keys published. Message encryption remains inactive."
+  })
+  if (result === null) throw new Error("Register this browser first.")
+  return result
+}
+
+type Machine = import("@matrix-org/matrix-sdk-crypto-wasm").OlmMachine
+export type PeerDevice = EnrollmentPublicIdentity & { comparison: ReturnType<typeof comparisonStatus> }
+
+async function signedDistribution(machine: Machine, scope: string, accountId: string, authVersion: number, senderDeviceId: string, targetAccountId: string, action: "query" | "claim", targetDeviceId?: string): Promise<unknown> {
+  if (!Number.isSafeInteger(authVersion) || authVersion < 0 || !/^[A-Za-z0-9_-]{1,128}$/.test(targetAccountId) || targetAccountId === accountId) throw new Error("Invalid peer account or session.")
+  const sdk = await import("@matrix-org/matrix-sdk-crypto-wasm")
+  const proof: DistributionProof = { action, senderDeviceId, targetAccountId, timestamp: Date.now(), nonce: hex(crypto.getRandomValues(new Uint8Array(32))), ...(targetDeviceId ? { targetDeviceId } : {}) }
+  const statement = distributionStatement(location.origin, accountId, authVersion, proof)
+  const signature = (await machine.sign(statement)).getSignature(new sdk.UserId("@u_" + scope + ":chatplus.invalid"), new sdk.DeviceKeyId("ed25519:" + senderDeviceId))
+  if (!signature) throw new Error("Unable to sign key request.")
+  const response = await fetch("/api/e2ee/key-distribution", { method: "POST", credentials: "same-origin", cache: "no-store", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...proof, signature: signature.toBase64() }) })
+  const data = await response.json()
+  if (!response.ok) throw new Error(data.message || "Key distribution unavailable.")
+  return data
+}
+
+async function queryPeer(machine: Machine, scope: string, identity: EnrollmentPublicIdentity, accountId: string, authVersion: number, target: string) {
+  const sdk = await import("@matrix-org/matrix-sdk-crypto-wasm")
+  const peerScope = await accountScope(target)
+  const user = "@u_" + peerScope + ":chatplus.invalid"
+  const raw = await signedDistribution(machine, scope, accountId, authVersion, identity.deviceId, target, "query")
+  const result = validateDeviceQuery(raw, user)
+  const pending = machine.queryKeysForUsers([new sdk.UserId(user)])
+  if (!pending.id) throw new Error("Missing SDK query request.")
+  await machine.markRequestAsSent(pending.id, pending.type, JSON.stringify(result))
+  const pins = await readPins(scope, identity.deviceId, peerScope)
+  const devices: PeerDevice[] = []
+  for (const [deviceId, bundle] of Object.entries(result.device_keys[user])) {
+    const device = await machine.getDevice(new sdk.UserId(user), new sdk.DeviceId(deviceId))
+    if (!device || device.ed25519Key?.toBase64() !== bundle.keys["ed25519:" + deviceId] ||
+        device.curve25519Key?.toBase64() !== bundle.keys["curve25519:" + deviceId]) throw new Error("SDK rejected peer identity.")
+    const entry = { deviceId, name: deviceId, ed25519: bundle.keys["ed25519:" + deviceId], curve25519: bundle.keys["curve25519:" + deviceId], revokedAt: null }
+    devices.push({ ...entry, comparison: comparisonStatus(entry, pins.find(pin => pin.deviceId === deviceId)) })
+  }
+  return { peerScope, user, devices, pins }
+}
+
+export async function inspectPeerDevices(accountId: string, target: string): Promise<PeerDevice[]> {
+  const result = await withRegisteredBrowser(accountId, async (scope, identity, _devices, machine, version) =>
+    (await queryPeer(machine, scope, identity, accountId, version, target)).devices)
+  if (!result) throw new Error("Register this browser first.")
+  return result
+}
+
+export async function comparePeerDevice(accountId: string, target: string, deviceId: string, code: string) {
+  const result = await withRegisteredBrowser(accountId, async (scope, identity, _devices, machine, version) => {
+    const peer = await queryPeer(machine, scope, identity, accountId, version, target)
+    const device = peer.devices.find(item => item.deviceId === deviceId)
+    if (!device) throw new Error("Peer device is unavailable.")
+    const pin = comparePublicIdentity(peer.peerScope, "", { ...device, revokedAt: null }, code, peer.pins.find(item => item.deviceId === deviceId))
+    await writePins(scope, identity.deviceId, [...peer.pins.filter(item => item.deviceId !== deviceId), pin], peer.peerScope)
+    return true
+  })
+  if (!result) throw new Error("Register this browser first.")
+}
+
+// Establish Olm sessions only for independently compared devices. Never share
+// room keys or send messages in this experimental preparation operation.
+export async function preparePeerSessions(accountId: string, target: string) {
+  const result = await withRegisteredBrowser(accountId, async (scope, identity, _devices, machine, version) => {
+    const sdk = await import("@matrix-org/matrix-sdk-crypto-wasm")
+    const peer = await queryPeer(machine, scope, identity, accountId, version, target)
+    if (!peer.devices.length || peer.devices.some(device => device.comparison !== "matched")) throw new Error("Independently compare every active peer device before preparing sessions.")
+    const pending = await machine.getMissingSessions([new sdk.UserId(peer.user)])
+    if (!pending) return "No missing peer sessions. Message encryption remains inactive."
+    if (!pending.id) throw new Error("Missing SDK claim request.")
+    const body = JSON.parse(pending.body)
+    const requested = body.one_time_keys?.[peer.user]
+    if (!requested || Object.keys(body.one_time_keys).length !== 1 || !Object.keys(requested).length ||
+        Object.entries(requested).some(([id, algorithm]) => algorithm !== "signed_curve25519" || !peer.devices.some(device => device.deviceId === id))) throw new Error("SDK requested an unexpected or unverified device.")
+    const claimed: Record<string, unknown> = Object.create(null)
+    for (const id of Object.keys(requested)) {
+      const raw = await signedDistribution(machine, scope, accountId, version, identity.deviceId, target, "claim", id)
+      claimed[id] = validatePrekeyClaim(raw, peer.user, id)
+    }
+    await machine.markRequestAsSent(pending.id, pending.type, JSON.stringify({ one_time_keys: { [peer.user]: claimed }, failures: {} }))
+    // SDK can reject an invalid prekey signature without throwing. Re-check
+    // missing sessions rather than reporting success on HTTP 200 alone.
+    if (await machine.getMissingSessions([new sdk.UserId(peer.user)])) throw new Error("SDK still requires peer sessions. No messages were sent.")
+    return "Peer session preparation completed. Message encryption remains inactive."
   })
   if (result === null) throw new Error("Register this browser first.")
   return result

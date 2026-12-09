@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useState } from "react"
 import { ShieldCheck, Smartphone, Loader2, RefreshCw } from "lucide-react"
 import { QRCodeSVG } from "qrcode.react"
-import { enrollCurrentBrowser, inspectBrowserIdentity, saveIdentityComparison, forgetIdentityComparison, publishBrowserInitialKeys } from "@/lib/e2ee/browser-enrollment"
+import { enrollCurrentBrowser, inspectBrowserIdentity, saveIdentityComparison, forgetIdentityComparison, publishBrowserInitialKeys, inspectPeerDevices, comparePeerDevice, preparePeerSessions, type PeerDevice } from "@/lib/e2ee/browser-enrollment"
 import type { ComparisonStatus } from "@/lib/e2ee/identity-comparison"
 import type { EnrollmentPublicIdentity } from "@/lib/e2ee/enrollment-contract"
 
@@ -11,6 +11,13 @@ type RegisteredDevice = { deviceId: string; name: string; createdAt: number; rev
 
 export default function EncryptionDeviceSettings() {
   const [enabled, setEnabled] = useState(false)
+  const [distributionEnabled, setDistributionEnabled] = useState(false)
+  const [friends, setFriends] = useState<{ id: string; name: string }[]>([])
+  const [peer, setPeer] = useState("")
+  const [peerDevices, setPeerDevices] = useState<PeerDevice[]>([])
+  const [peerDevice, setPeerDevice] = useState("")
+  const [remoteCode, setRemoteCode] = useState("")
+  const [remoteConfirmed, setRemoteConfirmed] = useState(false)
   const [accountId, setAccountId] = useState("")
   const [name, setName] = useState("")
   const [localIdentity, setLocalIdentity] = useState<EnrollmentPublicIdentity | null>(null)
@@ -31,6 +38,11 @@ export default function EncryptionDeviceSettings() {
     const data = await response.json()
     if (!response.ok) throw new Error(data.message || "Unable to load encryption devices.")
     setEnabled(data.enabled === true)
+    setDistributionEnabled(data.keyDistributionEnabled === true)
+    setPeerDevices([])
+    setPeerDevice("")
+    setRemoteCode("")
+    setRemoteConfirmed(false)
     const nextAccount = data.enabled === true && typeof data.accountId === "string" ? data.accountId : ""
     setAccountId(nextAccount)
     setLocalIdentity(null)
@@ -44,6 +56,12 @@ export default function EncryptionDeviceSettings() {
         setLocalIdentity(snapshot.localIdentity)
         setIdentityCode(snapshot.code)
         setComparisons(snapshot.comparisons)
+        if (snapshot.localIdentity && data.keyDistributionEnabled === true) {
+          const response = await fetch("/api/friends/list", { cache: "no-store" })
+          if (!response.ok) throw new Error("Unable to load friends for peer comparison.")
+          const list = await response.json()
+          setFriends(Array.isArray(list) ? list.filter(item => typeof item?.id === "string" && typeof item?.name === "string").map(item => ({ id: item.id, name: item.name })) : [])
+        }
       } catch (cause) {
         setError(cause instanceof Error ? cause.message : "Local identity inspection failed.")
       }
@@ -66,6 +84,28 @@ export default function EncryptionDeviceSettings() {
       setName("")
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Unable to enroll browser.")
+    } finally { setBusy(false) }
+  }
+
+  async function peerOperation(action: "query" | "compare" | "prepare") {
+    if (busy || !accountId || !localIdentity || !peer) return
+    if (action === "compare" && (!peerDevice || !remoteConfirmed || !remoteCode.trim())) return
+    setBusy(true)
+    setError("")
+    setMessage("")
+    try {
+      if (action === "compare") {
+        await comparePeerDevice(accountId, peer, peerDevice, remoteCode)
+        setRemoteCode("")
+        setRemoteConfirmed(false)
+        setPeerDevice("")
+        setMessage("Peer public keys compared on this browser.")
+      }
+      if (action === "prepare") setMessage(await preparePeerSessions(accountId, peer))
+      setPeerDevices(await inspectPeerDevices(accountId, peer))
+    } catch (cause) {
+      setPeerDevices([])
+      setError(cause instanceof Error ? cause.message : "Peer operation failed.")
     } finally { setBusy(false) }
   }
 
@@ -159,7 +199,7 @@ export default function EncryptionDeviceSettings() {
         </form>
         {localIdentity && <div className="space-y-2 rounded-xl border border-slate-200 p-3 dark:border-zinc-700">
           <p className="text-sm font-medium">Initial public keys</p>
-          <p className="text-xs text-slate-500 dark:text-zinc-400">Publish the signed device and one-time public keys for this browser. Key claiming, replenishment and message encryption are not active.</p>
+          <p className="text-xs text-slate-500 dark:text-zinc-400">Publish the signed device and one-time public keys for this browser. Key replenishment and message encryption are not active.</p>
           <button type="button" disabled={busy} onClick={() => void publishKeys()} className="min-h-[44px] rounded-xl border border-indigo-200 px-3 text-xs font-semibold text-indigo-700 disabled:opacity-50 dark:border-indigo-900 dark:text-indigo-300">Publish initial keys</button>
         </div>}
         {localIdentity && <details className="space-y-3 rounded-xl border border-slate-200 p-3 dark:border-zinc-700">
@@ -171,6 +211,29 @@ export default function EncryptionDeviceSettings() {
           <p className="break-all font-mono text-xs">Ed25519: {localIdentity.ed25519}</p>
           <p className="break-all font-mono text-xs">Curve25519: {localIdentity.curve25519}</p>
         </details>}
+        {distributionEnabled && localIdentity && <section aria-label="Experimental peer key preparation" className="space-y-3 rounded-xl border border-slate-200 p-3 dark:border-zinc-700">
+          <p className="text-sm font-semibold">Peer device comparison</p>
+          <p className="text-xs text-slate-500 dark:text-zinc-400">Compare public keys directly with your friend through an independent trusted channel. No chat messages or room keys are sent.</p>
+          <label htmlFor="e2ee-peer" className="block text-sm font-medium">Friend</label>
+          <select id="e2ee-peer" value={peer} disabled={busy} onChange={event => { setPeer(event.target.value); setPeerDevices([]); setPeerDevice(""); setRemoteCode(""); setRemoteConfirmed(false) }} className="w-full rounded-xl border border-slate-300 bg-transparent px-3 py-2 text-sm dark:border-zinc-700">
+            <option value="">Select friend</option>
+            {friends.map(friend => <option key={friend.id} value={friend.id}>{friend.name}</option>)}
+          </select>
+          <button type="button" disabled={busy || !peer} onClick={() => void peerOperation("query")} className="min-h-[44px] rounded-xl border px-3 text-sm font-medium disabled:opacity-50">Retrieve signed devices</button>
+          <ul className="space-y-2">{peerDevices.map(device => <li key={device.deviceId} className="rounded-xl border p-3">
+            <p className="break-all font-mono text-xs">{device.deviceId}</p>
+            <p className="text-xs">{device.comparison === "matched" ? "Keys compared on this browser" : device.comparison === "changed" ? "Key change detected — do not trust" : "Unverified"}</p>
+            {device.comparison === "uncompared" && <button type="button" disabled={busy} onClick={() => { setPeerDevice(device.deviceId); setRemoteCode(""); setRemoteConfirmed(false) }} className="min-h-[44px] text-sm font-semibold text-indigo-600 dark:text-indigo-300">Compare peer identity</button>}
+          </li>)}</ul>
+          {peerDevice && <form onSubmit={event => { event.preventDefault(); void peerOperation("compare") }} className="space-y-2">
+            <label htmlFor="remote-code" className="block text-sm">Public identity code from that device</label>
+            <textarea id="remote-code" required maxLength={512} rows={3} value={remoteCode} disabled={busy} onChange={event => { setRemoteCode(event.target.value); setRemoteConfirmed(false) }} className="w-full rounded-xl border bg-transparent p-2 font-mono text-xs"/>
+            <label className="flex items-start gap-2 text-sm"><input type="checkbox" checked={remoteConfirmed} disabled={busy} onChange={event => setRemoteConfirmed(event.target.checked)}/>I obtained the code independently from my friend.</label>
+            <button type="submit" disabled={busy || !remoteConfirmed || !remoteCode.trim()} className="min-h-[44px] rounded-xl bg-indigo-600 px-3 text-sm font-semibold text-white disabled:opacity-50">Compare and save peer keys</button>
+          </form>}
+          <button type="button" disabled={busy || !peerDevices.length || peerDevices.some(device => device.comparison !== "matched")} onClick={() => void peerOperation("prepare")} className="min-h-[44px] rounded-xl border border-indigo-200 px-3 text-sm font-semibold text-indigo-700 disabled:opacity-50 dark:border-indigo-900 dark:text-indigo-300">Prepare peer sessions</button>
+          <p className="text-xs text-slate-500 dark:text-zinc-400">Experimental. Unexpected key changes block preparation; no automatic trust reset. Claimed prekeys cannot be reused.</p>
+        </section>}
         <p className="text-sm font-medium text-slate-800 dark:text-zinc-200">{active.length} of 10 active registrations</p>
         {!active.length && <p className="rounded-xl border border-dashed border-slate-200 p-4 text-sm text-slate-500 dark:border-zinc-700">No active encryption device registrations.</p>}
         <ul className="space-y-2">

@@ -10,7 +10,8 @@ function load(path, overrides={}) {
   return mod.exports;
 }
 const devicePolicy=load("src/lib/e2ee/device-policy.ts");
-const {distributionRequestSchema,distributionStatement,verifyDistributionRequest}=load("src/lib/e2ee/distribution-policy.ts",{"./device-policy":devicePolicy});
+const contract=load("src/lib/e2ee/distribution-contract.ts");
+const {distributionRequestSchema,distributionStatement,verifyDistributionRequest}=load("src/lib/e2ee/distribution-policy.ts",{"./device-policy":devicePolicy,"./distribution-contract":contract});
 test("distribution proof binds origin, sender, session, target, action and nonce with freshness",()=>{
   const {publicKey,privateKey}=generateKeyPairSync("ed25519");
   const key=Buffer.from(publicKey.export({format:"jwk"}).x,"base64url").toString("base64").replace(/=+$/,"");
@@ -25,4 +26,22 @@ test("distribution proof binds origin, sender, session, target, action and nonce
   assert.equal(verifyDistributionRequest("https://other.example","alice",2,signed,key,now),false);
   assert.equal(verifyDistributionRequest(origin,"alice",2,signed,key,now+60001),false);
   assert.equal(distributionRequestSchema.safeParse({...signed,privateKey:"invalid"}).success,false);
+});
+
+
+test("browser validates exact recipient device queries and single-use claims before SDK processing",()=>{
+  const user="@u_fixture:chatplus.invalid", device="target-device";
+  const key=Buffer.alloc(32,2).toString("base64").replace(/=+$/,"");
+  const signature=Buffer.alloc(64,3).toString("base64").replace(/=+$/,"");
+  const signatures={[user]:{["ed25519:"+device]:signature}};
+  const bundle={algorithms:["m.olm.v1.curve25519-aes-sha2","m.megolm.v1.aes-sha2"],device_id:device,user_id:user,keys:{["ed25519:"+device]:key,["curve25519:"+device]:key},signatures};
+  const query={device_keys:{[user]:{[device]:bundle}},failures:{}};
+  assert.deepEqual(contract.validateDeviceQuery(query,user),query);
+  assert.throws(()=>contract.validateDeviceQuery(query,"@other:fixture.invalid"));
+  assert.throws(()=>contract.validateDeviceQuery({...query,device_keys:{[user]:{[device]:{...bundle,device_id:"wrong-device"}}}},user));
+  const claim={one_time_keys:{[user]:{[device]:{"signed_curve25519:a":{key,signatures}}}},failures:{}};
+  assert.equal(Object.keys(contract.validatePrekeyClaim(claim,user,device)).length,1);
+  assert.throws(()=>contract.validatePrekeyClaim(claim,user,"other-device"));
+  assert.throws(()=>contract.validatePrekeyClaim({one_time_keys:{[user]:{}},failures:{}},user,device));
+  assert.throws(()=>contract.validatePrekeyClaim({one_time_keys:{[user]:{[device]:{"signed_curve25519:a":{key,signatures,fallback:true}}}},failures:{}},user,device));
 });

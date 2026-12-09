@@ -31,7 +31,7 @@ export async function GET() {
     if (!session?.user?.id || session.user.mfaPending) return json({ message: "Unauthorized" }, 401)
     if (!deviceRegistryOrigin()) return json({ enabled: false, devices: [] })
     if (!(await rateLimit(session.user.id, "e2ee-device-list", { limit: 30, windowSeconds: 60 })).success) return json({ message: "Too many requests." }, 429)
-    return json({ enabled: true, accountId: session.user.id, devices: await listRegisteredDevices(session.user.id), encryptionActive: false })
+    return json({ enabled: true, accountId: session.user.id, authVersion: session.user.authVersion, keyDistributionEnabled: process.env.E2EE_KEY_DISTRIBUTION_ENABLED === "true", devices: await listRegisteredDevices(session.user.id), encryptionActive: false })
   } catch { return json({ message: "Device registry unavailable." }, 503) }
 }
 
