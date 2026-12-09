@@ -1,0 +1,31 @@
+const test=require("node:test");
+const assert=require("node:assert/strict");
+const fs=require("node:fs");
+const ts=require("typescript");
+const {generateKeyPairSync,sign}=require("node:crypto");
+function load(path,overrides={}){
+  const code=ts.transpileModule(fs.readFileSync(path,"utf8"),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText;
+  const mod={exports:{}};
+  new Function("require","module","exports",code)(name=>Object.hasOwn(overrides,name)?overrides[name]:require(name),mod,mod.exports);
+  return mod.exports;
+}
+const contract=load("src/lib/e2ee/device-event-contract.ts");
+const policy=load("src/lib/e2ee/device-event-policy.ts",{"./device-event-contract":contract});
+test("signed device events bind recipient, ciphertext, action, session and freshness and reject plaintext fields",()=>{
+  const {publicKey,privateKey}=generateKeyPairSync("ed25519");
+  const key=n=>Buffer.alloc(32,n).toString("base64").replace(/=+$/,"");
+  const own={deviceId:"alice-device",ed25519:Buffer.from(publicKey.export({format:"jwk"}).x,"base64url").toString("base64").replace(/=+$/,""),curve25519:key(1),revokedAt:null};
+  const peer={deviceId:"bob-device",ed25519:key(2),curve25519:key(3),revokedAt:null};
+  const now=Date.now(),origin="https://fixture.example";
+  const req={action:"send",deviceId:own.deviceId,peerAccountId:"bob",peerDeviceId:peer.deviceId,timestamp:now,nonce:"a".repeat(64),eventId:"b".repeat(32),createdAt:now,envelope:{algorithm:"m.olm.v1.curve25519-aes-sha2",senderKey:own.curve25519,recipientKey:peer.curve25519,type:0,body:"Y2lwaGVydGV4dA"}};
+  const signature=sign(null,Buffer.from(contract.deviceEventStatement(origin,"alice",2,req)),privateKey).toString("base64").replace(/=+$/,"");
+  const signed=contract.deviceEventRequestSchema.parse({...req,signature});
+  assert.equal(policy.verifyDeviceEventRequest(origin,"alice",2,signed,own,peer,now),true);
+  for(const changed of [{...signed,peerAccountId:"other"},{...signed,eventId:"c".repeat(32)},{...signed,envelope:{...signed.envelope,body:"Y2hhbmdlZA"}},{...signed,envelope:{...signed.envelope,recipientKey:key(4)}}]) assert.equal(policy.verifyDeviceEventRequest(origin,"alice",2,changed,own,peer,now),false);
+  assert.equal(policy.verifyDeviceEventRequest(origin,"alice",3,signed,own,peer,now),false);
+  assert.equal(policy.verifyDeviceEventRequest(origin,"alice",2,signed,own,{...peer,revokedAt:now},now),false);
+  assert.equal(policy.verifyDeviceEventRequest(origin,"alice",2,signed,own,peer,now+60001),false);
+  assert.equal(contract.deviceEventRequestSchema.safeParse({...signed,text:"plaintext"}).success,false);
+  assert.equal(contract.deviceEventRequestSchema.safeParse({...signed,envelope:{...signed.envelope,privateKey:"secret"}}).success,false);
+  assert.equal(contract.deviceEventIdentity(origin,"alice",signed),contract.deviceEventIdentity(origin,"alice",{...signed,nonce:"c".repeat(64),timestamp:now+1}));
+});

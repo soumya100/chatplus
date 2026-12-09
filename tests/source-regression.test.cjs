@@ -16,7 +16,7 @@ function walk(directory) {
 test("the API route inventory is complete and every route exports an HTTP handler", () => {
   const apiRoot = path.join(root, "src/app/api");
   const routes = walk(apiRoot).filter(file => /route\.(ts|js)$/.test(file));
-  assert.equal(routes.length, 60, "update this inventory assertion when adding or removing API routes");
+  assert.equal(routes.length, 61, "update this inventory assertion when adding or removing API routes");
 
   for (const file of routes) {
     const source = fs.readFileSync(file, "utf8");
@@ -829,4 +829,18 @@ test("experimental device comparison is explicit, browser-local and never enable
   assert.match(client, /comparePublicIdentity\(scope, identity\.deviceId, target, code, previous\)/);
   assert.match(client, /own\.ed25519 !== identity\.ed25519 \|\| own\.curve25519 !== identity\.curve25519/);
   assert.match(ui, /Messaging encryption remains inactive/);
+});
+
+
+test("experimental device event API is gated, signed and separate from normal message delivery",()=>{
+  const route=read("src/app/api/e2ee/device-events/route.ts");
+  const store=read("src/lib/e2ee/device-event-store.ts");
+  assert.match(route,/E2EE_DEVICE_EVENTS_ENABLED !== "true"/);
+  assert.match(route,/E2EE_KEY_DISTRIBUTION_ENABLED !== "true"/);
+  assert.match(route,/getServerSession/);
+  assert.match(store,/verifyDeviceEventRequest/);
+  assert.match(store,/item\.envelope = nil/);
+  assert.match(store,/item\.proof = nil/);
+  assert.match(store,/pending >= 64 or history >= 512/);
+  assert.doesNotMatch(store,/pusher|chat:.*:messages/);
 });

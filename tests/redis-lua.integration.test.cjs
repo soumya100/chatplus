@@ -932,3 +932,46 @@ test("E2EE replenishment preserves initial keys, rejects identity reuse, counts 
   assert.equal(await refill({one_time_keys:{d:{key:"d"}}}),"0");
   assert.equal(await count(),"0");
 });
+
+
+test("E2EE device inbox scopes delivery, preserves pending events until acknowledgement, deduplicates retries and rejects revoked devices", { skip: !enabled }, async () => {
+  await redis(["FLUSHDB"]);
+  const script=lua("src/lib/e2ee/device-event-store.ts","deviceEventAtomic");
+  const a={deviceId:"alice-device",ed25519:"sign-a",curve25519:"curve-a",revokedAt:null};
+  const b={deviceId:"bob-device",ed25519:"sign-b",curve25519:"curve-b",revokedAt:null};
+  const now=Date.now(), inbox="inbox:bob";
+  await redis(["SET","user:alice",JSON.stringify({id:"alice",auth:{sessionVersion:2}})]);
+  await redis(["SET","user:bob",JSON.stringify({id:"bob",auth:{sessionVersion:3}})]);
+  await redis(["HSET","registry:alice",a.deviceId,JSON.stringify(a)]);
+  await redis(["HSET","registry:bob",b.deviceId,JSON.stringify(b)]);
+  const record={eventId:"fixture-event",senderAccountId:"alice",senderDeviceId:a.deviceId,recipientAccountId:"bob",recipientDeviceId:b.deviceId,state:"pending",queuedAt:now,expiresAt:now+600000,fingerprint:"fixture-fingerprint",envelope:{senderKey:a.curve25519,recipientKey:b.curve25519,body:"ciphertext-only"},proof:{signature:"signature"}};
+  async function call(action, nonce, payload=record, key="event:1", time=now, version) {
+    const sending=action==="send", actor=sending?"alice":"bob", peer=sending?"bob":"alice", own=sending?a:b, other=sending?b:a;
+    const keys=["user:"+actor,"user:"+peer,"registry:"+actor,"registry:"+peer,"friends:"+actor,"friends:"+peer,"nonce:"+nonce,inbox];
+    const args=[actor,peer,String(version??(sending?2:3)),own.deviceId,own.ed25519,own.curve25519,other.deviceId,other.ed25519,other.curve25519,action,String(time),key,JSON.stringify(payload)];
+    const [status,body]=(await evalLua(script,keys,args)).split("\n");
+    return [Number(status),JSON.parse(body)];
+  }
+  assert.equal((await call("send","denied"))[0],0);
+  await redis(["SADD","friends:alice","bob"]);
+  await redis(["SADD","friends:bob","alice"]);
+  assert.equal((await call("send","stale",record,"event:1",now,4))[0],0);
+  const sends=await Promise.all([call("send","send-a"),call("send","send-b")]);
+  assert.deepEqual(sends,[[1,{state:"pending"}],[1,{state:"pending"}]]);
+  assert.equal(await redis(["HLEN",inbox]),"1");
+  assert.equal((await call("send","send-a"))[0],-1);
+  assert.equal((await call("send","changed",{...record,fingerprint:"different"}))[0],-2);
+  assert.equal((await call("pull","pull-1"))[1].events[0].envelope.body,"ciphertext-only");
+  assert.equal((await call("pull","pull-2"))[1].events.length,1);
+  assert.equal((await call("ack","wrong-id",record,"missing"))[0],-3);
+  assert.deepEqual(await call("ack","ack-1"),[1,{state:"acknowledged"}]);
+  assert.deepEqual(await call("ack","ack-2"),[1,{state:"acknowledged"}]);
+  assert.deepEqual(await call("send","retry"),[1,{state:"acknowledged"}]);
+  const saved=JSON.parse(await redis(["HGET",inbox,"event:1"]));
+  assert.equal(saved.envelope,undefined);
+  assert.equal(saved.proof,undefined);
+  assert.deepEqual((await call("pull","after-ack"))[1].events,{});
+  assert.equal((await call("send","expired",record,"event:2",now+600001))[0],0);
+  await redis(["HSET","registry:alice",a.deviceId,JSON.stringify({...a,revokedAt:now})]);
+  assert.equal((await call("pull","revoked"))[0],0);
+});
