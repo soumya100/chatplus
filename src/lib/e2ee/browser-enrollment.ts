@@ -3,12 +3,14 @@
 import { validateEnrollmentStatement, type EnrollmentPublicIdentity, type EnrollmentChallenge } from "./enrollment-contract"
 import { comparePublicIdentity, publicIdentityCode, comparisonStatus, type IdentityPin } from "./identity-comparison"
 import { distributionStatement, validateDeviceQuery, validatePrekeyClaim, type DistributionProof } from "./distribution-contract"
+import { DEVICE_PROBE_TYPE, DEVICE_EVENT_RETENTION_MS, deviceProbeContent, deviceEventStatement, deviceEventIdentity, deviceEventRequestSchema, validateDeviceInbox, reconstructSendProof, olmEventContent, extractOlmEnvelope, type DeviceEventProof, type DeviceEnvelope, type QueuedDeviceEvent } from "./device-event-contract"
 
 type LocalDevice = { scope: string; deviceId: string; storeSecret: string }
 type RemoteDevice = EnrollmentPublicIdentity & { revokedAt: number | null }
 const DB_NAME = "chatplus-e2ee-local-devices"
 const STORE = "identities"
 const COMPARISONS = "identity-comparisons"
+const EVENT_JOURNAL = "device-event-journal"
 
 const hex = (bytes: Uint8Array) => Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("")
 async function accountScope(accountId: string) {
@@ -17,10 +19,11 @@ async function accountScope(accountId: string) {
 }
 function openDatabase(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
-    const request = indexedDB.open(DB_NAME, 2)
+    const request = indexedDB.open(DB_NAME, 3)
     request.onupgradeneeded = () => {
       if (!request.result.objectStoreNames.contains(STORE)) request.result.createObjectStore(STORE, { keyPath: "scope" })
       if (!request.result.objectStoreNames.contains(COMPARISONS)) request.result.createObjectStore(COMPARISONS)
+      if (!request.result.objectStoreNames.contains(EVENT_JOURNAL)) request.result.createObjectStore(EVENT_JOURNAL)
     }
     request.onsuccess = () => resolve(request.result)
     request.onerror = () => reject(new Error("Unable to access local encryption storage."))
@@ -314,6 +317,144 @@ export async function replenishBrowserKeys(accountId: string): Promise<string> {
     if (reply.encryptionActive !== false || !Number.isInteger(remaining) || remaining < 0 || remaining > 100) throw new Error("Invalid replenishment acknowledgement.")
     await machine.markRequestAsSent(pending.id, pending.type, JSON.stringify({ one_time_key_counts: reply.one_time_key_counts }))
     return "Public key inventory refreshed (" + remaining + " available)."
+  })
+  if (result === null) throw new Error("Register this browser first.")
+  return result
+}
+
+
+type PendingProbe = { eventId: string; createdAt: number; envelope: DeviceEnvelope }
+type ProbeReceipt = { fingerprint: string; expiresAt: number }
+async function journalRead<T>(key: string): Promise<T | undefined> {
+  const db = await openDatabase()
+  try {
+    return await new Promise((resolve, reject) => {
+      const tx = db.transaction(EVENT_JOURNAL, "readonly")
+      const req = tx.objectStore(EVENT_JOURNAL).get(key)
+      req.onsuccess = () => resolve(req.result as T | undefined)
+      req.onerror = () => reject(new Error("Unable to read device-event journal."))
+    })
+  } finally { db.close() }
+}
+async function journalWrite(key: string, value: unknown) {
+  const db = await openDatabase()
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(EVENT_JOURNAL, "readwrite")
+      const store = tx.objectStore(EVENT_JOURNAL)
+      if (value === undefined) store.delete(key)
+      else store.put(value, key)
+      tx.oncomplete = () => resolve()
+      tx.onabort = tx.onerror = () => reject(new Error("Unable to persist device-event journal."))
+    })
+  } finally { db.close() }
+}
+async function pruneJournal() {
+  const db = await openDatabase()
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(EVENT_JOURNAL, "readwrite")
+      const cursor = tx.objectStore(EVENT_JOURNAL).openCursor()
+      cursor.onsuccess = () => {
+        const item = cursor.result
+        if (!item) return
+        const expiry = item.value?.expiresAt ?? Number(item.value?.createdAt) + DEVICE_EVENT_RETENTION_MS
+        if (Number.isFinite(expiry) && expiry <= Date.now()) item.delete()
+        item.continue()
+      }
+      tx.oncomplete = () => resolve()
+      tx.onabort = tx.onerror = () => reject(new Error("Unable to maintain device-event journal."))
+    })
+  } finally { db.close() }
+}
+async function eventRequest(machine: Machine, scope: string, actor: string, version: number, own: EnrollmentPublicIdentity, target: string, peerId: string, action: "send" | "pull" | "ack", payload?: {eventId: string; createdAt?: number; envelope?: DeviceEnvelope}) {
+  if (!Number.isSafeInteger(version) || version < 0) throw new Error("Invalid device session.")
+  const sdk = await import("@matrix-org/matrix-sdk-crypto-wasm")
+  const proof: DeviceEventProof = { action, deviceId: own.deviceId, peerAccountId: target, peerDeviceId: peerId,
+    timestamp: Date.now(), nonce: hex(crypto.getRandomValues(new Uint8Array(32))), ...payload }
+  const signature = (await machine.sign(deviceEventStatement(location.origin, actor, version, proof))).getSignature(new sdk.UserId("@u_" + scope + ":chatplus.invalid"), new sdk.DeviceKeyId("ed25519:" + own.deviceId))
+  if (!signature) throw new Error("Unable to sign device event.")
+  const signed = deviceEventRequestSchema.parse({ ...proof, signature: signature.toBase64() })
+  const response = await fetch("/api/e2ee/device-events", { method: "POST", credentials: "same-origin", cache: "no-store", headers: { "Content-Type": "application/json" }, body: JSON.stringify(signed) })
+  const data = await response.json()
+  if (!response.ok) throw new Error(data.message || "Device event request failed.")
+  return data
+}
+const decodeB64 = (value: string) => Uint8Array.from(atob(value), c => c.charCodeAt(0))
+async function verifyIncomingProbe(event: QueuedDeviceEvent, peer: PeerDevice) {
+  const signed = reconstructSendProof(event)
+  const statement = deviceEventStatement(location.origin, event.senderAccountId, event.proof.authVersion, signed)
+  const key = await crypto.subtle.importKey("raw", decodeB64(peer.ed25519), { name: "Ed25519" }, false, ["verify"])
+  if (!await crypto.subtle.verify("Ed25519", key, decodeB64(event.proof.signature), new TextEncoder().encode(statement))) throw new Error("Device event signature verification failed.")
+  const digest = hex(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(deviceEventIdentity(location.origin, event.senderAccountId, signed)))))
+  if (digest !== event.fingerprint) throw new Error("Device event fingerprint mismatch.")
+}
+
+async function matchedPeer(machine: Machine, scope: string, identity: EnrollmentPublicIdentity, accountId: string, version: number, target: string, targetId: string) {
+  const directory = await queryPeer(machine, scope, identity, accountId, version, target)
+  const peer = directory.devices.find(device => device.deviceId === targetId && device.comparison === "matched")
+  if (!peer) throw new Error("Independently compare this peer device before exchanging diagnostics.")
+  const sdk = await import("@matrix-org/matrix-sdk-crypto-wasm")
+  const device = await machine.getDevice(new sdk.UserId(directory.user), new sdk.DeviceId(peer.deviceId))
+  if (!device || device.ed25519Key?.toBase64() !== peer.ed25519 || device.curve25519Key?.toBase64() !== peer.curve25519) throw new Error("Compared SDK device is unavailable.")
+  return { peer, device, user: directory.user }
+}
+
+// Fixed diagnostic payload only. This uses the SDK's native Olm device-event
+// encryption; no room key or user message is generated. Persist the exact
+// ciphertext before attempting delivery so an HTTP retry never re-encrypts.
+export async function sendDeviceProbe(accountId: string, target: string, targetId: string) {
+  const result = await withRegisteredBrowser(accountId, async (scope, identity, _devices, machine, version) => {
+    const {peer, device} = await matchedPeer(machine, scope, identity, accountId, version, target, targetId)
+    await pruneJournal()
+    const key = JSON.stringify(["out", scope, identity.deviceId, target, targetId])
+    let pending = await journalRead<PendingProbe>(key)
+    if (!pending) {
+      const eventId = hex(crypto.getRandomValues(new Uint8Array(16)))
+      const content = await device.encryptToDeviceEvent(DEVICE_PROBE_TYPE, {eventId, purpose:"transport-check"})
+      pending = {eventId, createdAt: Date.now(), envelope: extractOlmEnvelope(JSON.parse(content), identity.curve25519, peer.curve25519)}
+      await journalWrite(key, pending)
+    }
+    if (pending.envelope.senderKey !== identity.curve25519 || pending.envelope.recipientKey !== peer.curve25519) throw new Error("Pending diagnostic identity changed.")
+    const reply = await eventRequest(machine, scope, accountId, version, identity, target, targetId, "send", pending)
+    if (reply.state !== "pending" && reply.state !== "acknowledged") throw new Error("Invalid device queue receipt.")
+    await journalWrite(key, undefined)
+    return "Encrypted diagnostic accepted by the queue. Recipient decryption is not yet confirmed."
+  })
+  if (result === null) throw new Error("Register this browser first.")
+  return result
+}
+
+// Only fixed probes are acknowledged. A receipt is committed locally after
+// successful SDK decryption and content/identity validation, before the ACK.
+// SDK state and the journal are separate stores: a crash between them can
+// leave a replay undecryptable; fail closed instead of acknowledging it.
+export async function receiveDeviceProbes(accountId: string, target: string, targetId: string) {
+  const result = await withRegisteredBrowser(accountId, async (scope, identity, _devices, machine, version) => {
+    const {peer, user} = await matchedPeer(machine, scope, identity, accountId, version, target, targetId)
+    const sdk = await import("@matrix-org/matrix-sdk-crypto-wasm")
+    await pruneJournal()
+    const raw = await eventRequest(machine, scope, accountId, version, identity, target, targetId, "pull")
+    const page = validateDeviceInbox(raw, accountId, identity, target, peer)
+    let count = 0
+    for (const event of page.events) {
+      await verifyIncomingProbe(event, peer)
+      const key = JSON.stringify(["in", scope, identity.deviceId, target, targetId, event.eventId])
+      const receipt = await journalRead<ProbeReceipt>(key)
+      if (receipt && receipt.fingerprint !== event.fingerprint) throw new Error("Conflicting device event identity.")
+      if (!receipt) {
+        const processed = await machine.receiveSyncChangesMsc4186(JSON.stringify([{type:"m.room.encrypted", sender:user, content:olmEventContent(event.envelope)}]), new sdk.DeviceLists(), new Map())
+        if (processed.length !== 1 || !(processed[0] instanceof sdk.DecryptedToDeviceEvent) || processed[0].encryptionInfo.senderCurve25519Key !== peer.curve25519) throw new Error("Diagnostic could not be decrypted; no acknowledgement sent.")
+        const decrypted = JSON.parse(processed[0].rawEvent)
+        const content = deviceProbeContent.safeParse(decrypted.content)
+        if (decrypted.sender !== user || decrypted.type !== DEVICE_PROBE_TYPE || !content.success || content.data.eventId !== event.eventId) throw new Error("Unexpected decrypted device event; no acknowledgement sent.")
+        await journalWrite(key, {fingerprint:event.fingerprint, expiresAt:event.expiresAt})
+      }
+      const ack = await eventRequest(machine, scope, accountId, version, identity, target, targetId, "ack", {eventId:event.eventId})
+      if (ack.state !== "acknowledged") throw new Error("Invalid device acknowledgement.")
+      count++
+    }
+    return count + " encrypted diagnostic(s) processed and acknowledged." + (page.hasMore ? " More events remain; retrieve again." : "")
   })
   if (result === null) throw new Error("Register this browser first.")
   return result

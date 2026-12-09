@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useState } from "react"
 import { ShieldCheck, Smartphone, Loader2, RefreshCw } from "lucide-react"
 import { QRCodeSVG } from "qrcode.react"
-import { enrollCurrentBrowser, inspectBrowserIdentity, saveIdentityComparison, forgetIdentityComparison, publishBrowserInitialKeys, replenishBrowserKeys, inspectPeerDevices, comparePeerDevice, preparePeerSessions, type PeerDevice } from "@/lib/e2ee/browser-enrollment"
+import { enrollCurrentBrowser, inspectBrowserIdentity, saveIdentityComparison, forgetIdentityComparison, publishBrowserInitialKeys, replenishBrowserKeys, inspectPeerDevices, comparePeerDevice, preparePeerSessions, sendDeviceProbe, receiveDeviceProbes, type PeerDevice } from "@/lib/e2ee/browser-enrollment"
 import type { ComparisonStatus } from "@/lib/e2ee/identity-comparison"
 import type { EnrollmentPublicIdentity } from "@/lib/e2ee/enrollment-contract"
 
@@ -12,6 +12,7 @@ type RegisteredDevice = { deviceId: string; name: string; createdAt: number; rev
 export default function EncryptionDeviceSettings() {
   const [enabled, setEnabled] = useState(false)
   const [distributionEnabled, setDistributionEnabled] = useState(false)
+  const [deviceEventsEnabled, setDeviceEventsEnabled] = useState(false)
   const [keyInventory, setKeyInventory] = useState("")
   const [friends, setFriends] = useState<{ id: string; name: string }[]>([])
   const [peer, setPeer] = useState("")
@@ -40,6 +41,7 @@ export default function EncryptionDeviceSettings() {
     if (!response.ok) throw new Error(data.message || "Unable to load encryption devices.")
     setEnabled(data.enabled === true)
     setDistributionEnabled(data.keyDistributionEnabled === true)
+    setDeviceEventsEnabled(data.deviceEventsEnabled === true)
     setPeerDevices([])
     setPeerDevice("")
     setRemoteCode("")
@@ -126,6 +128,18 @@ export default function EncryptionDeviceSettings() {
     } catch (cause) {
       setPeerDevices([])
       setError(cause instanceof Error ? cause.message : "Peer operation failed.")
+    } finally { setBusy(false) }
+  }
+
+  async function deviceDiagnostic(deviceId: string, action: "send" | "receive") {
+    if (!deviceEventsEnabled || busy || !accountId || !peer) return
+    setBusy(true)
+    setError("")
+    setMessage("")
+    try {
+      setMessage(await (action === "send" ? sendDeviceProbe(accountId, peer, deviceId) : receiveDeviceProbes(accountId, peer, deviceId)))
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Encrypted diagnostic failed.")
     } finally { setBusy(false) }
   }
 
@@ -234,7 +248,7 @@ export default function EncryptionDeviceSettings() {
         </details>}
         {distributionEnabled && localIdentity && <section aria-label="Experimental peer key preparation" className="space-y-3 rounded-xl border border-slate-200 p-3 dark:border-zinc-700">
           <p className="text-sm font-semibold">Peer device comparison</p>
-          <p className="text-xs text-slate-500 dark:text-zinc-400">Compare public keys directly with your friend through an independent trusted channel. No chat messages or room keys are sent.</p>
+          <p className="text-xs text-slate-500 dark:text-zinc-400">Compare public keys directly with your friend through an independent trusted channel. No chat messages or room keys are sent. When device events are enabled, matched devices can exchange fixed encrypted diagnostics after session preparation.</p>
           <label htmlFor="e2ee-peer" className="block text-sm font-medium">Friend</label>
           <select id="e2ee-peer" value={peer} disabled={busy} onChange={event => { setPeer(event.target.value); setPeerDevices([]); setPeerDevice(""); setRemoteCode(""); setRemoteConfirmed(false) }} className="w-full rounded-xl border border-slate-300 bg-transparent px-3 py-2 text-sm dark:border-zinc-700">
             <option value="">Select friend</option>
@@ -244,6 +258,10 @@ export default function EncryptionDeviceSettings() {
           <ul className="space-y-2">{peerDevices.map(device => <li key={device.deviceId} className="rounded-xl border p-3">
             <p className="break-all font-mono text-xs">{device.deviceId}</p>
             <p className="text-xs">{device.comparison === "matched" ? "Keys compared on this browser" : device.comparison === "changed" ? "Key change detected — do not trust" : "Unverified"}</p>
+            {deviceEventsEnabled && device.comparison === "matched" && <div className="mt-2 flex flex-wrap gap-2">
+              <button type="button" disabled={busy} onClick={() => void deviceDiagnostic(device.deviceId, "send")} className="min-h-[44px] rounded-xl border px-3 text-xs font-semibold disabled:opacity-50">Send encrypted diagnostic</button>
+              <button type="button" disabled={busy} onClick={() => void deviceDiagnostic(device.deviceId, "receive")} className="min-h-[44px] rounded-xl border px-3 text-xs font-semibold disabled:opacity-50">Retrieve diagnostics</button>
+            </div>}
             {device.comparison === "uncompared" && <button type="button" disabled={busy} onClick={() => { setPeerDevice(device.deviceId); setRemoteCode(""); setRemoteConfirmed(false) }} className="min-h-[44px] text-sm font-semibold text-indigo-600 dark:text-indigo-300">Compare peer identity</button>}
           </li>)}</ul>
           {peerDevice && <form onSubmit={event => { event.preventDefault(); void peerOperation("compare") }} className="space-y-2">

@@ -218,6 +218,24 @@ async function scenario(name, engine, options = {}) {
     assert.equal(await comparePeerIdentity(a, bob, bIdentity), true);
     assert.equal(await comparePeerIdentity(b, alice, aIdentity), true);
     await establish(a, b, bob, bBundle, alice);
+    // Real SDK Olm diagnostic following session establishment. No user text.
+    const probeId = crypto.randomUUID().replaceAll("-", "");
+    const diagnostic = await a.evaluate(async ({recipient,probeId}) => {
+      const {sdk,machine}=globalThis.fixture;
+      const device=await machine.getDevice(new sdk.UserId(recipient.user),new sdk.DeviceId(recipient.device));
+      return JSON.parse(await device.encryptToDeviceEvent("io.chatplus.e2ee.probe.v1",{eventId:probeId,purpose:"transport-check"}));
+    },{recipient:bob,probeId});
+    const processed = await b.evaluate(async ({sender,diagnostic}) => {
+      const {sdk,machine}=globalThis.fixture;
+      const events=await machine.receiveSyncChangesMsc4186(JSON.stringify([{type:"m.room.encrypted",sender,content:diagnostic}]),new sdk.DeviceLists(),new Map());
+      if(events.length!==1 || !(events[0] instanceof sdk.DecryptedToDeviceEvent)) throw new Error("Diagnostic decryption failed");
+      return {raw:JSON.parse(events[0].rawEvent),senderKey:events[0].encryptionInfo.senderCurve25519Key};
+    },{sender:alice.user,diagnostic});
+    assert.equal(processed.raw.sender,alice.user);
+    assert.equal(processed.raw.type,"io.chatplus.e2ee.probe.v1");
+    assert.deepEqual(processed.raw.content,{eventId:probeId,purpose:"transport-check"});
+    assert.equal(processed.senderKey,aIdentity.curve25519);
+    console.log(name + ": native Olm diagnostic roundtrip PASS");
 
     const first = "fixture confidential " + crypto.randomUUID();
     const second = "fixture second " + crypto.randomUUID();

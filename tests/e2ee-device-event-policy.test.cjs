@@ -29,3 +29,17 @@ test("signed device events bind recipient, ciphertext, action, session and fresh
   assert.equal(contract.deviceEventRequestSchema.safeParse({...signed,envelope:{...signed.envelope,privateKey:"secret"}}).success,false);
   assert.equal(contract.deviceEventIdentity(origin,"alice",signed),contract.deviceEventIdentity(origin,"alice",{...signed,nonce:"c".repeat(64),timestamp:now+1}));
 });
+
+
+test("browser inbox validation binds both devices and reconstructs the original signed event",()=>{
+  const now=Date.now(), key=n=>Buffer.alloc(32,n).toString("base64").replace(/=+$/,"");
+  const own={deviceId:"bob-device",curve25519:key(2)}, peer={deviceId:"alice-device",curve25519:key(1)};
+  const envelope={algorithm:"m.olm.v1.curve25519-aes-sha2",senderKey:peer.curve25519,recipientKey:own.curve25519,type:0,body:"Y2lwaGVydGV4dA"};
+  const event={eventId:"a".repeat(32),senderAccountId:"alice",senderDeviceId:peer.deviceId,recipientAccountId:"bob",recipientDeviceId:own.deviceId,state:"pending",queuedAt:now,expiresAt:now+contract.DEVICE_EVENT_RETENTION_MS,fingerprint:"b".repeat(64),envelope,proof:{authVersion:2,timestamp:now,nonce:"c".repeat(64),signature:Buffer.alloc(64,4).toString("base64").replace(/=+$/,""),createdAt:now}};
+  assert.deepEqual(contract.validateDeviceInbox({events:[event],hasMore:false},"bob",own,"alice",peer,now).events[0],event);
+  assert.equal(contract.reconstructSendProof(event).peerAccountId,"bob");
+  assert.deepEqual(contract.extractOlmEnvelope(contract.olmEventContent(envelope),peer.curve25519,own.curve25519),envelope);
+  for(const changed of [{...event,recipientDeviceId:"other-device"},{...event,senderAccountId:"other"},{...event,expiresAt:now},{...event,envelope:{...envelope,senderKey:key(3)}}]) assert.throws(()=>contract.validateDeviceInbox({events:[changed],hasMore:false},"bob",own,"alice",peer,now));
+  assert.throws(()=>contract.validateDeviceInbox({events:[event,event],hasMore:false},"bob",own,"alice",peer,now));
+  assert.throws(()=>contract.extractOlmEnvelope(contract.olmEventContent(envelope),peer.curve25519,key(3)));
+});
