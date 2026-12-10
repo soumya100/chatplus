@@ -39,3 +39,22 @@ test("SAS signed transport binds exact origin, account, device, session, event a
   assert.equal(p.verifySasRequest(origin,"alice",2,request,own,peer,now+60001),false);
   assert.equal(c.sasEventIdentity(origin,"alice",request),c.sasEventIdentity(origin,"alice",{...request,nonce:"c".repeat(64),timestamp:now+1}));
 });
+
+
+test("native SAS accept omits the start-only method field and keeps all negotiated cryptographic fields",()=>{
+  const key=Buffer.alloc(32,7).toString("base64").replace(/=+$/,"");
+  const accept={type:"m.key.verification.accept",content:{transaction_id:flowId,hash:"sha256",key_agreement_protocol:"curve25519-hkdf-sha256",message_authentication_code:"hkdf-hmac-sha256.v2",short_authentication_string:["decimal","emoji"],commitment:key}};
+  assert.deepEqual(c.sasEventSchema.parse(accept),accept);
+  assert.deepEqual(c.extractSasEvent({event_type:accept.type,body:JSON.stringify({messages:{"@alice:test":{"alice-device":accept.content}}})},"@alice:test","alice-device",flowId,"bob-device"),accept);
+  for(const field of ["hash","key_agreement_protocol","message_authentication_code","short_authentication_string","commitment","transaction_id"]){
+    const content={...accept.content};
+    delete content[field];
+    assert.equal(c.sasEventSchema.safeParse({...accept,content}).success,false,field+" must remain required");
+  }
+  assert.equal(c.sasEventSchema.safeParse({...accept,content:{...accept.content,method:"m.sas.v1"}}).success,false,"method is start-only in the pinned native SDK contract");
+  assert.equal(c.sasEventSchema.safeParse({...accept,content:{...accept.content,commitment:"invalid"}}).success,false);
+  const start={type:"m.key.verification.start",content:{transaction_id:flowId,from_device:"alice-device",method:"m.sas.v1",hashes:["sha256"],key_agreement_protocols:["curve25519-hkdf-sha256"],message_authentication_codes:["hkdf-hmac-sha256.v2"],short_authentication_string:["decimal","emoji"]}};
+  assert.equal(c.sasEventSchema.safeParse(start).success,true);
+  const {method,...withoutMethod}=start.content;
+  assert.equal(c.sasEventSchema.safeParse({...start,content:withoutMethod}).success,false);
+});

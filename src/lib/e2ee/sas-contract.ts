@@ -19,7 +19,7 @@ export const sasEventSchema=z.discriminatedUnion("type",[
   z.object({type:z.literal("m.key.verification.request"),content:z.object({...from,methods,timestamp:ms}).strict()}).strict(),
   z.object({type:z.literal("m.key.verification.ready"),content:z.object({...from,methods}).strict()}).strict(),
   z.object({type:z.literal("m.key.verification.start"),content:z.object({...from,method:z.literal("m.sas.v1"),hashes:z.array(z.literal("sha256")).min(1).max(2),key_agreement_protocols:z.array(keyAgreement).min(1).max(2),message_authentication_codes:z.array(macAlgorithm).min(1).max(4),short_authentication_string:formats}).strict()}).strict(),
-  z.object({type:z.literal("m.key.verification.accept"),content:z.object({...base,method:z.literal("m.sas.v1"),hash:z.literal("sha256"),key_agreement_protocol:keyAgreement,message_authentication_code:macAlgorithm,short_authentication_string:formats,commitment:b64}).strict()}).strict(),
+  z.object({type:z.literal("m.key.verification.accept"),content:z.object({...base,hash:z.literal("sha256"),key_agreement_protocol:keyAgreement,message_authentication_code:macAlgorithm,short_authentication_string:formats,commitment:b64}).strict()}).strict(),
   z.object({type:z.literal("m.key.verification.key"),content:z.object({...base,key:b64}).strict()}).strict(),
   z.object({type:z.literal("m.key.verification.mac"),content:z.object({...base,keys:b64,mac:z.record(z.string().regex(/^ed25519:[A-Za-z0-9+/_=-]{1,128}$/),b64).refine(m=>Object.keys(m).length>=1&&Object.keys(m).length<=4)}).strict()}).strict(),
   z.object({type:z.literal("m.key.verification.done"),content:z.object(base).strict()}).strict(),

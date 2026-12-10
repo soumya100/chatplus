@@ -197,7 +197,14 @@ async function exerciseNativeSas(a,b,{cancel}){
     assert.deepEqual(Object.keys(body.messages[recipient.user]),[recipient.device]);
     const content=body.messages[recipient.user][recipient.device];
     assert.equal(content.transaction_id,flow,"Native SAS transaction must remain bound to this flow");
-    const checked=sasContract.extractSasEvent(packet,recipient.user,recipient.device,flow,sender.device);
+    // Include the native event type, not its cryptographic values, in errors.
+    let checked;
+    try {
+      checked=sasContract.extractSasEvent(packet,recipient.user,recipient.device,flow,sender.device);
+    } catch (cause) {
+      const issues=Array.isArray(cause?.issues)?cause.issues.map(issue=>({code:issue.code,path:issue.path})):undefined;
+      throw new Error("Native SAS transport contract rejected "+packet.event_type+(issues?": "+JSON.stringify(issues):"" ));
+    }
     assert.deepEqual(checked.content,content,"Real SDK packet must survive the application transport contract unchanged");
     await to.evaluate(async ({sender,type,content})=>{
       const {sdk,machine}=globalThis.fixture;
