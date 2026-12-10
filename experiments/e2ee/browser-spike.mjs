@@ -17,6 +17,8 @@ await copyFile(new URL("../../src/lib/e2ee/device-event-contract.ts", import.met
 const eventContract = await import(pathToFileURL(resolve(policyDir, "device-event-contract.mts")).href);
 await copyFile(new URL("../../src/lib/e2ee/message-contract.ts", import.meta.url), resolve(policyDir, "message-contract.mts"));
 const messageContract = await import(pathToFileURL(resolve(policyDir, "message-contract.mts")).href);
+await copyFile(new URL("../../src/lib/e2ee/sas-contract.ts", import.meta.url), resolve(policyDir, "sas-contract.mts"));
+const sasContract = await import(pathToFileURL(resolve(policyDir, "sas-contract.mts")).href);
 const root = resolve("node_modules/@matrix-org/matrix-sdk-crypto-wasm");
 const allowed = new Map([
   ["/crypto/index.mjs", ["index.mjs", "text/javascript"]],
@@ -195,6 +197,8 @@ async function exerciseNativeSas(a,b,{cancel}){
     assert.deepEqual(Object.keys(body.messages[recipient.user]),[recipient.device]);
     const content=body.messages[recipient.user][recipient.device];
     assert.equal(content.transaction_id,flow,"Native SAS transaction must remain bound to this flow");
+    const checked=sasContract.extractSasEvent(packet,recipient.user,recipient.device,flow,sender.device);
+    assert.deepEqual(checked.content,content,"Real SDK packet must survive the application transport contract unchanged");
     await to.evaluate(async ({sender,type,content})=>{
       const {sdk,machine}=globalThis.fixture;
       await machine.receiveSyncChanges(JSON.stringify([{sender:sender.user,type,content}]),new sdk.DeviceLists(),new Map());
