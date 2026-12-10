@@ -16,7 +16,7 @@ function walk(directory) {
 test("the API route inventory is complete and every route exports an HTTP handler", () => {
   const apiRoot = path.join(root, "src/app/api");
   const routes = walk(apiRoot).filter(file => /route\.(ts|js)$/.test(file));
-  assert.equal(routes.length, 61, "update this inventory assertion when adding or removing API routes");
+  assert.equal(routes.length, 62, "update this inventory assertion when adding or removing API routes");
 
   for (const file of routes) {
     const source = fs.readFileSync(file, "utf8");
@@ -843,4 +843,18 @@ test("experimental device event API is gated, signed and separate from normal me
   assert.match(store,/item\.proof = nil/);
   assert.match(store,/pending >= 64 or history >= 512/);
   assert.doesNotMatch(store,/pusher|chat:.*:messages/);
+});
+
+
+test("experimental ciphertext history is opt-in and isolated from legacy chat storage",()=>{
+  const route=read("src/app/api/e2ee/experimental-messages/route.ts");
+  const store=read("src/lib/e2ee/message-store.ts");
+  const contract=read("src/lib/e2ee/message-contract.ts");
+  assert.match(route,/E2EE_EXPERIMENTAL_MESSAGES_ENABLED/);
+  assert.match(route,/E2EE_DEVICE_EVENTS_ENABLED/);
+  assert.match(store,/verifyExperimentalMessage/);
+  assert.match(store,/e2ee:experimental-messages:/);
+  assert.match(store,/actual~=#record.recipients/);
+  assert.match(contract,/megolmCiphertextSchema/);
+  assert.doesNotMatch(store,/chat:.*:messages|pusher\.trigger/);
 });

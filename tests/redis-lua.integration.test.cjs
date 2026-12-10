@@ -975,3 +975,50 @@ test("E2EE device inbox scopes delivery, preserves pending events until acknowle
   await redis(["HSET","registry:alice",a.deviceId,JSON.stringify({...a,revokedAt:now})]);
   assert.equal((await call("pull","revoked"))[0],0);
 });
+
+
+test("experimental ciphertext history is roster-bound, device-scoped, idempotent and fail-closed", {skip:!enabled}, async()=>{
+  await redis(["FLUSHDB"]);
+  const script=lua("src/lib/e2ee/message-store.ts","experimentalMessageAtomic");
+  const a={deviceId:"alice-device",ed25519:"sign-a",curve25519:"curve-a",revokedAt:null};
+  const b={deviceId:"bob-device",ed25519:"sign-b",curve25519:"curve-b",revokedAt:null};
+  const other={deviceId:"bob-other-device",ed25519:"sign-c",curve25519:"curve-c",revokedAt:null};
+  const now=Date.now(), room="fixture-room";
+  await redis(["SET","user:alice",JSON.stringify({id:"alice",auth:{sessionVersion:2}})]);
+  await redis(["SET","user:bob",JSON.stringify({id:"bob",auth:{sessionVersion:3}})]);
+  await redis(["HSET","registry:alice",a.deviceId,JSON.stringify(a)]);
+  await redis(["HSET","registry:bob",b.deviceId,JSON.stringify(b)]);
+  const record={eventId:"fixture-event",roomId:room,senderAccountId:"alice",peerAccountId:"bob",senderDeviceId:a.deviceId,content:{device_id:a.deviceId,sender_key:a.curve25519,ciphertext:"encrypted-only"},recipients:[{deviceId:b.deviceId,ed25519:b.ed25519,curve25519:b.curve25519}],fingerprint:"fixture",expiresAt:now+600000};
+  async function call(action,nonce,options={}){
+    const actor=options.actor||"alice",peer=actor==="alice"?"bob":"alice",own=options.device||(actor==="alice"?a:b);
+    const keys=["user:"+actor,"user:"+peer,"registry:"+actor,"registry:"+peer,"friends:"+actor,"friends:"+peer,"nonce:"+nonce,"history","sequence"];
+    const args=[actor,peer,String(options.version??(actor==="alice"?2:3)),own.deviceId,own.ed25519,own.curve25519,action,String(options.now??now),room,options.key||"event:1",JSON.stringify(options.record||record),String(options.after??0)];
+    const [status,body]=(await evalLua(script,keys,args)).split("\n");
+    return [Number(status),JSON.parse(body)];
+  }
+  assert.equal((await call("send","denied"))[0],0);
+  await redis(["SADD","friends:alice","bob"]);
+  await redis(["SADD","friends:bob","alice"]);
+  assert.equal((await call("send","stale",{version:1}))[0],0);
+  const sends=await Promise.all([call("send","one"),call("send","two")]);
+  assert.equal(sends.filter(result=>result[1].duplicate===false).length,1);
+  assert.equal(sends.filter(result=>result[1].duplicate===true).length,1);
+  assert.equal(await redis(["HLEN","history"]),"1");
+  assert.equal((await call("send","one"))[0],-1);
+  assert.equal((await call("send","conflict",{record:{...record,fingerprint:"changed"}}))[0],-2);
+  const page=(await call("history","bob-history",{actor:"bob"}))[1];
+  assert.equal(page.events[0].content.ciphertext,"encrypted-only");
+  assert.equal(page.nextAfter,1);
+  assert.deepEqual((await call("history","bob-after",{actor:"bob",after:1}))[1].events,{});
+  await redis(["HSET","registry:bob",other.deviceId,JSON.stringify(other)]);
+  assert.deepEqual((await call("history","new-device",{actor:"bob",device:other}))[1].events,{});
+  assert.equal((await call("send","new-roster",{key:"event:2"}))[0],-3);
+  const revised={...record,eventId:"second",fingerprint:"second",recipients:[...record.recipients,{deviceId:other.deviceId,ed25519:other.ed25519,curve25519:other.curve25519}]};
+  assert.equal((await call("send","new-complete",{key:"event:2",record:revised}))[0],1);
+  assert.equal((await call("history","new-device-second",{actor:"bob",device:other}))[1].events.length,1);
+  await redis(["HSET","registry:bob",b.deviceId,JSON.stringify({...b,revokedAt:now})]);
+  assert.equal((await call("history","revoked",{actor:"bob"}))[0],0);
+  assert.equal((await call("send","revoked-roster",{key:"event:3",record:revised}))[0],-3);
+  await redis(["SREM","friends:alice","bob"]);
+  assert.equal((await call("history","removed-friend",{actor:"bob",device:other}))[0],0);
+});
