@@ -1111,3 +1111,47 @@ test("friend acceptance consumes a request and rotates the friendship generation
   assert.equal(await redis(["GET","generation"]),"third");
   assert.equal(await redis(["TTL","generation"]),"-1");
 });
+
+
+test("SAS inbox is pair scoped, nonce protected, idempotent and invalidated by friendship generation",{skip:!enabled},async()=>{
+  await redis(["FLUSHDB"]);
+  const script=lua("src/lib/e2ee/sas-store.ts","sasAtomic");
+  const a={deviceId:"alice-device",ed25519:"a-ed",curve25519:"a-curve",revokedAt:null};
+  const b={deviceId:"bob-device",ed25519:"b-ed",curve25519:"b-curve",revokedAt:null};
+  await redis(["SET","user:alice",JSON.stringify({id:"alice",auth:{sessionVersion:2}})]);
+  await redis(["SET","user:bob",JSON.stringify({id:"bob",auth:{sessionVersion:3}})]);
+  await redis(["HSET","registry:alice",a.deviceId,JSON.stringify(a)]);
+  await redis(["HSET","registry:bob",b.deviceId,JSON.stringify(b)]);
+  await redis(["SADD","friends:alice","bob"]);
+  await redis(["SADD","friends:bob","alice"]);
+  const now=Date.now(),flow="flow1";
+  async function call(action,nonce,actor="alice",id="one",type="request",tx=flow,time=now,fingerprint="fingerprint-one"){
+    const peer=actor==="alice"?"bob":"alice",own=actor==="alice"?a:b,other=actor==="alice"?b:a;
+    const keys=["user:"+actor,"user:"+peer,"registry:"+actor,"registry:"+peer,"friends:"+actor,"friends:"+peer,"nonce:"+nonce,"sas:fixture","generation"];
+    const record={flowId:tx,eventId:id,senderAccountId:actor,senderDeviceId:own.deviceId,recipientAccountId:peer,recipientDeviceId:other.deviceId,fingerprint,event:{type:"m.key.verification."+type,content:{transaction_id:tx,from_device:own.deviceId,timestamp:now}}};
+    const [status,body]=(await evalLua(script,keys,[actor,peer,actor==="alice"?"2":"3",own.deviceId,own.ed25519,own.curve25519,other.deviceId,other.ed25519,other.curve25519,action,String(time),tx,id,JSON.stringify(record),"600000"])).split("\n");
+    return [Number(status),JSON.parse(body)];
+  }
+  assert.equal((await call("send","wrong-start","alice","one","start"))[0],-3);
+  assert.equal((await call("send","first"))[1].state,"pending");
+  assert.equal((await call("send","first"))[0],-1);
+  assert.equal((await call("send","retry"))[1].state,"pending");
+  assert.equal((await call("send","conflict","alice","one","request",flow,now,"other"))[0],-2);
+  assert.equal((await call("send","other-flow","alice","two","request","flow2"))[0],-2);
+  assert.equal((await call("pull","sender"))[1].active,true);
+  const incoming=(await call("pull","recipient","bob"))[1];
+  assert.equal(incoming.events.length,1);
+  assert.equal(incoming.events[0].senderAccountId,"alice");
+  assert.equal((await call("ack","wrong-recipient"))[0],-3);
+  assert.equal((await call("ack","right-recipient","bob"))[1].state,"acknowledged");
+  assert.equal((await call("send","ack-retry"))[1].state,"acknowledged");
+  assert.equal((await call("send","ready","bob","two","ready"))[1].state,"pending");
+  assert.equal((await call("pull","reverse"))[1].events[0].senderAccountId,"bob");
+  await redis(["SET","generation","new-generation"]);
+  assert.equal((await call("pull","generation-changed"))[1].active,false);
+  assert.equal((await call("send","stale-ready","bob","three","ready"))[0],-3);
+  assert.equal((await call("send","fresh","alice","new","request","flow2"))[1].state,"pending");
+  assert.equal((await call("pull","expired","bob","new","request","flow2",now+600001))[1].active,false);
+  await redis(["SREM","friends:alice","bob"]);
+  assert.equal((await call("pull","removed"))[0],0);
+});

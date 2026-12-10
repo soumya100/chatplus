@@ -16,7 +16,7 @@ function walk(directory) {
 test("the API route inventory is complete and every route exports an HTTP handler", () => {
   const apiRoot = path.join(root, "src/app/api");
   const routes = walk(apiRoot).filter(file => /route\.(ts|js)$/.test(file));
-  assert.equal(routes.length, 64, "update this inventory assertion when adding or removing API routes");
+  assert.equal(routes.length, 65, "update this inventory assertion when adding or removing API routes");
 
   for (const file of routes) {
     const source = fs.readFileSync(file, "utf8");
@@ -932,4 +932,19 @@ test("experimental session readiness requires native decryption and an encrypted
   assert.match(browser,/await journalWrite\(key,receipt\)[\s\S]*?if\(receipt\.response\)/);
   assert.match(contract,/SESSION_CHALLENGE_TTL_MS=10\*60\*1000/);
   assert.match(browser,/Real chat activation remains unavailable/);
+});
+
+
+test("SAS transport is default off and uses separate authenticated short-lived state",()=>{
+  const route=read("src/app/api/e2ee/sas/route.ts");
+  const store=read("src/lib/e2ee/sas-store.ts");
+  assert.match(read(".env.example"),/E2EE_SAS_ENABLED=false/);
+  assert.match(route,/session\.user\.mfaPending/);
+  assert.match(route,/req\.headers\.get\("origin"\)!==origin/);
+  assert.match(route,/E2EE_SAS_ENABLED!=="true"/);
+  assert.match(store,/verifySasRequest/);
+  assert.match(store,/friendshipGenerationKey/);
+  assert.match(store,/flow\.expiresAt-now/);
+  assert.match(store,/#flow\.events>=32/);
+  assert.doesNotMatch(store,/conversationPolicyKey|setLocalTrust|private-chat:/);
 });

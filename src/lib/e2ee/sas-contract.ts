@@ -1,0 +1,65 @@
+import {z} from "zod"
+
+export const SAS_TTL_MS=600_000
+const account=z.string().regex(/^[A-Za-z0-9_-]{1,128}$/)
+const device=z.string().regex(/^[A-Za-z0-9_-]{8,64}$/)
+const flow=z.string().regex(/^[a-f0-9]{16,128}$/)
+const eventId=z.string().regex(/^[a-f0-9]{32}$/)
+const ms=z.number().int().positive().max(Number.MAX_SAFE_INTEGER)
+const b64=z.string().regex(/^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]$/)
+const methods=z.tuple([z.literal("m.sas.v1")])
+const macAlgorithm=z.enum(["hkdf-hmac-sha256.v2","org.matrix.msc3783.hkdf-hmac-sha256","hkdf-hmac-sha256","hmac-sha256"])
+const keyAgreement=z.enum(["curve25519-hkdf-sha256","curve25519"])
+const sasFormat=z.enum(["decimal","emoji"])
+const formats=z.array(sasFormat).min(1).max(2)
+const base={transaction_id:flow,"org.matrix.msgid":z.string().min(1).max(255).optional()}
+const from={...base,from_device:device}
+const prefix="m.key.verification."
+export const sasEventSchema=z.discriminatedUnion("type",[
+  z.object({type:z.literal("m.key.verification.request"),content:z.object({...from,methods,timestamp:ms}).strict()}).strict(),
+  z.object({type:z.literal("m.key.verification.ready"),content:z.object({...from,methods}).strict()}).strict(),
+  z.object({type:z.literal("m.key.verification.start"),content:z.object({...from,method:z.literal("m.sas.v1"),hashes:z.array(z.literal("sha256")).min(1).max(2),key_agreement_protocols:z.array(keyAgreement).min(1).max(2),message_authentication_codes:z.array(macAlgorithm).min(1).max(4),short_authentication_string:formats}).strict()}).strict(),
+  z.object({type:z.literal("m.key.verification.accept"),content:z.object({...base,method:z.literal("m.sas.v1"),hash:z.literal("sha256"),key_agreement_protocol:keyAgreement,message_authentication_code:macAlgorithm,short_authentication_string:formats,commitment:b64}).strict()}).strict(),
+  z.object({type:z.literal("m.key.verification.key"),content:z.object({...base,key:b64}).strict()}).strict(),
+  z.object({type:z.literal("m.key.verification.mac"),content:z.object({...base,keys:b64,mac:z.record(z.string().regex(/^ed25519:[A-Za-z0-9+/_=-]{1,128}$/),b64).refine(m=>Object.keys(m).length>=1&&Object.keys(m).length<=4)}).strict()}).strict(),
+  z.object({type:z.literal("m.key.verification.done"),content:z.object(base).strict()}).strict(),
+  z.object({type:z.literal("m.key.verification.cancel"),content:z.object({...base,code:z.string().regex(/^m\.[a-z_]{1,40}$/),reason:z.string().min(1).max(160)}).strict()}).strict(),
+])
+export type SasEvent=z.infer<typeof sasEventSchema>
+const proof={deviceId:device,peerAccountId:account,peerDeviceId:device,timestamp:ms,nonce:z.string().regex(/^[a-f0-9]{64}$/),signature:z.string().regex(/^[A-Za-z0-9+/]{85}[AQgw]$/)}
+export const sasRequestSchema=z.discriminatedUnion("action",[
+  z.object({...proof,action:z.literal("send"),flowId:flow,eventId,event:sasEventSchema}).strict(),
+  z.object({...proof,action:z.literal("pull")}).strict(),
+  z.object({...proof,action:z.literal("ack"),flowId:flow,eventId}).strict(),
+])
+export type SasRequest=z.infer<typeof sasRequestSchema>
+export type SasSend=Extract<SasRequest,{action:"send"}>
+export type SasProof=Omit<SasRequest,"signature">&{flowId?:string;eventId?:string;event?:SasEvent}
+export function canonicalSas(value:unknown):string{
+  if(Array.isArray(value))return "["+value.map(canonicalSas).join(",")+"]"
+  if(value!==null&&typeof value==="object"){
+    const record=value as Record<string,unknown>
+    return "{"+Object.keys(record).filter(k=>record[k]!==undefined).sort().map(k=>JSON.stringify(k)+":"+canonicalSas(record[k])).join(",")+"}"
+  }
+  return JSON.stringify(value)
+}
+export function sasStatement(origin:string,actor:string,version:number,request:SasProof){
+  return canonicalSas(["chatplus-e2ee-sas-transport-v1",origin,actor,version,request.deviceId,request.peerAccountId,request.peerDeviceId,request.action,request.timestamp,request.nonce,request.flowId||"",request.eventId||"",request.event||null])
+}
+export function sasEventIdentity(origin:string,actor:string,request:SasSend){
+  return canonicalSas(["chatplus-e2ee-sas-event-v1",origin,actor,request.deviceId,request.peerAccountId,request.peerDeviceId,request.flowId,request.eventId,request.event])
+}
+export function validateSasEvent(event:SasEvent,flowId:string,senderId:string){
+  return event.content.transaction_id===flowId&&(!("from_device" in event.content)||event.content.from_device===senderId)
+}
+// Accept exactly one native SDK to-device recipient. No room messages or
+// cross-signing requests are accepted by this narrow transport.
+export function extractSasEvent(request:{event_type:string;body:string},user:string,recipient:string,flowId:string,sender:string):SasEvent{
+  if(!request.event_type.startsWith(prefix)||request.body.length>8192)throw Error("Unexpected SDK verification request.")
+  const body=z.object({messages:z.record(z.string(),z.record(device,z.unknown()))}).strict().parse(JSON.parse(request.body))
+  const targets=body.messages[user]
+  if(Object.keys(body.messages).length!==1||!targets||Object.keys(targets).length!==1||!Object.hasOwn(targets,recipient))throw Error("Unexpected SAS recipient.")
+  const event=sasEventSchema.parse({type:request.event_type,content:targets[recipient]})
+  if(!validateSasEvent(event,flowId,sender))throw Error("Unexpected SAS transaction or sender.")
+  return event
+}
