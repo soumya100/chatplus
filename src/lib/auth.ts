@@ -301,7 +301,6 @@ export const authOptions: NextAuthOptions = {
                     session.user.id = ""
                     session.user.isSuperAdmin = false
                     session.user.mfaPending = Boolean(token?.mfaPending)
-                    delete session.user.authVersion
                     session.user.authenticatedAt = Number(token?.authenticatedAt || 0)
                 }
                 if (!token?.mfaPending) session.expires = new Date(0).toISOString()
@@ -313,7 +312,6 @@ export const authOptions: NextAuthOptions = {
             session.user.name = token.name
             session.user.isSuperAdmin = Boolean(token.isSuperAdmin)
             session.user.mfaPending = false
-            session.user.authVersion = Number(token.authVersion || 0)
             session.user.authenticatedAt = Number(token.authenticatedAt || (Number(token.iat || 0) * 1000))
             return session
         },

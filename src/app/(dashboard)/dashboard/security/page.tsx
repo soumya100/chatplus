@@ -5,7 +5,6 @@ import { KeyRound, ShieldCheck, ShieldAlert, Copy, Loader2, Smartphone } from "l
 import toast from "react-hot-toast"
 import { signOut } from "next-auth/react"
 import PasskeySettings from "@/components/security/PasskeySettings"
-import EncryptionDeviceSettings from "@/components/security/EncryptionDeviceSettings"
 import { QRCodeSVG } from "qrcode.react"
 
 type SecurityStatus = {
@@ -171,7 +170,7 @@ export default function SecurityPage() {
         </section>
       )}
 
-      {recoveryCodes.length === 0 && <><PasskeySettings /><EncryptionDeviceSettings /></>}
+      {recoveryCodes.length === 0 && <PasskeySettings />}
 
       <section className="rounded-2xl border border-slate-200 bg-white p-5 dark:border-zinc-800 dark:bg-zinc-900">
         <h2 className="font-semibold text-slate-900 dark:text-white">Passwordless sign-in</h2>
