@@ -18,6 +18,11 @@ on:
         required: false
         default: false
         type: boolean
+      validate_sas:
+        description: "Also run interactive native SAS UI verification with dedicated E2EE fixtures"
+        required: false
+        default: false
+        type: boolean
       confirm_staging:
         description: "Type staging-only to confirm this is an isolated staging deployment"
         required: true
@@ -81,6 +86,9 @@ jobs:
           test -n "$CHATAPP_TEST_OUTSIDER_PASSWORD"
           test -n "$CHATAPP_TEST_SUPERADMIN_EMAIL"
           test -n "$CHATAPP_TEST_SUPERADMIN_PASSWORD"
+          if [ "${{ inputs.validate_sas }}" = "true" ] && [ "${{ inputs.validate_e2ee }}" != "true" ]; then
+            echo "::error::validate_sas requires validate_e2ee"; exit 1
+          fi
           node -e 'require("./scripts/staging-target.cjs").validateStagingOrigin()'
           echo "Staging origin and four role-specific test accounts are configured."
 
@@ -151,6 +159,7 @@ jobs:
         if: inputs.validate_e2ee
         env:
           CHATAPP_E2EE_CONFIRMATION: dedicated-e2ee-fixtures
+          CHATAPP_E2EE_VALIDATE_SAS: ${{ inputs.validate_sas }}
           CHATAPP_E2EE_ALICE_EMAIL: ${{ secrets.CHATAPP_E2EE_ALICE_EMAIL }}
           CHATAPP_E2EE_ALICE_PASSWORD: ${{ secrets.CHATAPP_E2EE_ALICE_PASSWORD }}
           CHATAPP_E2EE_BOB_EMAIL: ${{ secrets.CHATAPP_E2EE_BOB_EMAIL }}

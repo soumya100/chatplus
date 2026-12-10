@@ -73,6 +73,65 @@ async function compare(account,peer){
   await click(account.page,"Compare and save peer keys");
   await waitText(account.page,"Keys compared on this browser");
 }
+// Optional native SAS UI journey, using the same dedicated disposable
+// participants. Never print SAS codes or verification packets.
+async function verifySas(alice,bob,base){
+  const a=alice.page,b=bob.page;
+  for(const [account,peer] of [[alice,bob],[bob,alice]]){
+    const info=await responseJson(await account.context.request.get(base+"/api/e2ee/devices",{maxRedirects:0}),200,"SAS directory");
+    assert.equal(info.sasEnabled,true,"SAS must be enabled explicitly on isolated staging");
+    assert.equal(info.encryptionActive,false);
+    await selectPeer(account,peer);
+    await click(account.page,"Interactive device verification");
+  }
+  const panel=page=>page.getByRole("region",{name:"Experimental native device verification"});
+  const button=(page,name)=>panel(page).getByRole("button",{name,exact:true});
+  const status=(page,pattern)=>panel(page).getByText(pattern).waitFor({state:"visible",timeout});
+  async function advance(page,name,next){
+    await button(page,name).click({timeout});
+    await status(page,next);
+  }
+  await status(a,"No active request");
+  await status(b,"No active request");
+  // An independent tab must not gain access to the same live crypto machine.
+  const competing=await alice.context.newPage();
+  try{
+    await competing.goto(base+"/dashboard/security",{waitUntil:"domcontentloaded"});
+    const locked=await competing.evaluate(()=>navigator.locks.query());
+    assert.ok(locked.held.some(lock=>lock.name.startsWith("chatplus-e2ee:")),"Active verification must hold the account lock");
+  }finally{await competing.close();}
+  await advance(a,"Request verification","Waiting for peer; refresh after their action");
+  await advance(b,"Refresh verification","Incoming verification request");
+  await advance(b,"Accept request","Both devices ready");
+  await advance(b,"Start SAS","Waiting for peer; refresh after their action");
+  await advance(a,"Refresh verification","Accept native SAS exchange");
+  await advance(a,"Accept SAS exchange","Waiting for peer; refresh after their action");
+  await button(b,"Refresh verification").click({timeout});
+  await button(a,"Refresh verification").click({timeout});
+  await status(a,"Compare the values independently");
+  await button(b,"Refresh verification").click({timeout});
+  await status(b,"Compare the values independently");
+  const decimals=page=>panel(page).locator("p.font-mono").innerText();
+  const left=await decimals(a),right=await decimals(b);
+  assert.ok(/^\d{4} · \d{4} · \d{4}$/.test(left)&&left===right,"Independent native SAS values must agree");
+  assert.equal(await button(a,"Values match").isEnabled(),false,"Explicit comparison required");
+  const acknowledge=page=>panel(page).getByLabel("I independently compared these values with the other person.");
+  await acknowledge(a).check();
+  await advance(a,"Values match","Waiting for the peer to confirm");
+  await button(b,"Refresh verification").click({timeout});
+  await status(b,"Compare the values independently");
+  await acknowledge(b).check();
+  await button(b,"Values match").click({timeout});
+  await button(a,"Refresh verification").click({timeout});
+  await status(a,"Native SDK verification completed");
+  if(await button(b,"Refresh verification").isVisible())await button(b,"Refresh verification").click({timeout});
+  await status(b,"Native SDK verification completed");
+  for(const page of [a,b]){
+    await button(page,"Close verification").click({timeout});
+    await panel(page).waitFor({state:"hidden",timeout});
+  }
+  console.log("PASS: independent authenticated native SAS UI, explicit mutual confirmation, and account lock.");
+}
 async function prepare(account){
   await click(account.page,"Prepare peer sessions");
   await waitText(account.page,/Peer session preparation completed|No missing peer sessions/);
@@ -130,6 +189,7 @@ async function main(){
     assert.ok(Array.isArray(outsiderFriends)&&outsiderFriends.every(f=>f.id!==alice.id&&f.id!==bob.id),"Outsider must not be connected to either fixture");
     await enroll(alice,base,run+" A");
     await enroll(bob,base,run+" B");
+    if(process.env.CHATAPP_E2EE_VALIDATE_SAS==="true")await verifySas(alice,bob,base);
     await compare(alice,bob);
     await compare(bob,alice);
     await prepare(alice);

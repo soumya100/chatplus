@@ -10,12 +10,15 @@ export default function ExperimentalSasDialog({accountId,peer,deviceId,onClose}:
   const [error,setError]=useState("")
   const [compared,setCompared]=useState(false)
   const [now,setNow]=useState(Date.now())
-  const mounted=useRef(false)
+  const actionInFlight=useRef(false)
   useEffect(()=>{
     let active=true
-    mounted.current=true
+    const lifecycle=new AbortController()
     let local:SasController|null=null
-    void openExperimentalSas(accountId,peer,deviceId).then(async session=>{
+    // Defer opening until the effect survives the synchronous Strict Mode
+    // cleanup/remount cycle. An abandoned effect must not take the lock.
+    void Promise.resolve().then(()=>active?openExperimentalSas(accountId,peer,deviceId,lifecycle.signal):null).then(async session=>{
+      if(!session)return
       if(!active){session.close();return}
       local=session
       controller.current=session
@@ -23,24 +26,29 @@ export default function ExperimentalSasDialog({accountId,peer,deviceId,onClose}:
       if(active)setView(next)
     }).catch(cause=>{if(active)setError(cause instanceof Error?cause.message:"Unable to open verification.")}).finally(()=>{if(active)setBusy(false)})
     const tick=window.setInterval(()=>setNow(Date.now()),1000)
-    return ()=>{active=false;mounted.current=false;window.clearInterval(tick);local?.close();if(controller.current===local)controller.current=null}
+    return ()=>{active=false;lifecycle.abort();window.clearInterval(tick);local?.close();if(controller.current===local)controller.current=null}
   },[accountId,peer,deviceId])
   async function act(action:SasAction){
-    if(busy||error||!controller.current)return
+    const session=controller.current
+    if(busy||error||!session||actionInFlight.current)return
+    if(action==="confirm"&&!compared)return
+    const actionExpiry=view?.expiresAt??0
+    if(actionExpiry>0&&actionExpiry<=Date.now())return
+    actionInFlight.current=true
     setBusy(true)
     setError("")
     try{
-      const next=await controller.current.act(action,action==="confirm"||action==="mismatch"?view?.flowId:undefined)
-      if(mounted.current){setView(next);setCompared(false)}
-    }catch(cause){if(mounted.current){setError(cause instanceof Error?cause.message:"Verification failed.");setView(null);setCompared(false)}}
-    finally{if(mounted.current)setBusy(false)}
+      const next=await session.act(action,action==="confirm"||action==="mismatch"?view?.flowId:undefined)
+      if(controller.current===session){setView(next);setCompared(false)}
+    }catch(cause){if(controller.current===session){setError(cause instanceof Error?cause.message:"Verification failed.");setView(null);setCompared(false)}}
+    finally{actionInFlight.current=false;if(controller.current===session)setBusy(false)}
   }
   const expiresAt=view?.expiresAt??0
   const expired=expiresAt>0&&expiresAt<=now
   const active=Boolean(view&&!expired&&!error&&!["done","cancelled"].includes(view.phase))
   const control="min-h-[44px] rounded-lg border px-3 py-2 text-sm font-semibold disabled:opacity-50"
   return <section aria-label="Experimental native device verification" className="space-y-3 rounded-xl border border-indigo-200 bg-white p-4 dark:border-indigo-900 dark:bg-zinc-900">
-    <div className="flex flex-wrap items-start justify-between gap-2"><div><h3 className="text-sm font-semibold">Verify peer device (experimental)</h3><p className="break-all font-mono text-xs">{deviceId}</p></div><button type="button" className={control} onClick={onClose}>Close verification</button></div>
+    <div className="flex flex-wrap items-start justify-between gap-2"><div><h3 className="text-sm font-semibold">Verify peer device (experimental)</h3><p className="break-all font-mono text-xs">{deviceId}</p></div><button type="button" className={control} onClick={()=>{controller.current?.close();controller.current=null;onClose()}}>Close verification</button></div>
     <p className="text-xs text-slate-500 dark:text-zinc-400">Use an independent trusted channel to compare the symbols on both devices. This tests native SDK verification only; it does not replace manual comparison or activate chat encryption. Leaving or reloading ends the local ceremony.</p>
     {error&&<p role="alert" className="text-sm text-rose-600 dark:text-rose-300">{error}</p>}
     {expired&&<p role="alert" className="text-sm">Verification expired. Close and start a fresh session.</p>}

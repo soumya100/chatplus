@@ -55,9 +55,9 @@ async function localRecord(scope: string, create: boolean): Promise<LocalDevice 
     })
   } finally { db.close() }
 }
-async function request(body?: object) {
+async function request(body?: object, signal?: AbortSignal) {
   const response = await fetch("/api/e2ee/devices", {
-    cache: "no-store", credentials: "same-origin",
+    cache: "no-store", credentials: "same-origin", signal,
     ...(body ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : {}),
   })
   const data = await response.json()
@@ -134,11 +134,13 @@ async function writePins(scope: string, deviceId: string, pins: IdentityPin[], p
 // Read only existing browser identities. Never create a new device or send
 // private keys when inspecting/comparing the directory. Require the current
 // browser's actual SDK keys to match its active registry entry.
-async function withRegisteredBrowser<T>(accountId: string, fn: (scope: string, identity: EnrollmentPublicIdentity, devices: RemoteDevice[], machine: import("@matrix-org/matrix-sdk-crypto-wasm").OlmMachine, authVersion: number) => Promise<T>, exclusiveNow=false): Promise<T | null> {
+async function withRegisteredBrowser<T>(accountId: string, fn: (scope: string, identity: EnrollmentPublicIdentity, devices: RemoteDevice[], machine: import("@matrix-org/matrix-sdk-crypto-wasm").OlmMachine, authVersion: number) => Promise<T>, exclusiveNow=false, signal?:AbortSignal): Promise<T | null> {
   const scope = await accountScope(accountId)
   return navigator.locks.request("chatplus-e2ee:" + scope, {ifAvailable:exclusiveNow}, async lock => {
     if(!lock)throw new Error("Another encryption operation or verification is active. Close it and retry.")
-    const directory = await request()
+    signal?.throwIfAborted()
+    const directory = await request(undefined,signal)
+    signal?.throwIfAborted()
     if (directory.enabled !== true || directory.accountId !== accountId || !Array.isArray(directory.devices)) throw new Error("Encryption registry is unavailable for this account.")
     const devices = directory.devices as RemoteDevice[]
     const record = await localRecord(scope, false)
@@ -214,24 +216,26 @@ export async function publishBrowserInitialKeys(accountId: string) {
 type Machine = import("@matrix-org/matrix-sdk-crypto-wasm").OlmMachine
 export type PeerDevice = EnrollmentPublicIdentity & { comparison: ReturnType<typeof comparisonStatus> }
 
-async function signedDistribution(machine: Machine, scope: string, accountId: string, authVersion: number, senderDeviceId: string, targetAccountId: string, action: "query" | "claim", targetDeviceId?: string): Promise<unknown> {
+async function signedDistribution(machine: Machine, scope: string, accountId: string, authVersion: number, senderDeviceId: string, targetAccountId: string, action: "query" | "claim", targetDeviceId?: string, signal?:AbortSignal): Promise<unknown> {
   if (!Number.isSafeInteger(authVersion) || authVersion < 0 || !/^[A-Za-z0-9_-]{1,128}$/.test(targetAccountId) || targetAccountId === accountId) throw new Error("Invalid peer account or session.")
   const sdk = await import("@matrix-org/matrix-sdk-crypto-wasm")
   const proof: DistributionProof = { action, senderDeviceId, targetAccountId, timestamp: Date.now(), nonce: hex(crypto.getRandomValues(new Uint8Array(32))), ...(targetDeviceId ? { targetDeviceId } : {}) }
   const statement = distributionStatement(location.origin, accountId, authVersion, proof)
   const signature = (await machine.sign(statement)).getSignature(new sdk.UserId("@u_" + scope + ":chatplus.invalid"), new sdk.DeviceKeyId("ed25519:" + senderDeviceId))
   if (!signature) throw new Error("Unable to sign key request.")
-  const response = await fetch("/api/e2ee/key-distribution", { method: "POST", credentials: "same-origin", cache: "no-store", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...proof, signature: signature.toBase64() }) })
+  const response = await fetch("/api/e2ee/key-distribution", { method: "POST", credentials: "same-origin", cache: "no-store", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...proof, signature: signature.toBase64() }), signal })
   const data = await response.json()
   if (!response.ok) throw new Error(data.message || "Key distribution unavailable.")
   return data
 }
 
-async function queryPeer(machine: Machine, scope: string, identity: EnrollmentPublicIdentity, accountId: string, authVersion: number, target: string) {
+async function queryPeer(machine: Machine, scope: string, identity: EnrollmentPublicIdentity, accountId: string, authVersion: number, target: string, signal?:AbortSignal) {
+  signal?.throwIfAborted()
   const sdk = await import("@matrix-org/matrix-sdk-crypto-wasm")
   const peerScope = await accountScope(target)
   const user = "@u_" + peerScope + ":chatplus.invalid"
-  const raw = await signedDistribution(machine, scope, accountId, authVersion, identity.deviceId, target, "query")
+  const raw = await signedDistribution(machine, scope, accountId, authVersion, identity.deviceId, target, "query",undefined,signal)
+  signal?.throwIfAborted()
   const result = validateDeviceQuery(raw, user)
   const pending = machine.queryKeysForUsers([new sdk.UserId(user)])
   if (!pending.id) throw new Error("Missing SDK query request.")
@@ -806,24 +810,40 @@ export type SasController={act:(action:SasAction,comparedFlow?:string)=>Promise<
 // Keep a single native machine alive for a single interactive ceremony.
 // Never persist ephemeral SAS state or automatically confirm a comparison.
 // Existing manual pins are intentionally not modified by this experiment.
-export function openExperimentalSas(accountId:string,target:string,targetId:string):Promise<SasController>{
+export function openExperimentalSas(accountId:string,target:string,targetId:string,signal?:AbortSignal):Promise<SasController>{
+  const aborter=new AbortController()
+  const stop=()=>aborter.abort()
+  if(signal?.aborted)stop()
+  signal?.addEventListener("abort",stop,{once:true})
+  const deadline=Date.now()+600_000
+  const timer=window.setTimeout(stop,600_000)
+  const bounded=()=>AbortSignal.any([aborter.signal,AbortSignal.timeout(15_000)])
   return new Promise((resolve,reject)=>{
     let opened=false
     void withRegisteredBrowser(accountId,async(scope,identity,_devices,machine,version)=>{
       const sdk=await import("@matrix-org/matrix-sdk-crypto-wasm")
-      const initial=await queryPeer(machine,scope,identity,accountId,version,target)
+      aborter.signal.throwIfAborted()
+      const initial=await queryPeer(machine,scope,identity,accountId,version,target,bounded())
+      aborter.signal.throwIfAborted()
       const peer=initial.devices.find(d=>d.deviceId===targetId)
       if(!peer||peer.comparison==="changed"||peer.comparison==="revoked")throw Error("Peer identity unavailable or changed.")
       let flowId="",expiresAt=0,closed=false,running=false,finishRequested=false
       let release!:()=>void
       const lifetime=new Promise<void>(done=>{release=done})
-      const close=()=>{closed=true;finishRequested=true;if(!running)release()}
-      const timer=window.setTimeout(close,600_000)
+      const close=()=>{closed=true;finishRequested=true;stop();if(!running)release()}
+      aborter.signal.addEventListener("abort",close,{once:true})
+      const ensureLive=()=>{
+        aborter.signal.throwIfAborted()
+        if(closed||Date.now()>=deadline||(expiresAt>0&&Date.now()>=expiresAt))throw Error("Verification session expired or closed.")
+      }
       const currentDevice=async()=>{
-        const account=await request()
+        ensureLive()
+        const account=await request(undefined,bounded())
+        ensureLive()
         if(closed||account.enabled!==true||account.sasEnabled!==true||account.accountId!==accountId||account.authVersion!==version||
           !Array.isArray(account.devices)||!account.devices.some((d:RemoteDevice)=>d.deviceId===identity.deviceId&&d.ed25519===identity.ed25519&&d.curve25519===identity.curve25519&&d.revokedAt===null))throw Error("Verification account or device changed.")
-        const directory=await queryPeer(machine,scope,identity,accountId,version,target)
+        const directory=await queryPeer(machine,scope,identity,accountId,version,target,bounded())
+        ensureLive()
         const found=directory.devices.find(d=>d.deviceId===targetId)
         if(!found||found.ed25519!==peer.ed25519||found.curve25519!==peer.curve25519||found.comparison==="changed"||found.comparison==="revoked")throw Error("Verification peer keys changed.")
         const device=await machine.getDevice(new sdk.UserId(initial.user),new sdk.DeviceId(targetId))
@@ -831,14 +851,18 @@ export function openExperimentalSas(accountId:string,target:string,targetId:stri
         return device
       }
       async function transport(action:"send"|"pull"|"ack",fields:{flowId?:string;eventId?:string;event?:SasEvent}={}){
-        if(closed)throw Error("Verification session closed.")
+        ensureLive()
         const proof:SasProof={action,deviceId:identity.deviceId,peerAccountId:target,peerDeviceId:targetId,timestamp:Date.now(),nonce:hex(crypto.getRandomValues(new Uint8Array(32))),...fields}
         const signature=(await machine.sign(sasStatement(location.origin,accountId,version,proof))).getSignature(new sdk.UserId("@u_"+scope+":chatplus.invalid"),new sdk.DeviceKeyId("ed25519:"+identity.deviceId))
         if(!signature)throw Error("Cannot sign verification request.")
+        ensureLive()
         const payload=sasRequestSchema.parse({...proof,signature:signature.toBase64()})
-        const response=await fetch("/api/e2ee/sas",{method:"POST",credentials:"same-origin",cache:"no-store",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload),signal:AbortSignal.timeout(15_000)})
+        const response=await fetch("/api/e2ee/sas",{method:"POST",credentials:"same-origin",cache:"no-store",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload),signal:bounded()})
+        ensureLive()
         if(!response.ok)throw Error("Verification transport rejected the request. Start a new session after expiry.")
-        return response.json()
+        const data=await response.json()
+        ensureLive()
+        return data
       }
       async function verifyIncoming(item:QueuedSas){
         const signed=reconstructSasSend(item)
@@ -854,6 +878,7 @@ export function openExperimentalSas(accountId:string,target:string,targetId:stri
         return value
       }
       async function send(packet:unknown,mark=false){
+        ensureLive()
         if(!(packet instanceof sdk.ToDeviceRequest))throw Error("Unsupported verification SDK request.")
         const event=extractSasEvent(packet,initial.user,targetId,flowId,identity.deviceId)
         const eventId=hex(crypto.getRandomValues(new Uint8Array(16)))
@@ -888,6 +913,7 @@ export function openExperimentalSas(accountId:string,target:string,targetId:stri
         expiresAt=page.expiresAt
         for(const item of page.events){
           await verifyIncoming(item)
+          ensureLive()
           await machine.receiveSyncChanges(JSON.stringify([{sender:initial.user,type:item.event.type,content:item.event.content}]),new sdk.DeviceLists(),new Map())
           const request=req()
           if(!request||request.otherUserId.toString()!==initial.user||request.otherDeviceId?.toString()!==targetId||request.flowId!==flowId)throw Error("Native verification rejected the transaction.")
@@ -920,6 +946,7 @@ export function openExperimentalSas(accountId:string,target:string,targetId:stri
         try{
           const device=await currentDevice()
           await pull()
+          ensureLive()
           const state=view()
           const request=req(),session=sas()
           if(action==="request"){
@@ -941,6 +968,7 @@ export function openExperimentalSas(accountId:string,target:string,targetId:stri
             await send(session.accept())
           }else if(action==="confirm"){
             if(state.phase!=="compare"||comparedFlow!==flowId||!session||expiresAt<=Date.now())throw Error("Compare the current symbols before confirming.")
+            ensureLive()
             const requests=await session.confirm()
             if(requests.some(packet=>!(packet instanceof sdk.ToDeviceRequest)))throw Error("Unexpected native verification upload.")
             for(const packet of requests)await send(packet)
@@ -951,11 +979,13 @@ export function openExperimentalSas(accountId:string,target:string,targetId:stri
             if(packet)await send(packet)
           }
           await flush()
+          ensureLive()
           const result=view()
-          if(result.phase==="done"&&!device.isLocallyTrusted()){
+          if(result.phase==="done"){
             const verified=await currentDevice()
             if(!verified.isLocallyTrusted())throw Error("Native verification did not establish local device trust.")
           }
+          if(result.phase==="done"||result.phase==="cancelled")close()
           return result
         }catch(cause){
           // An ambiguous SDK/HTTP transition must never be replayed under a
@@ -969,8 +999,8 @@ export function openExperimentalSas(accountId:string,target:string,targetId:stri
         opened=true
         resolve({act,close})
         await lifetime
-      }finally{window.clearTimeout(timer)}
+      }finally{aborter.signal.removeEventListener("abort",close)}
       return true
-    },true).then(result=>{if(!result&&!opened)reject(Error("Register this browser first."))}).catch(cause=>{if(!opened)reject(cause)})
+    },true,bounded()).then(result=>{if(!result&&!opened)reject(Error("Register this browser first."))}).catch(cause=>{if(!opened)reject(cause)}).finally(()=>{window.clearTimeout(timer);signal?.removeEventListener("abort",stop)})
   })
 }

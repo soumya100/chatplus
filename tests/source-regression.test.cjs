@@ -1020,3 +1020,29 @@ test("experimental SAS countdown uses a null-safe expiry without displaying expi
   assert.match(dialog,/active&&view\?\.phase==="compare"/);
   assert.doesNotMatch(dialog,/view\.expiresAt|view\?\.expiresAt>0/);
 });
+
+
+test("SAS controller aborts on close, bounds network waits and guards native transitions",()=>{
+  const browser=read("src/lib/e2ee/browser-enrollment.ts");
+  const dialog=read("src/components/security/ExperimentalSasDialog.tsx");
+  assert.match(browser,/AbortSignal\.any\(\[aborter\.signal,AbortSignal\.timeout\(15_000\)\]\)/);
+  assert.match(browser,/const close=\(\)=>\{closed=true;finishRequested=true;stop\(\);if\(!running\)release\(\)\}/);
+  assert.match(browser,/await verifyIncoming\(item\)\s+ensureLive\(\)\s+await machine\.receiveSyncChanges/);
+  assert.match(browser,/ensureLive\(\)\s+const requests=await session\.confirm\(\)/);
+  assert.match(browser,/if\(result\.phase==="done"\|\|result\.phase==="cancelled"\)close\(\)/);
+  assert.match(dialog,/active\?openExperimentalSas\(accountId,peer,deviceId,lifecycle\.signal\):null/);
+  assert.match(dialog,/lifecycle\.abort\(\)/);
+  assert.match(dialog,/if\(action==="confirm"&&!compared\)return/);
+  assert.match(dialog,/if\(controller\.current===session\)/);
+  assert.match(dialog,/actionInFlight\.current=true/);
+});
+test("authenticated SAS UI journey is opt-in and requires the dedicated staging fixture",()=>{
+  const workflow=read(".github/workflows/authenticated-staging-validation.yml");
+  const script=read("scripts/staging-e2ee-messages.cjs");
+  assert.match(workflow,/validate_sas requires validate_e2ee/);
+  assert.match(workflow,/CHATAPP_E2EE_VALIDATE_SAS/);
+  assert.match(script,/if\(process\.env\.CHATAPP_E2EE_VALIDATE_SAS==="true"\)await verifySas/);
+  assert.match(script,/info\.sasEnabled,true/);
+  assert.match(script,/button\(a,"Values match"\)\.isEnabled\(\),false/);
+  assert.match(script,/Native SDK verification completed/);
+});
