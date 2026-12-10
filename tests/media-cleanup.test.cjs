@@ -293,3 +293,28 @@ test("deferred media deletion claim serializes with a new attachment",async()=>{
   assert.equal((await responseData(await run())).data.deleted,1);
   assert.equal((await responseData(await run())).data.deleted,0);
 });
+
+
+test("unverified attachment index blocks immediate and scheduled legacy deletion without blocking message tombstones",async()=>{
+  h.reset({mediaIndexVerified:false});
+  h.seedSet("user:owner:friends",["member"]);
+  const remove=h.loadRoute("src/app/api/message/delete/route.ts");
+  const url="https://bucket.public.blob.vercel-storage.com/historical.png";
+  const orphan="https://bucket.public.blob.vercel-storage.com/orphan-unverified.png";
+  h.setDirectMessages([{id:"history",senderId:"owner",receiverId:"member",text:"",timestamp:1000,mediaUrl:url}]);
+  await h.db.zadd("media:orphans",{score:Date.now()-8*24*60*60*1000,member:orphan});
+  assert.equal((await remove.POST(h.request({chatId:"owner--member",messageId:"history"}))).status,200);
+  assert.equal(h.getDirectMessages()[0].isDeleted,true);
+  assert.equal(h.getZset("media:cleanup").length,1);
+  const pending=h.getZset("media:cleanup")[0];
+  await h.db.zadd("media:cleanup",{score:Date.now()-1,member:pending.value});
+  const run=()=>cleanup.GET(new Request("http://localhost/api/maintenance/media-cleanup",{headers:{authorization:"Bearer test-cron-secret"}}));
+  assert.equal((await responseData(await run())).data.deferred,2);
+  assert.deepEqual(h.blobCalls,[]);
+  assert.equal(h.getZset("media:cleanup").length,1);
+  assert.equal(h.getZset("media:orphans").length,1);
+  h.seedKv("media:legacy-reference-index:v1","unexpected");
+  await h.db.zadd("media:cleanup",{score:Date.now()-1,member:pending.value});
+  assert.equal((await responseData(await run())).data.deferred,2);
+  assert.deepEqual(h.blobCalls,[]);
+});

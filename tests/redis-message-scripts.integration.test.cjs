@@ -193,6 +193,8 @@ test("Redis serializes attachment persistence against late callbacks and orphan 
   const url="https://bucket.public.blob.vercel-storage.com/fixture.png";
   const state="media:state:fixture",orphans="media:orphans";
   const keys=["id","fingerprint",CHAT,"chat:expiring","outbox",orphans,"unread",state,"policy"];
+  const marker="media:index:fixture";
+  await redis(["SET",marker,"verified-v1"]);
   const msg=seedMessage("m1",{mediaUrl:url});
   const args=["1000",msg,"","","owner--member","fp",JSON.stringify({payload:msg}),url,"1"];
   assert.equal(Number(await evalLua(register,[orphans,state],[url,"1000"])),1);
@@ -201,10 +203,11 @@ test("Redis serializes attachment persistence against late callbacks and orphan 
   assert.equal((await evalLua(send,keys,args)).split("\n")[0],"1");
   assert.equal(Number(await evalLua(register,[orphans,state],[url,"3000"])),0);
   assert.equal(Number(await redis(["ZCARD",orphans])),0);
-  assert.equal(Number(await evalLua(claim,[orphans,state],[url,"4000"])),0);
+  assert.equal(Number(await evalLua(claim,[orphans,state,marker],[url,"4000"])),0);
   await redis(["FLUSHDB"]);
+  await redis(["SET",marker,"verified-v1"]);
   await evalLua(register,[orphans,state],[url,"1000"]);
-  assert.equal(Number(await evalLua(claim,[orphans,state],[url,"2000"])),1);
+  assert.equal(Number(await evalLua(claim,[orphans,state,marker],[url,"2000"])),1);
   assert.equal((await evalLua(send,keys,args)).split("\n")[0],"-3");
   assert.equal(Number(await redis(["ZCARD",CHAT])),0);
   assert.equal(Number(await evalLua(finish,[orphans,state],[url])),1);
@@ -256,7 +259,11 @@ test("Redis shared attachment references serialize with cleanup claims",{skip:!e
   assert.equal(Number(await redis(["SCARD",state+":refs"])),2);
   const erase=(id,chat)=>evalLua(remove,[chat,queue,policy,state],[id,"owner","2000","false",url]);
   const first=JSON.parse(await erase("a",a)).cleanupRecord;
-  const keys=[queue,state,policy];
+  const marker="media:index:fixture";
+  const keys=[queue,state,policy,marker];
+  assert.equal(Number(await evalLua(claim,keys,[first,"2000","1","3000"])),-1);
+  await redis(["SET",marker,"verified-v1"]);
+  await redis(["ZADD",queue,"2000",first]);
   // Explicitly exercise the scoped flag rather than rely on provider IO.
   assert.equal(Number(await evalLua(claim,keys,[first,"2000","1","3000"])),-1);
   assert.equal(Number(await redis(["SCARD",state+":refs"])),1);

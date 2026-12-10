@@ -24,3 +24,6 @@ export function legacyChatIdFromMessageKey(value:unknown):string|null{
   const chatId=value.slice(5,-9)
   return legacyUploadScopeSchema.safeParse({version:1,chatId}).success?chatId:null
 }
+
+// Set only after an audited reference migration; no application writer.
+export const LEGACY_MEDIA_INDEX_MARKER="media:legacy-reference-index:v1"

@@ -30,7 +30,7 @@ for _, raw in ipairs(rows) do
     local cleanupRecord = nil
     if message.mediaUrl and string.match(message.mediaUrl, "^https://[A-Za-z0-9][A-Za-z0-9%-]*%.public%.blob%.vercel%-storage%.com/") then
       if KEYS[4] and ARGV[5]~="" then redis.call("SREM",KEYS[4]..":refs",KEYS[1].."|"..message.id) end
-      cleanupRecord = cjson.encode({url = message.mediaUrl, chatKey = KEYS[1], queuedAt = tonumber(ARGV[3])})
+      cleanupRecord = cjson.encode({url = message.mediaUrl, chatKey = ARGV[6] or KEYS[1], queuedAt = tonumber(ARGV[3])})
       redis.call("ZADD", KEYS[2], tonumber(ARGV[3]), cleanupRecord)
     end
     message.text = "This message was deleted"
@@ -91,7 +91,7 @@ export async function POST(req: Request) {
         }
         if (existing.senderId !== userId && !canModerateGroupMessages) return new Response("Forbidden: You can only delete your own messages", { status: 403 })
 
-        const rawResult = await db.eval(atomicDelete, [`chat:${chatId}:messages`, "media:cleanup", conversationPolicyKey(chatId), legacyMediaStateKey(existing.mediaUrl || "")], [messageId, userId, String(Date.now()), String(canModerateGroupMessages), existing.mediaUrl || ""])
+        const rawResult = await db.eval(atomicDelete, [`chat:${chatId}:messages`, "media:cleanup", conversationPolicyKey(chatId), legacyMediaStateKey(existing.mediaUrl || "")], [messageId, userId, String(Date.now()), String(canModerateGroupMessages), existing.mediaUrl || "", `chat:${chatId}:messages`])
         const result = decodeResult(rawResult)
         if (result?.error) {
             if (result.error === "PLAINTEXT_POLICY_BLOCKED") return new Response(PLAINTEXT_POLICY_ERROR, { status: 409 })

@@ -1,7 +1,7 @@
 import { db } from "@/lib/db"
 import { del } from "@vercel/blob"
 import { isCommunityEncryptedBlobUrl } from "@/lib/community-attachment"
-import { isLegacyBlobUrl, legacyMediaStateKey, legacyChatIdFromMessageKey } from "@/lib/legacy-media-state"
+import { isLegacyBlobUrl, legacyMediaStateKey, legacyChatIdFromMessageKey, LEGACY_MEDIA_INDEX_MARKER } from "@/lib/legacy-media-state"
 import { conversationPolicyKey } from "@/lib/e2ee/conversation-policy"
 import { processLegacyCleanupJob } from "@/lib/legacy-media-cleanup"
 
@@ -17,6 +17,7 @@ const atomicClaimOrphan = `
 -- chatplus-legacy-orphan-claim-v1
 local score=redis.call("ZSCORE",KEYS[1],ARGV[1])
 if not score or tonumber(score)>tonumber(ARGV[2]) then return 0 end
+if redis.call("GET",KEYS[3])~="verified-v1" then return -1 end
 local state=redis.call("GET",KEYS[2])
 if state=="attached" or state=="deleted" or redis.call("SCARD",KEYS[2]..":refs")>0 then
   redis.call("ZREM",KEYS[1],ARGV[1])
@@ -81,8 +82,10 @@ export async function GET(request: Request) {
                 await db.zrem("media:orphans", url)
                 continue
             }
-            const keys=["media:orphans",legacyMediaStateKey(url)]
-            if(Number(await db.eval(atomicClaimOrphan,keys,[url,String(cutoff)]))!==1)continue
+            const keys=["media:orphans",legacyMediaStateKey(url),LEGACY_MEDIA_INDEX_MARKER]
+            const claim=Number(await db.eval(atomicClaimOrphan,keys,[url,String(cutoff)]))
+            if(claim===-1)deferred++
+            if(claim!==1)continue
             await del(url)
             await db.eval(atomicFinishOrphan,keys,[url])
             deleted += 1

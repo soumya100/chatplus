@@ -508,7 +508,7 @@ if (script.includes("issue-password-reset-token-v1")) {
     if(script.includes("chatplus-legacy-cleanup-claim-v1")){
       const [job,now,scoped,retry]=args,score=zscore(keys[0],job);
       if(score==null||Number(score)>Number(now))return 0;
-      if((scoped==="1"&&readRaw(keys[2])!=null)||smembers(keys[1]+":refs").length){zadd(keys[0],{score:Number(retry),member:job});return -1;}
+      if(readRaw(keys[3])!=="verified-v1"||(scoped==="1"&&readRaw(keys[2])!=null)||smembers(keys[1]+":refs").length){zadd(keys[0],{score:Number(retry),member:job});return -1;}
       const state=readRaw(keys[1]);
       if(state==="deleted"){zrem(keys[0],job);return 0;}
       if(state&&state!=="attached"&&state!=="deleting")return -1;
@@ -521,6 +521,7 @@ if (script.includes("issue-password-reset-token-v1")) {
     if (script.includes("chatplus-legacy-orphan-claim-v1")) {
       const score=zscore(keys[0],args[0]);
       if(score==null||Number(score)>Number(args[1]))return 0;
+      if(readRaw(keys[2])!=="verified-v1")return -1;
       const state=readRaw(keys[1]);
       if(state==="attached"||state==="deleted"||smembers(keys[1]+":refs").length){zrem(keys[0],args[0]);return 0;}
       if(state&&state!=="deleting")return 0;
@@ -679,7 +680,7 @@ if (script.includes("issue-password-reset-token-v1")) {
       let cleanupRecord = null;
       if (message.mediaUrl && /https:\/\/[^/]+\.public\.blob\.vercel-storage\.com\//.test(message.mediaUrl)) {
         if(keys[3]&&args[4])srem(keys[3]+":refs",keys[0]+"|"+message.id);
-        cleanupRecord = JSON.stringify({url:message.mediaUrl,chatKey:keys[0],queuedAt:Number(args[2])});
+        cleanupRecord = JSON.stringify({url:message.mediaUrl,chatKey:args[5]||keys[0],queuedAt:Number(args[2])});
         zadd(keys[1], { score: Number(args[2]), member: cleanupRecord });
       }
       message.text = "This message was deleted";
@@ -902,6 +903,8 @@ function reset(overrides = {}) {
   sets.clear();
   hashes.clear();
   kv.clear();
+  // Most existing cleanup fixtures model an already audited index.
+  if(overrides.mediaIndexVerified!==false)kv.set("media:legacy-reference-index:v1","verified-v1");
   zsets.clear();
   ttl.clear();
   skippedMalformedMessageRows = 0;
