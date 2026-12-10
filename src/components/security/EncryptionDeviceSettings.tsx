@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useState } from "react"
 import { ShieldCheck, Smartphone, Loader2, RefreshCw } from "lucide-react"
 import { QRCodeSVG } from "qrcode.react"
-import { enrollCurrentBrowser, inspectBrowserIdentity, saveIdentityComparison, forgetIdentityComparison, publishBrowserInitialKeys, replenishBrowserKeys, inspectPeerDevices, comparePeerDevice, preparePeerSessions, sendDeviceProbe, receiveDeviceProbes, type PeerDevice } from "@/lib/e2ee/browser-enrollment"
+import { enrollCurrentBrowser, inspectBrowserIdentity, saveIdentityComparison, forgetIdentityComparison, publishBrowserInitialKeys, replenishBrowserKeys, inspectPeerDevices, comparePeerDevice, preparePeerSessions, sendDeviceProbe, receiveDeviceProbes, shareExperimentalRoomKey, type PeerDevice } from "@/lib/e2ee/browser-enrollment"
 import type { ComparisonStatus } from "@/lib/e2ee/identity-comparison"
 import type { EnrollmentPublicIdentity } from "@/lib/e2ee/enrollment-contract"
 
@@ -131,6 +131,16 @@ export default function EncryptionDeviceSettings() {
     } finally { setBusy(false) }
   }
 
+  async function exchangeTestRoomKey() {
+    if (!deviceEventsEnabled || busy || !accountId || !peer) return
+    setBusy(true)
+    setError("")
+    setMessage("")
+    try { setMessage(await shareExperimentalRoomKey(accountId,peer)) }
+    catch (cause) { setError(cause instanceof Error ? cause.message : "Test room-key exchange failed.") }
+    finally { setBusy(false) }
+  }
+
   async function deviceDiagnostic(deviceId: string, action: "send" | "receive") {
     if (!deviceEventsEnabled || busy || !accountId || !peer) return
     setBusy(true)
@@ -248,7 +258,7 @@ export default function EncryptionDeviceSettings() {
         </details>}
         {distributionEnabled && localIdentity && <section aria-label="Experimental peer key preparation" className="space-y-3 rounded-xl border border-slate-200 p-3 dark:border-zinc-700">
           <p className="text-sm font-semibold">Peer device comparison</p>
-          <p className="text-xs text-slate-500 dark:text-zinc-400">Compare public keys directly with your friend through an independent trusted channel. No chat messages or room keys are sent. When device events are enabled, matched devices can exchange fixed encrypted diagnostics after session preparation.</p>
+          <p className="text-xs text-slate-500 dark:text-zinc-400">Compare public keys directly with your friend through an independent trusted channel. No chat messages are sent. When device events are enabled, compared devices can exchange fixed diagnostics and isolated test-room keys after session preparation.</p>
           <label htmlFor="e2ee-peer" className="block text-sm font-medium">Friend</label>
           <select id="e2ee-peer" value={peer} disabled={busy} onChange={event => { setPeer(event.target.value); setPeerDevices([]); setPeerDevice(""); setRemoteCode(""); setRemoteConfirmed(false) }} className="w-full rounded-xl border border-slate-300 bg-transparent px-3 py-2 text-sm dark:border-zinc-700">
             <option value="">Select friend</option>
@@ -260,7 +270,7 @@ export default function EncryptionDeviceSettings() {
             <p className="text-xs">{device.comparison === "matched" ? "Keys compared on this browser" : device.comparison === "changed" ? "Key change detected — do not trust" : "Unverified"}</p>
             {deviceEventsEnabled && device.comparison === "matched" && <div className="mt-2 flex flex-wrap gap-2">
               <button type="button" disabled={busy} onClick={() => void deviceDiagnostic(device.deviceId, "send")} className="min-h-[44px] rounded-xl border px-3 text-xs font-semibold disabled:opacity-50">Send encrypted diagnostic</button>
-              <button type="button" disabled={busy} onClick={() => void deviceDiagnostic(device.deviceId, "receive")} className="min-h-[44px] rounded-xl border px-3 text-xs font-semibold disabled:opacity-50">Retrieve diagnostics</button>
+              <button type="button" disabled={busy} onClick={() => void deviceDiagnostic(device.deviceId, "receive")} className="min-h-[44px] rounded-xl border px-3 text-xs font-semibold disabled:opacity-50">Retrieve test events</button>
             </div>}
             {device.comparison === "uncompared" && <button type="button" disabled={busy} onClick={() => { setPeerDevice(device.deviceId); setRemoteCode(""); setRemoteConfirmed(false) }} className="min-h-[44px] text-sm font-semibold text-indigo-600 dark:text-indigo-300">Compare peer identity</button>}
           </li>)}</ul>
@@ -271,6 +281,8 @@ export default function EncryptionDeviceSettings() {
             <button type="submit" disabled={busy || !remoteConfirmed || !remoteCode.trim()} className="min-h-[44px] rounded-xl bg-indigo-600 px-3 text-sm font-semibold text-white disabled:opacity-50">Compare and save peer keys</button>
           </form>}
           <button type="button" disabled={busy || !peerDevices.length || peerDevices.some(device => device.comparison !== "matched")} onClick={() => void peerOperation("prepare")} className="min-h-[44px] rounded-xl border border-indigo-200 px-3 text-sm font-semibold text-indigo-700 disabled:opacity-50 dark:border-indigo-900 dark:text-indigo-300">Prepare peer sessions</button>
+          {deviceEventsEnabled && <button type="button" disabled={busy || !peerDevices.length || peerDevices.some(device => device.comparison !== "matched")} onClick={() => void exchangeTestRoomKey()} className="min-h-[44px] rounded-xl border border-indigo-200 px-3 text-sm font-semibold text-indigo-700 disabled:opacity-50 dark:border-indigo-900 dark:text-indigo-300">Rotate and exchange test room key</button>}
+          {deviceEventsEnabled && <p className="text-xs text-slate-500 dark:text-zinc-400">Test room only. Queue acceptance is not confirmation that a recipient imported the key. Existing chat messages remain unencrypted.</p>}
           <p className="text-xs text-slate-500 dark:text-zinc-400">Experimental. Unexpected key changes block preparation; no automatic trust reset. Claimed prekeys cannot be reused.</p>
         </section>}
         <p className="text-sm font-medium text-slate-800 dark:text-zinc-200">{active.length} of 10 active registrations</p>

@@ -13,6 +13,8 @@ await copyFile(new URL("../../src/lib/e2ee/device-policy.ts", import.meta.url), 
 const policy = await import(pathToFileURL(resolve(policyDir, "policy.mts")).href);
 await copyFile(new URL("../../src/lib/e2ee/prekey-policy.ts", import.meta.url), resolve(policyDir, "prekey-policy.mts"));
 const prekeyPolicy = await import(pathToFileURL(resolve(policyDir, "prekey-policy.mts")).href);
+await copyFile(new URL("../../src/lib/e2ee/device-event-contract.ts", import.meta.url), resolve(policyDir, "device-event-contract.mts"));
+const eventContract = await import(pathToFileURL(resolve(policyDir, "device-event-contract.mts")).href);
 const root = resolve("node_modules/@matrix-org/matrix-sdk-crypto-wasm");
 const allowed = new Map([
   ["/crypto/index.mjs", ["index.mjs", "text/javascript"]],
@@ -254,6 +256,63 @@ async function scenario(name, engine, options = {}) {
     await assert.rejects(decrypt(b, tampered), "altered ciphertext must fail");
     assert.equal(await decrypt(b, e2), second, "later message first");
     assert.equal(await decrypt(b, e1), first, "out-of-order earlier message");
+    const testRoom="!chatplus-test-"+"a".repeat(64)+":chatplus.invalid";
+    async function rotateAndShare() {
+      const requests=await a.evaluate(async ({testRoom,recipient})=>{
+        const {sdk,machine}=globalThis.fixture;
+        machine.roomKeyRequestsEnabled=false;
+        machine.roomKeyForwardingEnabled=false;
+        const roomId=new sdk.RoomId(testRoom);
+        await machine.invalidateGroupSession(roomId);
+        const settings=new sdk.EncryptionSettings();
+        settings.historyVisibility=sdk.HistoryVisibility.Joined;
+        settings.sharingStrategy=sdk.CollectStrategy.onlyTrustedDevices();
+        settings.rotationPeriodMessages=BigInt(100);
+        const requests=await machine.shareRoomKey(roomId,[new sdk.UserId(recipient.user)],settings);
+        return requests.map(r=>({id:r.id,type:r.type,event_type:r.event_type,body:r.body}));
+      },{testRoom,recipient:bob});
+      const packets=eventContract.validateRoomKeyPackets(requests,bob.user,aIdentity.curve25519,[{deviceId:bob.device,curve25519:bIdentity.curve25519}]);
+      assert.equal(packets.flatMap(p=>p.recipients).length,1);
+      return {requests,packets};
+    }
+    async function deliverRotated(batch) {
+      for(const packet of batch.packets) {
+        for(const recipient of packet.recipients) {
+          const content=eventContract.olmEventContent(recipient.envelope);
+          const processed=await b.evaluate(async ({content,sender})=>{
+            const {sdk,machine}=globalThis.fixture;
+            const events=await machine.receiveSyncChangesMsc4186(JSON.stringify([{type:"m.room.encrypted",sender,content}]),new sdk.DeviceLists(),new Map());
+            if(events.length!==1 || !(events[0] instanceof sdk.DecryptedToDeviceEvent)) throw new Error("Room-key processing failed");
+            const raw=JSON.parse(events[0].rawEvent);
+            return {type:raw.type,sender:raw.sender,room_id:raw.content.room_id,algorithm:raw.content.algorithm,session_id:raw.content.session_id,senderKey:events[0].encryptionInfo.senderCurve25519Key};
+          },{content,sender:alice.user});
+          assert.equal(processed.type,"m.room_key");
+          assert.equal(processed.sender,alice.user);
+          assert.equal(processed.senderKey,aIdentity.curve25519);
+          eventContract.validateTestRoomKey({room_id:processed.room_id,algorithm:processed.algorithm,session_id:processed.session_id},testRoom);
+        }
+        await a.evaluate(async id=>{const {sdk,machine}=globalThis.fixture;await machine.markRequestAsSent(id,sdk.RequestType.ToDevice,"{}");},packet.requestId);
+      }
+    }
+    async function roomCipher(body,eventId) {
+      return a.evaluate(async ({body,eventId,testRoom,sender})=>{
+        const {sdk,machine}=globalThis.fixture;
+        const content=JSON.parse(await machine.encryptRoomEvent(new sdk.RoomId(testRoom),"m.room.message",JSON.stringify({msgtype:"m.text",body})));
+        return {type:"m.room.encrypted",sender,event_id:eventId,origin_server_ts:Date.now(),content};
+      },{body,eventId,testRoom,sender:alice.user});
+    }
+    const firstBatch=await rotateAndShare();
+    await deliverRotated(firstBatch);
+    const oldEvent=await roomCipher("fixture rotation old","$rotation-old:fixture.invalid");
+    assert.equal(await decrypt(b,oldEvent,testRoom),"fixture rotation old");
+    const secondBatch=await rotateAndShare();
+    await deliverRotated(secondBatch);
+    const newEvent=await roomCipher("fixture rotation new","$rotation-new:fixture.invalid");
+    assert.notEqual(oldEvent.content.session_id,newEvent.content.session_id,"rotation must create a different Megolm session");
+    assert.equal(await decrypt(b,newEvent,testRoom),"fixture rotation new");
+    await assert.rejects(decrypt(x,newEvent,testRoom),"unrelated device must not decrypt rotated session");
+    await assert.rejects(decrypt(b,newEvent,room),"rotated session cannot be used in another room");
+    console.log(name+": strict native test-room fanout and rotation PASS");
     await b.evaluate(() => globalThis.fixture.machine.close());
     assert.equal(await boot(b, bob), bKey, "device identity survives reload");
     assert.equal(await decrypt(b, e1), first, "room keys survive reload");

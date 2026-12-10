@@ -85,3 +85,53 @@ export function extractOlmEnvelope(raw: unknown, senderKey: string, recipientKey
   if (content.sender_key !== senderKey || Object.keys(content.ciphertext).length !== 1 || !cipher) throw new Error("Unexpected encrypted recipient.")
   return encryptedDeviceEnvelope.parse({ algorithm: content.algorithm, senderKey, recipientKey, ...cipher })
 }
+
+
+// Native SDK room-key packets may include the Matrix to-device message ID.
+// Validate the complete fanout before any packet can reach the transport.
+export const testRoomKeyContent = z.object({
+  algorithm: z.literal("m.megolm.v1.aes-sha2"),
+  room_id: z.string().regex(/^!chatplus-test-[a-f0-9]{64}:chatplus\.invalid$/),
+  session_id: z.string().min(1).max(255),
+}).passthrough()
+
+export function validateTestRoomKey(raw: unknown, expectedRoom: string) {
+  const content = testRoomKeyContent.parse(raw)
+  if (content.room_id !== expectedRoom) throw new Error("Unexpected test room key.")
+  return { sessionId: content.session_id }
+}
+
+export type RoomKeyRecipient = { deviceId: string; curve25519: string }
+export type RoomKeyPacket = { requestId: string; recipients: { deviceId: string; envelope: DeviceEnvelope }[] }
+
+export function validateRoomKeyPackets(requests: { id?: string; event_type: string; body: string }[], user: string, senderKey: string, expected: RoomKeyRecipient[]): RoomKeyPacket[] {
+  if (!expected.length || expected.length > 10 || !requests.length || requests.length > 10 ||
+      new Set(expected.map(device => device.deviceId)).size !== expected.length ||
+      new Set(expected.map(device => device.curve25519)).size !== expected.length) throw new Error("Invalid room-key recipient set.")
+  const seen = new Set<string>()
+  const requestIds = new Set<string>()
+  const packets: RoomKeyPacket[] = []
+  for (const request of requests) {
+    if (request.event_type !== "m.room.encrypted" || typeof request.id !== "string" || !request.id ||
+        request.id.length > 256 || requestIds.has(request.id) || request.body.length > 200_000) throw new Error("Unexpected SDK room-key request.")
+    requestIds.add(request.id)
+    const body = z.object({ messages: z.record(z.string(), z.record(deviceId, z.unknown())) }).strict().parse(JSON.parse(request.body))
+    const messages = body.messages[user]
+    if (Object.keys(body.messages).length !== 1 || !messages || !Object.keys(messages).length) throw new Error("Unexpected room-key fanout user.")
+    const recipients: RoomKeyPacket["recipients"] = []
+    for (const [id, raw] of Object.entries(messages)) {
+      const recipient = expected.find(item => item.deviceId === id)
+      if (!recipient || seen.has(id)) throw new Error("Unexpected or duplicate room-key recipient.")
+      const content = z.object({
+        algorithm: z.literal("m.olm.v1.curve25519-aes-sha2"), sender_key: publicKey,
+        ciphertext: z.record(publicKey, z.object({ type: z.union([z.literal(0), z.literal(1)]), body: z.string() }).strict()),
+        "org.matrix.msgid": z.string().min(1).max(255).optional(),
+      }).strict().parse(raw)
+      recipients.push({deviceId: id, envelope: extractOlmEnvelope({algorithm:content.algorithm,sender_key:content.sender_key,ciphertext:content.ciphertext}, senderKey, recipient.curve25519)})
+      seen.add(id)
+    }
+    packets.push({requestId: request.id, recipients})
+  }
+  if (seen.size !== expected.length) throw new Error("Incomplete room-key fanout.")
+  return packets
+}

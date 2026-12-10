@@ -3,7 +3,7 @@
 import { validateEnrollmentStatement, type EnrollmentPublicIdentity, type EnrollmentChallenge } from "./enrollment-contract"
 import { comparePublicIdentity, publicIdentityCode, comparisonStatus, type IdentityPin } from "./identity-comparison"
 import { distributionStatement, validateDeviceQuery, validatePrekeyClaim, type DistributionProof } from "./distribution-contract"
-import { DEVICE_PROBE_TYPE, DEVICE_EVENT_RETENTION_MS, deviceProbeContent, deviceEventStatement, deviceEventIdentity, deviceEventRequestSchema, validateDeviceInbox, reconstructSendProof, olmEventContent, extractOlmEnvelope, type DeviceEventProof, type DeviceEnvelope, type QueuedDeviceEvent } from "./device-event-contract"
+import { DEVICE_PROBE_TYPE, DEVICE_EVENT_RETENTION_MS, deviceProbeContent, deviceEventStatement, deviceEventIdentity, deviceEventRequestSchema, validateDeviceInbox, reconstructSendProof, olmEventContent, extractOlmEnvelope, validateRoomKeyPackets, validateTestRoomKey, type DeviceEventProof, type DeviceEnvelope, type QueuedDeviceEvent } from "./device-event-contract"
 
 type LocalDevice = { scope: string; deviceId: string; storeSecret: string }
 type RemoteDevice = EnrollmentPublicIdentity & { revokedAt: number | null }
@@ -146,6 +146,8 @@ async function withRegisteredBrowser<T>(accountId: string, fn: (scope: string, i
     try {
       const identity = { deviceId: record.deviceId, name: own.name, ed25519: machine.identityKeys.ed25519.toBase64(), curve25519: machine.identityKeys.curve25519.toBase64() }
       if (own.ed25519 !== identity.ed25519 || own.curve25519 !== identity.curve25519) throw new Error("Local browser keys do not match the registry. Verification stopped.")
+      machine.roomKeyRequestsEnabled = false
+      machine.roomKeyForwardingEnabled = false
       return await fn(scope, identity, devices, machine, directory.authVersion)
     } finally { machine.close() }
   })
@@ -425,7 +427,7 @@ export async function sendDeviceProbe(accountId: string, target: string, targetI
   return result
 }
 
-// Only fixed probes are acknowledged. A receipt is committed locally after
+// Only fixed probes and native test-room keys are acknowledged. A receipt is committed locally after
 // successful SDK decryption and content/identity validation, before the ACK.
 // SDK state and the journal are separate stores: a crash between them can
 // leave a replay undecryptable; fail closed instead of acknowledging it.
@@ -437,6 +439,7 @@ export async function receiveDeviceProbes(accountId: string, target: string, tar
     const raw = await eventRequest(machine, scope, accountId, version, identity, target, targetId, "pull")
     const page = validateDeviceInbox(raw, accountId, identity, target, peer)
     let count = 0
+    const expectedRoom = await experimentalRoomId(accountId,target)
     for (const event of page.events) {
       await verifyIncomingProbe(event, peer)
       const key = JSON.stringify(["in", scope, identity.deviceId, target, targetId, event.eventId])
@@ -446,15 +449,97 @@ export async function receiveDeviceProbes(accountId: string, target: string, tar
         const processed = await machine.receiveSyncChangesMsc4186(JSON.stringify([{type:"m.room.encrypted", sender:user, content:olmEventContent(event.envelope)}]), new sdk.DeviceLists(), new Map())
         if (processed.length !== 1 || !(processed[0] instanceof sdk.DecryptedToDeviceEvent) || processed[0].encryptionInfo.senderCurve25519Key !== peer.curve25519) throw new Error("Diagnostic could not be decrypted; no acknowledgement sent.")
         const decrypted = JSON.parse(processed[0].rawEvent)
-        const content = deviceProbeContent.safeParse(decrypted.content)
-        if (decrypted.sender !== user || decrypted.type !== DEVICE_PROBE_TYPE || !content.success || content.data.eventId !== event.eventId) throw new Error("Unexpected decrypted device event; no acknowledgement sent.")
+        if (decrypted.sender !== user) throw new Error("Unexpected decrypted sender; no acknowledgement sent.")
+        if (decrypted.type === DEVICE_PROBE_TYPE) {
+          const content = deviceProbeContent.safeParse(decrypted.content)
+          if (!content.success || content.data.eventId !== event.eventId) throw new Error("Unexpected diagnostic; no acknowledgement sent.")
+        } else if (decrypted.type === "m.room_key") {
+          // The SDK imports native room keys during processing. Validate the
+          // isolated room binding before acknowledging; never use these keys
+          // for real chats. Production requires pre-import isolation/review.
+          validateTestRoomKey(decrypted.content,expectedRoom)
+        } else throw new Error("Unexpected decrypted device event; no acknowledgement sent.")
         await journalWrite(key, {fingerprint:event.fingerprint, expiresAt:event.expiresAt})
       }
       const ack = await eventRequest(machine, scope, accountId, version, identity, target, targetId, "ack", {eventId:event.eventId})
       if (ack.state !== "acknowledged") throw new Error("Invalid device acknowledgement.")
       count++
     }
-    return count + " encrypted diagnostic(s) processed and acknowledged." + (page.hasMore ? " More events remain; retrieve again." : "")
+    return count + " encrypted test event(s) processed and acknowledged." + (page.hasMore ? " More events remain; retrieve again." : "")
+  })
+  if (result === null) throw new Error("Register this browser first.")
+  return result
+}
+
+
+async function experimentalRoomId(accountId: string, target: string) {
+  if (accountId === target) throw new Error("Test room requires a distinct peer.")
+  const bytes = new TextEncoder().encode(JSON.stringify(["chatplus-e2ee-test-room-v1", location.origin, ...[accountId,target].sort()]))
+  return "!chatplus-test-" + hex(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes))) + ":chatplus.invalid"
+}
+type RoomKeyBatch = {
+  createdAt: number
+  roomId: string
+  recipients: {deviceId:string; ed25519:string; curve25519:string}[]
+  packets: {requestId:string; recipients: (PendingProbe & {deviceId:string})[]}[]
+}
+
+function recipientSnapshot(devices: PeerDevice[]) {
+  return devices.map(({deviceId,ed25519,curve25519}) => ({deviceId,ed25519,curve25519})).sort((a,b) => a.deviceId.localeCompare(b.deviceId))
+}
+
+// Test namespace only, never invoked by normal message send. Every explicit
+// new exchange rotates the outbound test session. All SDK requests are checked
+// before storing or transmitting any packet, including unexpected cached devices.
+export async function shareExperimentalRoomKey(accountId: string, target: string) {
+  const result = await withRegisteredBrowser(accountId, async (scope, identity, _devices, machine, version) => {
+    const sdk = await import("@matrix-org/matrix-sdk-crypto-wasm")
+    const directory = await queryPeer(machine, scope, identity, accountId, version, target)
+    if (!directory.devices.length || directory.devices.some(device => device.comparison !== "matched")) throw new Error("Compare every returned peer device before test room-key exchange.")
+    const snapshot = recipientSnapshot(directory.devices)
+    const sdkDevices = (await machine.getUserDevices(new sdk.UserId(directory.user))).devices()
+    if (sdkDevices.length !== snapshot.length) throw new Error("SDK device cache differs from the current compared directory.")
+    for (const device of sdkDevices) {
+      const expected = snapshot.find(item => item.deviceId === device.deviceId.toString())
+      if (!expected || device.ed25519Key?.toBase64() !== expected.ed25519 || device.curve25519Key?.toBase64() !== expected.curve25519) throw new Error("SDK device cache contains an unexpected identity.")
+      await device.setLocalTrust(sdk.LocalTrust.Verified)
+      if (!device.isLocallyTrusted()) throw new Error("SDK did not accept compared device trust.")
+    }
+    await pruneJournal()
+    const roomId = await experimentalRoomId(accountId,target)
+    const key = JSON.stringify(["test-room-out",scope,identity.deviceId,target])
+    let batch = await journalRead<RoomKeyBatch>(key)
+    if (batch && (batch.roomId !== roomId || JSON.stringify(batch.recipients) !== JSON.stringify(snapshot))) throw new Error("Pending test room-key recipient set changed. No further keys sent; allow the old batch to expire.")
+    if (!batch) {
+      if (await machine.getMissingSessions([new sdk.UserId(directory.user)])) throw new Error("Prepare peer sessions before exchanging a test room key.")
+      const room = new sdk.RoomId(roomId)
+      await machine.invalidateGroupSession(room)
+      const settings = new sdk.EncryptionSettings()
+      settings.historyVisibility = sdk.HistoryVisibility.Joined
+      settings.sharingStrategy = sdk.CollectStrategy.onlyTrustedDevices()
+      settings.rotationPeriodMessages = BigInt(100)
+      const requests = await machine.shareRoomKey(room,[new sdk.UserId(directory.user)],settings)
+      if (requests.some(request => request.type !== sdk.RequestType.ToDevice)) throw new Error("Unexpected SDK request type.")
+      const packets = validateRoomKeyPackets(requests,directory.user,identity.curve25519,snapshot)
+      const createdAt = Date.now()
+      batch = {createdAt,roomId,recipients:snapshot,packets:packets.map(packet=>({requestId:packet.requestId,
+        recipients:packet.recipients.map(recipient=>({...recipient,createdAt,eventId:hex(crypto.getRandomValues(new Uint8Array(16)))}))}))}
+      await journalWrite(key,batch)
+    }
+    for (const packet of batch.packets) {
+      for (const recipient of packet.recipients) {
+        const expected = snapshot.find(item=>item.deviceId===recipient.deviceId)
+        if (!expected || recipient.envelope.senderKey!==identity.curve25519 || recipient.envelope.recipientKey!==expected.curve25519) throw new Error("Stored room-key recipient identity changed.")
+        const {eventId,createdAt,envelope}=recipient
+        const reply=await eventRequest(machine,scope,accountId,version,identity,target,recipient.deviceId,"send",{eventId,createdAt,envelope})
+        if (reply.state!=="pending" && reply.state!=="acknowledged") throw new Error("Invalid room-key queue receipt.")
+      }
+      // The server accepted every intended packet. This is not recipient
+      // decryption confirmation. Mark only this complete SDK request sent.
+      await machine.markRequestAsSent(packet.requestId,sdk.RequestType.ToDevice,"{}")
+    }
+    await journalWrite(key,undefined)
+    return "Rotated experimental room key queued for " + snapshot.length + " compared device(s). Recipient import is not confirmed; chat encryption remains inactive."
   })
   if (result === null) throw new Error("Register this browser first.")
   return result

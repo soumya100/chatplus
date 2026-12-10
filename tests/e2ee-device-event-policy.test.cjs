@@ -43,3 +43,21 @@ test("browser inbox validation binds both devices and reconstructs the original 
   assert.throws(()=>contract.validateDeviceInbox({events:[event,event],hasMore:false},"bob",own,"alice",peer,now));
   assert.throws(()=>contract.extractOlmEnvelope(contract.olmEventContent(envelope),peer.curve25519,key(3)));
 });
+
+
+test("native room-key fanout must exactly cover independently compared devices",()=>{
+  const key=n=>Buffer.alloc(32,n).toString("base64").replace(/=+$/,"");
+  const user="@peer:chatplus.invalid", sender=key(1);
+  const expected=[{deviceId:"peer-device-a",curve25519:key(2)},{deviceId:"peer-device-b",curve25519:key(3)}];
+  const envelope=recipient=>({algorithm:"m.olm.v1.curve25519-aes-sha2",sender_key:sender,ciphertext:{[recipient.curve25519]:{type:0,body:"Y2lwaGVydGV4dA"}},"org.matrix.msgid":"fixture-id"});
+  const make=messages=>({id:"sdk-request",event_type:"m.room.encrypted",body:JSON.stringify({messages})});
+  const good=make({[user]:Object.fromEntries(expected.map(device=>[device.deviceId,envelope(device)]))});
+  assert.equal(contract.validateRoomKeyPackets([good],user,sender,expected)[0].recipients.length,2);
+  assert.throws(()=>contract.validateRoomKeyPackets([make({[user]:{[expected[0].deviceId]:envelope(expected[0])}})],user,sender,expected));
+  assert.throws(()=>contract.validateRoomKeyPackets([good,good],user,sender,expected));
+  assert.throws(()=>contract.validateRoomKeyPackets([make({[user]:{[expected[0].deviceId]:envelope(expected[1]),[expected[1].deviceId]:envelope(expected[1])}})],user,sender,expected));
+  assert.throws(()=>contract.validateRoomKeyPackets([make({[user]:{[expected[0].deviceId]:envelope(expected[0])},"@outsider:test":{}})],user,sender,expected));
+  const room="!chatplus-test-"+"a".repeat(64)+":chatplus.invalid";
+  assert.deepEqual(contract.validateTestRoomKey({room_id:room,algorithm:"m.megolm.v1.aes-sha2",session_id:"fixture-session"},room),{sessionId:"fixture-session"});
+  assert.throws(()=>contract.validateTestRoomKey({room_id:"!real:chatplus.invalid",algorithm:"m.megolm.v1.aes-sha2",session_id:"fixture-session"},room));
+});
