@@ -16,7 +16,7 @@ function walk(directory) {
 test("the API route inventory is complete and every route exports an HTTP handler", () => {
   const apiRoot = path.join(root, "src/app/api");
   const routes = walk(apiRoot).filter(file => /route\.(ts|js)$/.test(file));
-  assert.equal(routes.length, 63, "update this inventory assertion when adding or removing API routes");
+  assert.equal(routes.length, 64, "update this inventory assertion when adding or removing API routes");
 
   for (const file of routes) {
     const source = fs.readFileSync(file, "utf8");
@@ -886,4 +886,24 @@ test("experimental consent cannot activate or downgrade a conversation policy",(
   assert.match(store,/rosterMatches/);
   assert.match(store,/activationAllowed=false,encryptionActive=false/);
   assert.doesNotMatch(store,/redis\.call\("(?:SET|DEL|EXPIRE|PEXPIRE)",KEYS\[9\]/);
+});
+
+
+test("direct chat security mode gates legacy mounting, offline replay and uploads",()=>{
+  const route=read("src/app/api/e2ee/conversation-status/route.ts");
+  const page=read("src/app/(dashboard)/dashboard/chats/[chatId]/page.tsx");
+  const chat=read("src/components/Chat/index.tsx");
+  const input=read("src/components/Chat/ChatInput.tsx");
+  const experimental=read("src/components/Chat/ExperimentalConversation.tsx");
+  assert.match(route,/db\.exists\(conversationPolicyKey\(chatId\)\)/);
+  assert.match(route,/hasCurrentChatAccess/);
+  assert.match(route,/encryptionActive:false/);
+  assert.match(page,/initialPolicy === 'legacy' \? await getChatMessages\(chatId\) : \[\]/);
+  assert.match(chat,/if\(reserved\.current\|\|!status\|\|unavailable\)return/);
+  assert.match(chat,/beforePlaintextSend\) await beforePlaintextSend\(\)[\s\S]*?axios\.post<Message>\('\/api\/message\/send'/);
+  assert.match(chat,/Not end-to-end encrypted/);
+  assert.equal((input.match(/if \(beforePlaintextSend\) await beforePlaintextSend\(\)/g)||[]).length,3);
+  assert.match(experimental,/sendExperimentalMessage/);
+  assert.match(experimental,/readExperimentalMessages/);
+  assert.doesNotMatch(experimental,/api\/message\/send|uploadMedia|enqueueOfflineMessage|pusherClient/);
 });

@@ -675,3 +675,26 @@ test("durable direct encryption latch blocks sends, retries, reversed chat alias
   assert.equal(h.getDirectMessages()[0].text,payload.text);
   assert.equal(h.pusherEvents.length,before);
 });
+
+
+test("conversation status remains reserved independently of feature flags and chat ID ordering",async()=>{
+  const route=h.loadRoute("src/app/api/e2ee/conversation-status/route.ts");
+  const {conversationPolicyKey}=h.loadRoute("src/lib/e2ee/conversation-policy.ts");
+  h.reset();
+  seedDirectFriendship();
+  const get=chatId=>route.GET(new Request("https://fixture.example/api/e2ee/conversation-status?chatId="+encodeURIComponent(chatId)));
+  const legacy=await status(await get(DIRECT));
+  assert.equal(legacy.status,200);
+  assert.equal(legacy.data.mode,"legacy");
+  assert.equal(legacy.data.encryptionActive,false);
+  h.seedKv(conversationPolicyKey(DIRECT),{version:1,mode:"reserved"});
+  const reserved=await status(await get("member--owner"));
+  assert.equal(reserved.status,200);
+  assert.equal(reserved.data.mode,"reserved");
+  assert.equal(reserved.data.experimentAvailable,false);
+  assert.equal(reserved.data.encryptionActive,false);
+  h.setSession("other");
+  assert.equal((await status(await get(DIRECT))).status,403);
+  h.setSession("owner","Owner",{mfaPending:true});
+  assert.equal((await status(await get(DIRECT))).status,401);
+});
