@@ -316,7 +316,47 @@ async function scenario(name, engine, options = {}) {
     assert.equal(await decrypt(b,newEvent,testRoom),"fixture rotation new");
     await assert.rejects(decrypt(x,newEvent,testRoom),"unrelated device must not decrypt rotated session");
     await assert.rejects(decrypt(b,newEvent,room),"rotated session cannot be used in another room");
-    console.log(name+": strict native test-room fanout and rotation PASS");
+    // Challenge plaintext is created inside Alice's isolated browser.
+    // The fixture transfers only the nested Olm ciphertext and commitment.
+    const challenge=await a.evaluate(async ({testRoom,alice,bob,sessionId})=>{
+      const {sdk,machine}=globalThis.fixture;
+      const hex=bytes=>Array.from(bytes,b=>b.toString(16).padStart(2,"0")).join("");
+      const metadata={challengeId:hex(crypto.getRandomValues(new Uint8Array(16))),roomId:testRoom,sessionId,senderDeviceId:alice.device,recipientDeviceId:bob.device,expiresAt:Date.now()+600000};
+      const secret=hex(crypto.getRandomValues(new Uint8Array(32)));
+      const value={...metadata,secret};
+      const type="io.chatplus.e2ee.session_challenge.v1";
+      const content=JSON.parse(await machine.encryptRoomEvent(new sdk.RoomId(testRoom),type,JSON.stringify(value)));
+      if(content.session_id!==sessionId)throw new Error("Wrong challenge session");
+      const device=await machine.getDevice(new sdk.UserId(bob.user),new sdk.DeviceId(bob.device));
+      const envelope=JSON.parse(await device.encryptToDeviceEvent(type,{...metadata,ciphertext:content}));
+      const commitment=hex(new Uint8Array(await crypto.subtle.digest("SHA-256",new TextEncoder().encode(JSON.stringify(["chatplus-e2ee-session-challenge-v1",location.origin,alice.user,bob.user,metadata.challengeId,metadata.roomId,metadata.sessionId,metadata.senderDeviceId,metadata.recipientDeviceId,metadata.expiresAt,secret])))));
+      return {envelope,commitment,metadata};
+    },{testRoom,alice,bob,sessionId:newEvent.content.session_id});
+    const response=await b.evaluate(async ({challenge,alice,bob})=>{
+      const {sdk,machine}=globalThis.fixture;
+      const events=await machine.receiveSyncChangesMsc4186(JSON.stringify([{type:"m.room.encrypted",sender:alice.user,content:challenge.envelope}]),new sdk.DeviceLists(),new Map());
+      if(events.length!==1||!(events[0] instanceof sdk.DecryptedToDeviceEvent))throw new Error("Olm challenge not decrypted");
+      const raw=JSON.parse(events[0].rawEvent);
+      if(raw.type!=="io.chatplus.e2ee.session_challenge.v1"||raw.sender!==alice.user||raw.content.recipientDeviceId!==bob.device)throw new Error("Wrong challenge recipient");
+      const c=raw.content;
+      const opened=await machine.decryptRoomEvent(JSON.stringify({type:"m.room.encrypted",sender:alice.user,event_id:"$challenge-"+c.challengeId+":fixture.invalid",origin_server_ts:Date.now(),content:c.ciphertext}),new sdk.RoomId(c.roomId),new sdk.DecryptionSettings(sdk.TrustRequirement.Untrusted));
+      const payload=JSON.parse(opened.event);
+      if(payload.type!==raw.type||payload.content.challengeId!==c.challengeId||payload.content.sessionId!==c.sessionId||payload.content.roomId!==c.roomId||payload.content.senderDeviceId!==c.senderDeviceId||payload.content.recipientDeviceId!==c.recipientDeviceId||payload.content.expiresAt!==c.expiresAt)throw new Error("Challenge binding mismatch");
+      const device=await machine.getDevice(new sdk.UserId(alice.user),new sdk.DeviceId(alice.device));
+      return JSON.parse(await device.encryptToDeviceEvent("io.chatplus.e2ee.session_receipt.v1",payload.content));
+    },{challenge,alice,bob});
+    const confirmation=await a.evaluate(async ({response,challenge,alice,bob,bobKey})=>{
+      const {sdk,machine}=globalThis.fixture;
+      const events=await machine.receiveSyncChangesMsc4186(JSON.stringify([{type:"m.room.encrypted",sender:bob.user,content:response}]),new sdk.DeviceLists(),new Map());
+      if(events.length!==1||!(events[0] instanceof sdk.DecryptedToDeviceEvent)||events[0].encryptionInfo.senderCurve25519Key!==bobKey)throw new Error("Receipt sender not authenticated");
+      const raw=JSON.parse(events[0].rawEvent),value=raw.content;
+      if(raw.sender!==bob.user||raw.type!=="io.chatplus.e2ee.session_receipt.v1")throw new Error("Wrong receipt type");
+      const hex=bytes=>Array.from(bytes,b=>b.toString(16).padStart(2,"0")).join("");
+      const digest=hex(new Uint8Array(await crypto.subtle.digest("SHA-256",new TextEncoder().encode(JSON.stringify(["chatplus-e2ee-session-challenge-v1",location.origin,alice.user,bob.user,value.challengeId,value.roomId,value.sessionId,value.senderDeviceId,value.recipientDeviceId,value.expiresAt,value.secret])))));
+      return digest===challenge.commitment;
+    },{response,challenge,alice,bob,bobKey:bIdentity.curve25519});
+    assert.equal(confirmation,true,"recipient must recover current session challenge through native Megolm and authenticated Olm");
+    console.log(name+": strict native test-room fanout, rotation and encrypted session challenge PASS");
     await b.evaluate(() => globalThis.fixture.machine.close());
     assert.equal(await boot(b, bob), bKey, "device identity survives reload");
     assert.equal(await decrypt(b, e1), first, "room keys survive reload");
