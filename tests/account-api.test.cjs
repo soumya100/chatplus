@@ -508,3 +508,37 @@ test("chat media client forwards explicit destination and rejects missing scope 
   await uploadMedia(file,"owner--member");
   assert.deepEqual(JSON.parse(h.uploadCalls[0].options.clientPayload),{version:1,chatId:"owner--member"});
 });
+
+
+test("scoped legacy uploads preserve the ten-per-hour per-user quota across conversations",async()=>{
+  h.reset();
+  h.seedSet("user:owner:friends",["member"]);
+  h.seedSet("user:member:friends",["owner"]);
+  h.seedSet("group:g1:members",["owner","member"]);
+  const token=chatId=>upload.POST(h.request({type:"blob.generate-client-token",payload:{pathname:"fixture.png",clientPayload:JSON.stringify({version:1,chatId})}}));
+  for(let i=0;i<10;i++)assert.equal((await token(i%2?"group--g1":"owner--member")).status,200);
+  assert.equal((await token("member--owner")).status,429);
+  assert.equal((await token("group--g1")).status,429);
+  assert.equal(h.uploadConfigs.length,10,"Rate-limited attempts must not issue tokens");
+  h.setSession("member");
+  assert.equal((await token("owner--member")).status,200,"Quota must be per user");
+  assert.equal(h.uploadConfigs.length,11);
+});
+
+test("legacy upload rechecks the reservation and current access after quota evaluation",async()=>{
+  const {conversationPolicyKey}=h.loadRoute("src/lib/e2ee/conversation-policy.ts");
+  const token=()=>upload.POST(h.request({type:"blob.generate-client-token",payload:{pathname:"fixture.png",clientPayload:JSON.stringify({version:1,chatId:"owner--member"})}}));
+  for(const [change,expected] of [
+    [()=>h.seedKv(conversationPolicyKey("owner--member"),"reserved"),409],
+    [()=>h.seedSet("user:owner:friends",[]),403]
+  ]){
+    h.reset();
+    h.seedSet("user:owner:friends",["member"]);
+    h.seedSet("user:member:friends",["owner"]);
+    h.setScriptRaceHook((script,keys)=>{
+      if(script.includes("sliding-window-rate-limit-v1")&&keys[0]==="ratelimit:owner:blob_upload")change();
+    });
+    assert.equal((await token()).status,expected);
+    assert.equal(h.uploadConfigs.length,0);
+  }
+});

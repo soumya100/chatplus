@@ -334,7 +334,12 @@ test("upload endpoint applies a per-user quota before minting Blob upload tokens
   const source = read("src/app/api/upload/route.ts");
   assert.match(source, /rateLimit\(session\.user\.id, "blob_upload", \{ limit: 10, windowSeconds: 60 \* 60 \}\)/);
   assert.match(source, /UPLOAD_RATE_LIMITED/);
-  assert.match(source, /status: message === "Unauthorized" \? 401 : message === "UPLOAD_RATE_LIMITED" \? 429 : 400/);
+  assert.match(source, /if \(!quota\.success\) throw new Error\("UPLOAD_RATE_LIMITED"\)/);
+  for (const [message, status] of [["Unauthorized",401],["UPLOAD_FORBIDDEN",403],["UPLOAD_POLICY_BLOCKED",409],["UPLOAD_RATE_LIMITED",429]]) {
+    assert.ok(source.includes('message === "'+message+'" ? '+status), "Missing upload HTTP status mapping: "+message);
+  }
+  assert.match(source, /Response\.json\(\{ error: safeMessage \}, \{ status, headers:/);
+  assert.ok(source.indexOf("if (!quota.success)") < source.indexOf("allowedContentTypes: ALLOWED_CONTENT_TYPES"), "Quota must precede token issuance");
 });
 
 test("rate limiting is performed in a single Redis Lua transaction", () => {
