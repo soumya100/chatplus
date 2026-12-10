@@ -488,6 +488,18 @@ if (script.includes("issue-password-reset-token-v1")) {
       applyExpire(keys[0], Math.max(1, Math.ceil((windowMs * 2) / 1000)));
       return [count, count <= limit ? 1 : 0];
     }
+    if (script.includes("chatplus-legacy-expiry-v1")) {
+      const [index,now,retry,mode,raw,id,job]=args;
+      const due=zscore(keys[1],index);
+      if(due==null||Number(due)>Number(now))return 0;
+      if(readRaw(keys[2])!=null){zadd(keys[1],{score:Number(retry),member:index});return -1;}
+      if(mode==="probe")return 1;
+      if(zscore(keys[0],raw)==null){zadd(keys[1],{score:Number(retry),member:index});return -2;}
+      const message=parse(raw);
+      if(!message||message.id!==id||typeof message.expiresAt!=="number"||message.expiresAt>Number(now))return -2;
+      if(job)zadd(keys[3],{score:Number(now),member:job});
+      zrem(keys[0],raw);zrem(keys[1],index);return 1;
+    }
     if (script.includes("chatplus-legacy-orphan-register-v1")) {
       if(readRaw(keys[1])!=null)return 0;
       if(zscore(keys[0],args[0])==null)zadd(keys[0],{score:Number(args[1]),member:args[0]});
@@ -651,7 +663,7 @@ if (script.includes("issue-password-reset-token-v1")) {
       if (message.senderId !== args[1] && args[3] !== "true") return JSON.stringify({ error: "Forbidden" });
       let cleanupRecord = null;
       if (message.mediaUrl && /https:\/\/[^/]+\.public\.blob\.vercel-storage\.com\//.test(message.mediaUrl)) {
-        cleanupRecord = JSON.stringify({ url: message.mediaUrl, queuedAt: Number(args[2]) });
+        cleanupRecord = JSON.stringify({url:message.mediaUrl,chatKey:keys[0],queuedAt:Number(args[2])});
         zadd(keys[1], { score: Number(args[2]), member: cleanupRecord });
       }
       message.text = "This message was deleted";

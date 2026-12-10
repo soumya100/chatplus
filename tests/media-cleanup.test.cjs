@@ -190,3 +190,68 @@ test("orphan cleanup claim excludes concurrent message attachment and survives s
   assert.deepEqual(await h.db.zrange("media:orphans",0,-1),[]);
   assert.equal((await send.POST(h.request({chatId:"owner--member",text:"",mediaUrl:url,mediaType:"image"}))).status,409);
 });
+
+
+test("expiry cleanup defers reserved aliases and rejects encrypted storage namespaces",async()=>{
+  h.reset();
+  const {conversationPolicyKey}=h.loadRoute("src/lib/e2ee/conversation-policy.ts");
+  const now=Date.now(),url="https://bucket.public.blob.vercel-storage.com/ordinary.png";
+  const seed=(chatKey,id,mediaUrl)=>{
+    const message={id,senderId:"owner",text:"legacy",timestamp:now-5000,expiresAt:now-1000,mediaUrl};
+    const raw=JSON.stringify(message);
+    h.seedZsetEntry(chatKey,message.timestamp,raw);
+    h.seedZsetEntry("chat:expiring",message.expiresAt,{chatKey,messageId:id,raw});
+  };
+  seed("chat:owner--member:messages","a",url);
+  seed("chat:member--owner:messages","b",url);
+  seed("chat:group--g1:messages","c",url);
+  seed("chat:group--g2:messages","d","https://bucket.public.blob.vercel-storage.com/e2ee/secret.bin");
+  seed("e2ee:other:messages","e",url);
+  h.seedKv(conversationPolicyKey("owner--member"),"reserved");
+  const run=path=>new Request("http://localhost"+path,{headers:{authorization:"Bearer test-cron-secret"}});
+  const result=await responseData(await expiryCleanup.GET(run("/api/cron/cleanup-expired-messages")));
+  assert.equal(result.status,200);
+  assert.equal(result.data.deleted,2);
+  assert.equal(result.data.deferred,2);
+  assert.equal(result.data.queuedMedia,1);
+  assert.equal(h.getZset("chat:owner--member:messages").length,1);
+  assert.equal(h.getZset("chat:member--owner:messages").length,1);
+  assert.equal(h.getZset("e2ee:other:messages").length,1);
+  assert.deepEqual(h.blobCalls,[]);
+  assert.equal(h.getZset("media:cleanup").length,1);
+  h.seedKv(conversationPolicyKey("group--g1"),"reserved");
+  const maintenance=await responseData(await cleanup.GET(run("/api/maintenance/media-cleanup")));
+  assert.equal(maintenance.data.deferred,1);
+  assert.equal(h.getZset("media:cleanup").length,1);
+  assert.deepEqual(h.blobCalls,[]);
+});
+
+test("expiry commit rechecks reservation after reading the message",async()=>{
+  h.reset();
+  const {conversationPolicyKey}=h.loadRoute("src/lib/e2ee/conversation-policy.ts");
+  const now=Date.now(),chatKey="chat:owner--member:messages";
+  const msg={id:"race",text:"legacy",senderId:"owner",timestamp:now-5000,expiresAt:now-1000,mediaUrl:"https://bucket.public.blob.vercel-storage.com/race.png"};
+  const raw=JSON.stringify(msg);
+  h.seedZsetEntry(chatKey,msg.timestamp,raw);
+  h.seedZsetEntry("chat:expiring",msg.expiresAt,{chatKey,messageId:msg.id,raw});
+  h.setScriptRaceHook((script,keys,args)=>{if(script.includes("chatplus-legacy-expiry-v1")&&args[3]==="expire")h.seedKv(conversationPolicyKey("owner--member"),"reserved");});
+  const result=await responseData(await expiryCleanup.GET(new Request("http://localhost/api/cron/cleanup-expired-messages",{headers:{authorization:"Bearer test-cron-secret"}})));
+  assert.equal(result.status,200);
+  assert.equal(result.data.deleted,0);
+  assert.equal(result.data.deferred,1);
+  assert.equal(h.getZset(chatKey).length,1);
+  assert.equal(h.getZset("media:cleanup").length,0);
+  assert.deepEqual(h.blobCalls,[]);
+});
+
+test("legacy maintenance excludes encrypted namespaces including encoded aliases",async()=>{
+  h.reset();
+  for(const path of ["e2ee/secret.bin","community-encrypted/secret.bin","%65%32%65%65/secret.bin","e2ee%2fsecret.bin","community-encrypted%2fsecret.bin","E2EE/secret.bin"]){
+    await h.db.zadd("media:cleanup",{score:Date.now()-1,member:JSON.stringify({url:"https://bucket.public.blob.vercel-storage.com/"+path,queuedAt:Date.now()})});
+  }
+  const result=await responseData(await cleanup.GET(new Request("http://localhost/api/maintenance/media-cleanup",{headers:{authorization:"Bearer test-cron-secret"}})));
+  assert.equal(result.status,200);
+  assert.equal(result.data.deleted,0);
+  assert.deepEqual(h.blobCalls,[]);
+  assert.equal(h.getZset("media:cleanup").length,0);
+});

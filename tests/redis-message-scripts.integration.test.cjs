@@ -211,3 +211,32 @@ test("Redis serializes attachment persistence against late callbacks and orphan 
   assert.equal(Number(await evalLua(register,[orphans,state],[url,"3000"])),0);
   assert.equal((await evalLua(send,keys,args)).split("\n")[0],"-3");
 });
+
+
+test("Redis expiry atomically checks reservation and exact row before queueing media",{skip:!enabled},async()=>{
+  await redis(["FLUSHDB"]);
+  const script=lua("src/app/api/cron/cleanup-expired-messages/route.ts","atomicExpireLegacy");
+  const keys=[CHAT,"chat:expiring","policy:fixture","media:cleanup"];
+  const message=seedMessage("expired",{expiresAt:1200});
+  const index=JSON.stringify({chatKey:CHAT,messageId:"expired",raw:message});
+  const job=JSON.stringify({url:"https://bucket.public.blob.vercel-storage.com/a.png",chatKey:CHAT,queuedAt:2000});
+  const call=(mode,raw=message)=>evalLua(script,keys,[index,"2000","5000",mode,raw,"expired",job]);
+  await redis(["ZADD",CHAT,"1000",message]);
+  await redis(["ZADD",keys[1],"1200",index]);
+  assert.equal(Number(await call("probe")),1);
+  await redis(["SET",keys[2],"reserved"]);
+  assert.equal(Number(await call("expire")),-1);
+  assert.equal(Number(await redis(["ZSCORE",keys[1],index])),5000);
+  assert.equal((await rows(CHAT)).length,1);
+  assert.equal((await rows(keys[3])).length,0);
+  await redis(["DEL",keys[2]]);
+  await redis(["ZADD",keys[1],"1200",index]);
+  assert.equal(Number(await call("expire",seedMessage("wrong",{expiresAt:1200}))),-2);
+  assert.equal((await rows(keys[3])).length,0);
+  await redis(["ZADD",keys[1],"1200",index]);
+  assert.equal(Number(await call("expire")),1);
+  assert.equal(Number(await call("expire")),0);
+  assert.equal((await rows(CHAT)).length,0);
+  assert.equal((await rows(keys[1])).length,0);
+  assert.deepEqual(await rows(keys[3]),[JSON.parse(job)]);
+});

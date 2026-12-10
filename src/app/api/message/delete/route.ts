@@ -6,28 +6,13 @@ import { pusherServer } from "@/lib/pusher"
 import { toPusherKey } from "@/lib/utils"
 import { getServerSession } from "next-auth"
 import { del } from "@vercel/blob"
+import { isLegacyBlobUrl } from "@/lib/legacy-media-state"
 import { z } from "zod"
 
 const deleteValidator = z.object({
     messageId: z.string().min(1),
     chatId: z.string().min(1)
 })
-
-function isOwnedVercelBlob(url: string) {
-    try {
-        const parsed = new URL(url)
-        return parsed.protocol === "https:"
-            && !parsed.username
-            && !parsed.password
-            && !parsed.port
-            && /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.public\.blob\.vercel-storage\.com$/i.test(parsed.hostname)
-            && parsed.pathname.length > 1
-            && !parsed.search
-            && !parsed.hash
-    } catch {
-        return false
-    }
-}
 
 const atomicDelete = `
 if redis.call("EXISTS", KEYS[3]) == 1 then return cjson.encode({error = "PLAINTEXT_POLICY_BLOCKED"}) end
@@ -43,7 +28,7 @@ for _, raw in ipairs(rows) do
     end
     local cleanupRecord = nil
     if message.mediaUrl and string.match(message.mediaUrl, "^https://[A-Za-z0-9][A-Za-z0-9%-]*%.public%.blob%.vercel%-storage%.com/") then
-      cleanupRecord = cjson.encode({url = message.mediaUrl, queuedAt = tonumber(ARGV[3])})
+      cleanupRecord = cjson.encode({url = message.mediaUrl, chatKey = KEYS[1], queuedAt = tonumber(ARGV[3])})
       redis.call("ZADD", KEYS[2], tonumber(ARGV[3]), cleanupRecord)
     end
     message.text = "This message was deleted"
@@ -118,12 +103,12 @@ export async function POST(req: Request) {
         if (result.cleanupRecord) {
             try {
                 const cleanup = JSON.parse(result.cleanupRecord) as { url: string }
-                if (isOwnedVercelBlob(cleanup.url)) {
+                if (isLegacyBlobUrl(cleanup.url) && !(await db.exists(conversationPolicyKey(chatId)))) {
                     await del(cleanup.url)
                     await db.zrem("media:cleanup", result.cleanupRecord)
                 }
             } catch (error) {
-                console.error("[message/delete] Blob cleanup deferred for retry:", error)
+                console.error("[message/delete] Blob cleanup deferred for retry")
             }
         }
 
