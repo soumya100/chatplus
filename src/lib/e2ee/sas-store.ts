@@ -53,8 +53,18 @@ end
 local function save()
   redis.call("SET",KEYS[8],cjson.encode(flow),"PX",math.max(1,flow.expiresAt-now))
 end
+local function drained()
+  if not flow or not flow.terminal then return false end
+  for _,item in ipairs(flow.events) do
+    if not item.acknowledged then return false end
+  end
+  return true
+end
 if action=="pull" then
-  if not flow then return {1,cjson.encode({active=false,events={}})} end
+  -- New controllers see an idle pair only when terminal delivery is drained.
+  -- A live controller may still read its exact terminal flow until expiry.
+  if not flow or (drained() and flowId=="") then return {1,cjson.encode({active=false,events={}})} end
+  if flowId~="" and flowId~=flow.flowId then return {-3,"{}"} end
   local events={}
   for _,item in ipairs(flow.events) do
     if item.recipientAccountId==actor and item.recipientDeviceId==ARGV[4] and not item.acknowledged then table.insert(events,item.record) end
@@ -78,10 +88,16 @@ end
 local record=cjson.decode(ARGV[14])
 if record.flowId~=flowId or record.eventId~=eventId or record.senderAccountId~=actor or record.senderDeviceId~=ARGV[4] or record.recipientAccountId~=peer or record.recipientDeviceId~=ARGV[7] or record.event.content.transaction_id~=flowId then return {0,"{}"} end
 if record.event.content.from_device and record.event.content.from_device~=ARGV[4] then return {0,"{}"} end
+if flow and flow.flowId~=flowId and drained() and record.event.type=="m.key.verification.request" then
+  flow=nil
+end
 if not flow then
   if record.event.type~="m.key.verification.request" then return {-3,"{}"} end
   local started=tonumber(record.event.content.timestamp)
   if not started or started>now+60000 or started<now-60000 then return {-3,"{}"} end
+  -- Pair-scoped flow ID tombstone survives invalidation, terminal replacement,
+  -- and original expiry. An old signed request cannot recreate its flow.
+  if not redis.call("SET",KEYS[10],"1","PX",tonumber(ARGV[15])*2,"NX") then return {-2,"{}"} end
   flow={flowId=flowId,generation=generation,expiresAt=math.min(started,now)+tonumber(ARGV[15]),initiator=actor,initiatorDevice=ARGV[4],recipientDevice=ARGV[7],initiatorVersion=version,recipientVersion=peerVersion,initiatorEd=ARGV[5],recipientEd=ARGV[8],initiatorCurve=ARGV[6],recipientCurve=ARGV[9],events={}}
 end
 if flow.flowId~=flowId then return {-2,"{}"} end
@@ -91,9 +107,36 @@ for _,item in ipairs(flow.events) do
     return {1,cjson.encode({state=item.acknowledged and "acknowledged" or "pending",flowId=flowId,eventId=eventId})}
   end
 end
+if flow.terminal then return {-2,"{}"} end
+local kind=record.event.type
 if #flow.events>=32 then return {-4,"{}"} end
-if #flow.events>0 and record.event.type=="m.key.verification.request" then return {-2,"{}"} end
-table.insert(flow.events,{eventId=eventId,senderAccountId=actor,recipientAccountId=peer,recipientDeviceId=ARGV[7],fingerprint=record.fingerprint,acknowledged=false,record=record})
+-- Reserve the last slot for an explicit cancellation.
+if #flow.events>=31 and kind~="m.key.verification.cancel" then return {-4,"{}"} end
+if #flow.events>0 and kind=="m.key.verification.request" then return {-2,"{}"} end
+if kind=="m.key.verification.cancel" then
+  flow.terminal="cancelled"
+  -- A cancellation supersedes undelivered handshake/MAC packets. Retain
+  -- fingerprints for exact retry, but never deliver those payloads again.
+  for _,item in ipairs(flow.events) do
+    item.acknowledged=true
+    item.record=nil
+  end
+elseif kind=="m.key.verification.done" then
+  local ownMac=false
+  local peerMac=false
+  local peerDone=false
+  for _,item in ipairs(flow.events) do
+    if item.kind=="m.key.verification.mac" then
+      if item.senderAccountId==actor then ownMac=true else peerMac=true end
+    end
+    if item.kind=="m.key.verification.done" then
+      if item.senderAccountId==actor then return {-2,"{}"} else peerDone=true end
+    end
+  end
+  if not ownMac or not peerMac then return {-2,"{}"} end
+  if peerDone then flow.terminal="completed" end
+end
+table.insert(flow.events,{eventId=eventId,kind=kind,senderAccountId=actor,recipientAccountId=peer,recipientDeviceId=ARGV[7],fingerprint=record.fingerprint,acknowledged=false,record=record})
 save()
 return {1,cjson.encode({state="pending",flowId=flowId,eventId=eventId})}
 `
@@ -111,7 +154,8 @@ export async function processSasRequest(origin:string,actor:string,version:numbe
     fingerprint:digest(sasEventIdentity(origin,actor,request)),proof:{authVersion:version,timestamp:request.timestamp,nonce:request.nonce,signature:request.signature}}:{}
   const keys=["user:"+actor,"user:"+peerAccount,registry(actor),registry(peerAccount),"user:"+actor+":friends","user:"+peerAccount+":friends",
     "e2ee:sas-nonce:"+digest(JSON.stringify([actor,own.deviceId,request.nonce])),
-    "e2ee:sas-flow:"+digest(JSON.stringify([origin,pair])),friendshipGenerationKey(actor,peerAccount)]
+    "e2ee:sas-flow:"+digest(JSON.stringify([origin,pair])),friendshipGenerationKey(actor,peerAccount),
+    "e2ee:sas-flow-used:"+digest(JSON.stringify([origin,pair,"flowId" in request?request.flowId:""]))]
   const [status,raw]=await db.eval(sasAtomic,keys,[actor,peerAccount,String(version),own.deviceId,own.ed25519,own.curve25519,peer.deviceId,peer.ed25519,peer.curve25519,request.action,String(now),
     "flowId" in request?request.flowId:"","eventId" in request?request.eventId:"",JSON.stringify(record),String(SAS_TTL_MS)]) as [number|string,unknown]
   const body=typeof raw==="string"?JSON.parse(raw):raw

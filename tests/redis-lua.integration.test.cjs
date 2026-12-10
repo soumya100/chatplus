@@ -1127,7 +1127,7 @@ test("SAS inbox is pair scoped, nonce protected, idempotent and invalidated by f
   const now=Date.now(),flow="flow1";
   async function call(action,nonce,actor="alice",id="one",type="request",tx=flow,time=now,fingerprint="fingerprint-one"){
     const peer=actor==="alice"?"bob":"alice",own=actor==="alice"?a:b,other=actor==="alice"?b:a;
-    const keys=["user:"+actor,"user:"+peer,"registry:"+actor,"registry:"+peer,"friends:"+actor,"friends:"+peer,"nonce:"+nonce,"sas:fixture","generation"];
+    const keys=["user:"+actor,"user:"+peer,"registry:"+actor,"registry:"+peer,"friends:"+actor,"friends:"+peer,"nonce:"+nonce,"sas:fixture","generation","sas:used:"+tx];
     const record={flowId:tx,eventId:id,senderAccountId:actor,senderDeviceId:own.deviceId,recipientAccountId:peer,recipientDeviceId:other.deviceId,fingerprint,event:{type:"m.key.verification."+type,content:{transaction_id:tx,from_device:own.deviceId,timestamp:now}}};
     const [status,body]=(await evalLua(script,keys,[actor,peer,actor==="alice"?"2":"3",own.deviceId,own.ed25519,own.curve25519,other.deviceId,other.ed25519,other.curve25519,action,String(time),tx,id,JSON.stringify(record),"600000"])).split("\n");
     return [Number(status),JSON.parse(body)];
@@ -1150,8 +1150,33 @@ test("SAS inbox is pair scoped, nonce protected, idempotent and invalidated by f
   await redis(["SET","generation","new-generation"]);
   assert.equal((await call("pull","generation-changed"))[1].active,false);
   assert.equal((await call("send","stale-ready","bob","three","ready"))[0],-3);
+  assert.equal((await call("send","recreate-invalidated","alice","one","request",flow))[0],-2);
   assert.equal((await call("send","fresh","alice","new","request","flow2"))[1].state,"pending");
-  assert.equal((await call("pull","expired","bob","new","request","flow2",now+600001))[1].active,false);
+  assert.equal((await call("send","early-done","bob","bad","done","flow2"))[0],-2);
+  assert.equal((await call("send","cancel","alice","cancel-id","cancel","flow2"))[1].state,"pending");
+  assert.equal((await call("send","late-mac","bob","mac-id","mac","flow2"))[0],-2);
+  assert.equal((await call("send","blocked-new","alice","new3","request","flow3"))[0],-2);
+  const cancelled=(await call("pull","receive-cancel","bob","new","request","flow2"))[1];
+  assert.equal(cancelled.events.length,1);
+  assert.equal(cancelled.events[0].event.type,"m.key.verification.cancel");
+  assert.equal((await call("ack","cancel-ack","bob","cancel-id","cancel","flow2"))[1].state,"acknowledged");
+  assert.equal((await call("send","cancel-retry","alice","cancel-id","cancel","flow2"))[1].state,"acknowledged");
+  assert.equal((await call("pull","new-controller","alice","new","request",""))[1].active,false);
+  assert.equal((await call("pull","old-controller","alice","new","request","flow2"))[1].active,true);
+  assert.equal((await call("send","fresh-after-cancel","alice","new3","request","flow3"))[1].state,"pending");
+  assert.equal((await call("pull","old-flow","bob","new","request","flow2"))[0],-3);
+  assert.equal((await call("send","mac-a","alice","mac-a","mac","flow3"))[1].state,"pending");
+  assert.equal((await call("send","mac-b","bob","mac-b","mac","flow3"))[1].state,"pending");
+  assert.equal((await call("send","done-a","alice","done-a","done","flow3"))[1].state,"pending");
+  assert.equal((await call("send","duplicate-done-a","alice","done-a2","done","flow3"))[0],-2);
+  assert.equal((await call("send","done-b","bob","done-b","done","flow3"))[1].state,"pending");
+  assert.equal((await call("send","late-cancel","alice","late","cancel","flow3"))[0],-2);
+  for(const [actor,id] of [["bob","new3"],["bob","mac-a"],["alice","mac-b"],["bob","done-a"],["alice","done-b"]]){
+    assert.equal((await call("ack","drain-"+id,actor,id,"done","flow3"))[1].state,"acknowledged");
+  }
+  assert.equal((await call("send","reopen-old","alice","new","request","flow2"))[0],-2);
+  assert.equal((await call("send","after-complete","bob","new4","request","flow4"))[1].state,"pending");
+  assert.equal((await call("pull","expired","bob","new","request","flow4",now+600001))[1].active,false);
   await redis(["SREM","friends:alice","bob"]);
   assert.equal((await call("pull","removed"))[0],0);
 });

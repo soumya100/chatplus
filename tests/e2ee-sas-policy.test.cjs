@@ -69,3 +69,12 @@ test("SAS client validates exact inbound device identities and transaction lifet
   assert.equal(reconstructed.deviceId,item.senderDeviceId);
   assert.equal(reconstructed.peerDeviceId,item.recipientDeviceId);
 });
+
+
+test("live SAS pull can bind the expected transaction without changing idle pull",()=>{
+  const base={action:"pull",deviceId:"alice-device",peerAccountId:"bob",peerDeviceId:"bob-device",timestamp:now,nonce:"a".repeat(64),signature:"A".repeat(86)};
+  const idle=c.sasRequestSchema.parse(base);
+  const live=c.sasRequestSchema.parse({...base,flowId});
+  assert.notEqual(c.sasStatement("https://fixture.example","alice",2,idle),c.sasStatement("https://fixture.example","alice",2,live));
+  assert.equal(c.sasRequestSchema.safeParse({...base,flowId:"bad"}).success,false);
+});

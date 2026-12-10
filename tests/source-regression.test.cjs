@@ -1046,3 +1046,17 @@ test("authenticated SAS UI journey is opt-in and requires the dedicated staging 
   assert.match(script,/button\(a,"Values match"\)\.isEnabled\(\),false/);
   assert.match(script,/Native SDK verification completed/);
 });
+
+
+test("SAS terminal transport retains replay tombstones and does not re-open cancelled flows",()=>{
+  const store=read("src/lib/e2ee/sas-store.ts");
+  const browser=read("src/lib/e2ee/browser-enrollment.ts");
+  assert.match(store,/e2ee:sas-flow-used:/);
+  assert.match(store,/KEYS\[10\],"1","PX",tonumber\(ARGV\[15\]\)\*2,"NX"/);
+  assert.match(store,/if flow\.terminal then return \{-2,"\{\}"\} end/);
+  assert.match(store,/flow\.terminal="cancelled"/);
+  assert.match(store,/if not ownMac or not peerMac then return/);
+  assert.match(store,/if peerDone then flow\.terminal="completed" end/);
+  assert.match(browser,/transport\("pull",flowId\?\{flowId\}:\{\}\)/);
+  assert.match(browser,/page\.events\.length===1&&page\.events\[0\]\.event\.type==="m\.key\.verification\.cancel"/);
+});

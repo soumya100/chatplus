@@ -900,13 +900,25 @@ export function openExperimentalSas(accountId:string,target:string,targetId:stri
         }
       }
       async function pull(){
-        const page=validateSasPull(await transport("pull"),accountId,identity.deviceId,target,targetId)
+        const page=validateSasPull(await transport("pull",flowId?{flowId}:{}),accountId,identity.deviceId,target,targetId)
         if(!page.active){
           if(flowId)throw Error("Verification transaction expired or invalidated.")
           return
         }
         if(flowId&&flowId!==page.flowId)throw Error("Verification transaction changed.")
         if(!flowId){
+          // A cancelled flow may have outlived the previous browser. Verify
+          // and acknowledge its sole cancellation without importing SDK state.
+          if(page.events.length===1&&page.events[0].event.type==="m.key.verification.cancel"){
+            const item=page.events[0]
+            await verifyIncoming(item)
+            ensureLive()
+            flowId=page.flowId
+            expiresAt=page.expiresAt
+            const receipt=sasQueueReceipt.parse(await transport("ack",{flowId,eventId:item.eventId}))
+            if(receipt.state!=="acknowledged"||receipt.flowId!==flowId||receipt.eventId!==item.eventId)throw Error("Invalid cancellation acknowledgement.")
+            return
+          }
           if(page.events[0]?.event.type!=="m.key.verification.request")throw Error("Previous verification cannot be resumed. Wait for expiry.")
           flowId=page.flowId
         }

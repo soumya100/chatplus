@@ -29,7 +29,7 @@ export type SasEvent=z.infer<typeof sasEventSchema>
 const proof={deviceId:device,peerAccountId:account,peerDeviceId:device,timestamp:ms,nonce:z.string().regex(/^[a-f0-9]{64}$/),signature:z.string().regex(/^[A-Za-z0-9+/]{85}[AQgw]$/)}
 export const sasRequestSchema=z.discriminatedUnion("action",[
   z.object({...proof,action:z.literal("send"),flowId:flow,eventId,event:sasEventSchema}).strict(),
-  z.object({...proof,action:z.literal("pull")}).strict(),
+  z.object({...proof,action:z.literal("pull"),flowId:flow.optional()}).strict(),
   z.object({...proof,action:z.literal("ack"),flowId:flow,eventId}).strict(),
 ])
 export type SasRequest=z.infer<typeof sasRequestSchema>
