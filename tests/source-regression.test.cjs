@@ -16,7 +16,7 @@ function walk(directory) {
 test("the API route inventory is complete and every route exports an HTTP handler", () => {
   const apiRoot = path.join(root, "src/app/api");
   const routes = walk(apiRoot).filter(file => /route\.(ts|js)$/.test(file));
-  assert.equal(routes.length, 62, "update this inventory assertion when adding or removing API routes");
+  assert.equal(routes.length, 57, "update this inventory assertion when adding or removing API routes");
 
   for (const file of routes) {
     const source = fs.readFileSync(file, "utf8");
@@ -766,20 +766,6 @@ test("mobile navigation exposes AI Assistant above chats with active state and d
 });
 
 
-test("experimental encryption settings never advertise registered devices as verified or messaging as encrypted", () => {
-  const ui = read("src/components/security/EncryptionDeviceSettings.tsx");
-  const settings = read("src/app/(dashboard)/dashboard/security/page.tsx");
-  const route = read("src/app/api/e2ee/devices/route.ts");
-  assert.match(settings, /<EncryptionDeviceSettings\s*\/>/);
-  assert.match(ui, /Message encryption is not active/);
-  assert.match(ui, /if \(!enabled && !error\) return null/);
-  assert.match(ui, /Confirm encryption device revocation/);
-  assert.match(ui, /action: "revoke", deviceId: pending.deviceId/);
-  assert.match(route, /encryptionActive: false/);
-  assert.match(route, /recentDeviceSession\(session.user\)/);
-});
-
-
 test("AI document generation is separated from user-initiated downloads", () => {
   const ui = read("src/components/ai/AIChat.tsx");
   const menu = read("src/components/ai/DocumentFormatMenu.tsx");
@@ -797,64 +783,4 @@ test("AI document generation is separated from user-initiated downloads", () => 
   assert.match(menu, /<Listbox\.Option\b/);
   assert.match(menu, /\["", \.\.\.artifactFormats\]/);
   assert.match(menu, /min-h-\[44px\]/);
-});
-
-
-test("browser encryption enrollment uses scoped local storage, signed proof and no private material in registry requests", () => {
-  const client = read("src/lib/e2ee/browser-enrollment.ts");
-  const ui = read("src/components/security/EncryptionDeviceSettings.tsx");
-  const route = read("src/app/api/e2ee/devices/route.ts");
-  assert.match(client, /navigator\.locks\.request/);
-  assert.match(client, /indexedDB\.open/);
-  assert.match(client, /await import\("@matrix-org\/matrix-sdk-crypto-wasm"\)/);
-  assert.match(client, /validateEnrollmentStatement\(challenge, accountId, location\.origin, identity\)/);
-  assert.match(client, /machine\.sign\(statement\)/);
-  assert.match(client, /action: "challenge", device: identity/);
-  assert.match(client, /action: "register", challengeId: challenge\.challengeId, signature: signature\.toBase64\(\)/);
-  assert.match(client, /finally \{ machine\.close\(\) \}/);
-  assert.match(ui, /Register browser/);
-  assert.match(ui, /This QR is not a verified device-linking or trust protocol/);
-  assert.match(route, /accountId: session\.user\.id/);
-});
-
-
-test("experimental device comparison is explicit, browser-local and never enables message encryption", () => {
-  const ui = read("src/components/security/EncryptionDeviceSettings.tsx");
-  const client = read("src/lib/e2ee/browser-enrollment.ts");
-  assert.match(ui, /I obtained this code independently from the other device/);
-  assert.match(ui, /Key change detected/);
-  assert.match(ui, /Compare and save/);
-  assert.match(ui, /Remove saved keys/);
-  assert.match(client, /JSON\.stringify\(\[scope, deviceId\]\)/);
-  assert.match(client, /comparePublicIdentity\(scope, identity\.deviceId, target, code, previous\)/);
-  assert.match(client, /own\.ed25519 !== identity\.ed25519 \|\| own\.curve25519 !== identity\.curve25519/);
-  assert.match(ui, /Messaging encryption remains inactive/);
-});
-
-
-test("experimental device event API is gated, signed and separate from normal message delivery",()=>{
-  const route=read("src/app/api/e2ee/device-events/route.ts");
-  const store=read("src/lib/e2ee/device-event-store.ts");
-  assert.match(route,/E2EE_DEVICE_EVENTS_ENABLED !== "true"/);
-  assert.match(route,/E2EE_KEY_DISTRIBUTION_ENABLED !== "true"/);
-  assert.match(route,/getServerSession/);
-  assert.match(store,/verifyDeviceEventRequest/);
-  assert.match(store,/item\.envelope = nil/);
-  assert.match(store,/item\.proof = nil/);
-  assert.match(store,/pending >= 64 or history >= 512/);
-  assert.doesNotMatch(store,/pusher|chat:.*:messages/);
-});
-
-
-test("experimental ciphertext history is opt-in and isolated from legacy chat storage",()=>{
-  const route=read("src/app/api/e2ee/experimental-messages/route.ts");
-  const store=read("src/lib/e2ee/message-store.ts");
-  const contract=read("src/lib/e2ee/message-contract.ts");
-  assert.match(route,/E2EE_EXPERIMENTAL_MESSAGES_ENABLED/);
-  assert.match(route,/E2EE_DEVICE_EVENTS_ENABLED/);
-  assert.match(store,/verifyExperimentalMessage/);
-  assert.match(store,/e2ee:experimental-messages:/);
-  assert.match(store,/actual~=#record.recipients/);
-  assert.match(contract,/megolmCiphertextSchema/);
-  assert.doesNotMatch(store,/chat:.*:messages|pusher\.trigger/);
 });

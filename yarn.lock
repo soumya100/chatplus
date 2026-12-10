@@ -287,11 +287,6 @@
   resolved "https://registry.yarnpkg.com/@levischuck/tiny-cbor/-/tiny-cbor-0.2.13.tgz#727e3869ef3f98c1fa7b9fc763b17d44b49da7c1"
   integrity sha512-cGi6gJbe8/gC11KLNeBSUlq6jyuPTO4xQWka+8xn3m3JROdW062nu/x156z/7N4TnhMMBKSNOOpNw7++prLr5Q==
 
-"@matrix-org/matrix-sdk-crypto-wasm@19.1.0":
-  version "19.1.0"
-  resolved "https://registry.npmjs.org/@matrix-org/matrix-sdk-crypto-wasm/-/matrix-sdk-crypto-wasm-19.1.0.tgz"
-  integrity sha512-MVK6KQN/Mk19KFGJYL7kjvwlikl0dfjf7GSHrFttgSDQiRXOsVtqk4avzW8VggNZhLTR5JskGHh3t6zLbMmqMw==
-
 "@next-auth/upstash-redis-adapter@^3.0.4":
   version "3.0.4"
   resolved "https://registry.npmjs.org/@next-auth/upstash-redis-adapter/-/upstash-redis-adapter-3.0.4.tgz"
