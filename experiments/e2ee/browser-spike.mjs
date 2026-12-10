@@ -15,6 +15,8 @@ await copyFile(new URL("../../src/lib/e2ee/prekey-policy.ts", import.meta.url), 
 const prekeyPolicy = await import(pathToFileURL(resolve(policyDir, "prekey-policy.mts")).href);
 await copyFile(new URL("../../src/lib/e2ee/device-event-contract.ts", import.meta.url), resolve(policyDir, "device-event-contract.mts"));
 const eventContract = await import(pathToFileURL(resolve(policyDir, "device-event-contract.mts")).href);
+await copyFile(new URL("../../src/lib/e2ee/message-contract.ts", import.meta.url), resolve(policyDir, "message-contract.mts"));
+const messageContract = await import(pathToFileURL(resolve(policyDir, "message-contract.mts")).href);
 const root = resolve("node_modules/@matrix-org/matrix-sdk-crypto-wasm");
 const allowed = new Map([
   ["/crypto/index.mjs", ["index.mjs", "text/javascript"]],
@@ -308,6 +310,8 @@ async function scenario(name, engine, options = {}) {
     const secondBatch=await rotateAndShare();
     await deliverRotated(secondBatch);
     const newEvent=await roomCipher("fixture rotation new","$rotation-new:fixture.invalid");
+    messageContract.megolmCiphertextSchema.parse(oldEvent.content);
+    messageContract.megolmCiphertextSchema.parse(newEvent.content);
     assert.notEqual(oldEvent.content.session_id,newEvent.content.session_id,"rotation must create a different Megolm session");
     assert.equal(await decrypt(b,newEvent,testRoom),"fixture rotation new");
     await assert.rejects(decrypt(x,newEvent,testRoom),"unrelated device must not decrypt rotated session");

@@ -31,3 +31,22 @@ test("experimental ciphertext signatures bind room, audience, sender and payload
   assert.equal(c.experimentalMessageRequestSchema.safeParse({...parsed,recipients:[parsed.recipients[0],parsed.recipients[0]]}).success,false);
   assert.equal(c.experimentalMessageIdentity(origin,"alice",parsed),c.experimentalMessageIdentity(origin,"alice",{...parsed,timestamp:now+1,nonce:"c".repeat(64)}));
 });
+
+
+test("history validation scopes events to the exact recipient and enforces monotone cursors",()=>{
+  const key=n=>Buffer.alloc(32,n).toString("base64").replace(/=+$/,""),now=Date.now();
+  const own={deviceId:"bob-device",ed25519:key(1),curve25519:key(2)};
+  const room=p.experimentalRoomFor("https://fixture.example","alice","bob");
+  const event={eventId:"a".repeat(32),roomId:room,senderAccountId:"alice",peerAccountId:"bob",senderDeviceId:"alice-device",content:{algorithm:"m.megolm.v1.aes-sha2",ciphertext:"Y2lwaGVydGV4dA",device_id:"alice-device",sender_key:key(3),session_id:key(4)},recipients:[own],createdAt:now,queuedAt:now,expiresAt:now+c.EXPERIMENTAL_MESSAGE_RETENTION_MS,sequence:1,fingerprint:"b".repeat(64),proof:{authVersion:2,timestamp:now,nonce:"c".repeat(64),signature:Buffer.alloc(64,5).toString("base64").replace(/=+$/,"")}};
+  const check=(e,after=0,nextAfter=1)=>c.validateExperimentalHistory({events:e,hasMore:false,nextAfter},room,"bob","alice",own,after,now);
+  assert.equal(check([event]).events.length,1);
+  assert.equal(c.reconstructExperimentalSend(event).deviceId,"alice-device");
+  assert.throws(()=>check([{...event,recipients:[{...own,curve25519:key(7)}]}]));
+  assert.throws(()=>check([{...event,roomId:p.experimentalRoomFor("https://fixture.example","alice","other")}]));
+  assert.throws(()=>check([event,event]));
+  assert.throws(()=>check([event],1));
+  assert.throws(()=>check([event],0,2));
+  assert.throws(()=>check([{...event,expiresAt:now}]));
+  assert.equal(c.testMessageContent.safeParse({msgtype:"m.text",body:"test",chatplus_event_id:event.eventId}).success,true);
+  assert.equal(c.testMessageContent.safeParse({msgtype:"m.text",body:"test",chatplus_event_id:event.eventId,extra:"unexpected"}).success,false);
+});

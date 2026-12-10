@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useState } from "react"
 import { ShieldCheck, Smartphone, Loader2, RefreshCw } from "lucide-react"
 import { QRCodeSVG } from "qrcode.react"
-import { enrollCurrentBrowser, inspectBrowserIdentity, saveIdentityComparison, forgetIdentityComparison, publishBrowserInitialKeys, replenishBrowserKeys, inspectPeerDevices, comparePeerDevice, preparePeerSessions, sendDeviceProbe, receiveDeviceProbes, shareExperimentalRoomKey, type PeerDevice } from "@/lib/e2ee/browser-enrollment"
+import { enrollCurrentBrowser, inspectBrowserIdentity, saveIdentityComparison, forgetIdentityComparison, publishBrowserInitialKeys, replenishBrowserKeys, inspectPeerDevices, comparePeerDevice, preparePeerSessions, sendDeviceProbe, receiveDeviceProbes, shareExperimentalRoomKey, sendExperimentalMessage, readExperimentalMessages, type TestMessageView, type PeerDevice } from "@/lib/e2ee/browser-enrollment"
 import type { ComparisonStatus } from "@/lib/e2ee/identity-comparison"
 import type { EnrollmentPublicIdentity } from "@/lib/e2ee/enrollment-contract"
 
@@ -13,6 +13,9 @@ export default function EncryptionDeviceSettings() {
   const [enabled, setEnabled] = useState(false)
   const [distributionEnabled, setDistributionEnabled] = useState(false)
   const [deviceEventsEnabled, setDeviceEventsEnabled] = useState(false)
+  const [experimentalMessagesEnabled,setExperimentalMessagesEnabled]=useState(false)
+  const [testText,setTestText]=useState("")
+  const [testMessages,setTestMessages]=useState<TestMessageView[]>([])
   const [keyInventory, setKeyInventory] = useState("")
   const [friends, setFriends] = useState<{ id: string; name: string }[]>([])
   const [peer, setPeer] = useState("")
@@ -42,6 +45,9 @@ export default function EncryptionDeviceSettings() {
     setEnabled(data.enabled === true)
     setDistributionEnabled(data.keyDistributionEnabled === true)
     setDeviceEventsEnabled(data.deviceEventsEnabled === true)
+    setExperimentalMessagesEnabled(data.experimentalMessagesEnabled === true)
+    setTestText("")
+    setTestMessages([])
     setPeerDevices([])
     setPeerDevice("")
     setRemoteCode("")
@@ -129,6 +135,24 @@ export default function EncryptionDeviceSettings() {
       setPeerDevices([])
       setError(cause instanceof Error ? cause.message : "Peer operation failed.")
     } finally { setBusy(false) }
+  }
+
+  async function testMessageAction(action:"send"|"retry"|"history"){
+    if(!experimentalMessagesEnabled||busy||!accountId||!peer||!localIdentity)return
+    if(action==="send"&&!testText.trim())return
+    setBusy(true)
+    setError("")
+    setMessage("")
+    try{
+      if(action==="history")setTestMessages(await readExperimentalMessages(accountId,peer))
+      else{
+        const draft=action==="send"?testText:undefined
+        if(action==="send")setTestText("")
+        setMessage(await sendExperimentalMessage(accountId,peer,draft))
+      }
+    }catch{
+      setError("Experimental message operation failed. Check the compared devices, room-key exchange and pending encrypted retry.")
+    }finally{setBusy(false)}
   }
 
   async function exchangeTestRoomKey() {
@@ -260,7 +284,7 @@ export default function EncryptionDeviceSettings() {
           <p className="text-sm font-semibold">Peer device comparison</p>
           <p className="text-xs text-slate-500 dark:text-zinc-400">Compare public keys directly with your friend through an independent trusted channel. No chat messages are sent. When device events are enabled, compared devices can exchange fixed diagnostics and isolated test-room keys after session preparation.</p>
           <label htmlFor="e2ee-peer" className="block text-sm font-medium">Friend</label>
-          <select id="e2ee-peer" value={peer} disabled={busy} onChange={event => { setPeer(event.target.value); setPeerDevices([]); setPeerDevice(""); setRemoteCode(""); setRemoteConfirmed(false) }} className="w-full rounded-xl border border-slate-300 bg-transparent px-3 py-2 text-sm dark:border-zinc-700">
+          <select id="e2ee-peer" value={peer} disabled={busy} onChange={event => { setPeer(event.target.value); setTestText(""); setTestMessages([]); setPeerDevices([]); setPeerDevice(""); setRemoteCode(""); setRemoteConfirmed(false) }} className="w-full rounded-xl border border-slate-300 bg-transparent px-3 py-2 text-sm dark:border-zinc-700">
             <option value="">Select friend</option>
             {friends.map(friend => <option key={friend.id} value={friend.id}>{friend.name}</option>)}
           </select>
@@ -283,6 +307,26 @@ export default function EncryptionDeviceSettings() {
           <button type="button" disabled={busy || !peerDevices.length || peerDevices.some(device => device.comparison !== "matched")} onClick={() => void peerOperation("prepare")} className="min-h-[44px] rounded-xl border border-indigo-200 px-3 text-sm font-semibold text-indigo-700 disabled:opacity-50 dark:border-indigo-900 dark:text-indigo-300">Prepare peer sessions</button>
           {deviceEventsEnabled && <button type="button" disabled={busy || !peerDevices.length || peerDevices.some(device => device.comparison !== "matched")} onClick={() => void exchangeTestRoomKey()} className="min-h-[44px] rounded-xl border border-indigo-200 px-3 text-sm font-semibold text-indigo-700 disabled:opacity-50 dark:border-indigo-900 dark:text-indigo-300">Rotate and exchange test room key</button>}
           {deviceEventsEnabled && <p className="text-xs text-slate-500 dark:text-zinc-400">Test room only. Queue acceptance is not confirmation that a recipient imported the key. Existing chat messages remain unencrypted.</p>}
+          {experimentalMessagesEnabled && peer && <section aria-label="Experimental encrypted test conversation" className="space-y-3 rounded-xl border border-indigo-200 bg-indigo-50/40 p-3 dark:border-indigo-900 dark:bg-indigo-950/20">
+            <p className="text-sm font-semibold">Encrypted test conversation</p>
+            <p className="text-xs text-slate-600 dark:text-zinc-400">Use synthetic test text only. Exchange a test room key first; the recipient must retrieve test events before decrypting. This is not production chat encryption.</p>
+            <div aria-label="Test message history" className="max-h-72 space-y-2 overflow-auto rounded-lg border border-slate-200 p-2 dark:border-zinc-700">
+              {!testMessages.length && <p className="p-2 text-xs text-slate-500">No test messages loaded.</p>}
+              {testMessages.map(item=><div key={item.id} className={item.outgoing?"ml-auto max-w-[85%] rounded-xl bg-indigo-600 p-2 text-white":"mr-auto max-w-[85%] rounded-xl bg-white p-2 dark:bg-zinc-800"}>
+                <p className="text-xs font-medium">{item.outgoing?"You":"Peer"} · {item.status==="decrypted"?"Decrypted locally":"Unavailable"}</p>
+                <p className="whitespace-pre-wrap break-words text-sm">{item.body??"Encrypted message unavailable: missing key or unverified identity."}</p>
+              </div>)}
+            </div>
+            <form onSubmit={event=>{event.preventDefault();void testMessageAction("send")}} className="space-y-2">
+              <label htmlFor="e2ee-test-text" className="block text-sm">Synthetic test message</label>
+              <textarea id="e2ee-test-text" autoComplete="off" maxLength={500} rows={3} required value={testText} disabled={busy} onChange={event=>setTestText(event.target.value)} className="w-full rounded-xl border bg-white p-2 text-sm dark:bg-zinc-900"/>
+              <div className="flex flex-wrap gap-2">
+                <button type="submit" disabled={busy||!testText.trim()||!peerDevices.length||peerDevices.some(d=>d.comparison!=="matched")} className="min-h-[44px] rounded-xl bg-indigo-600 px-3 text-sm font-semibold text-white disabled:opacity-50">Encrypt and send test message</button>
+                <button type="button" disabled={busy} onClick={()=>void testMessageAction("retry")} className="min-h-[44px] rounded-xl border px-3 text-xs font-semibold disabled:opacity-50">Retry encrypted message</button>
+                <button type="button" disabled={busy} onClick={()=>void testMessageAction("history")} className="min-h-[44px] rounded-xl border px-3 text-xs font-semibold disabled:opacity-50">Retrieve and decrypt history</button>
+              </div>
+            </form>
+          </section>}
           <p className="text-xs text-slate-500 dark:text-zinc-400">Experimental. Unexpected key changes block preparation; no automatic trust reset. Claimed prekeys cannot be reused.</p>
         </section>}
         <p className="text-sm font-medium text-slate-800 dark:text-zinc-200">{active.length} of 10 active registrations</p>

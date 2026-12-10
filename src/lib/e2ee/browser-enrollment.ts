@@ -3,6 +3,7 @@
 import { validateEnrollmentStatement, type EnrollmentPublicIdentity, type EnrollmentChallenge } from "./enrollment-contract"
 import { comparePublicIdentity, publicIdentityCode, comparisonStatus, type IdentityPin } from "./identity-comparison"
 import { distributionStatement, validateDeviceQuery, validatePrekeyClaim, type DistributionProof } from "./distribution-contract"
+import { experimentalMessageRequestSchema, experimentalMessageStatement, experimentalMessageIdentity, experimentalRoomInput, megolmCiphertextSchema, testMessageContent, validateExperimentalHistory, reconstructExperimentalSend, EXPERIMENTAL_MESSAGE_RETENTION_MS, type ExperimentalMessageProof, type ExperimentalSend, type ExperimentalHistoryEvent } from "./message-contract"
 import { DEVICE_PROBE_TYPE, DEVICE_EVENT_RETENTION_MS, deviceProbeContent, deviceEventStatement, deviceEventIdentity, deviceEventRequestSchema, validateDeviceInbox, reconstructSendProof, olmEventContent, extractOlmEnvelope, validateRoomKeyPackets, validateTestRoomKey, type DeviceEventProof, type DeviceEnvelope, type QueuedDeviceEvent } from "./device-event-contract"
 
 type LocalDevice = { scope: string; deviceId: string; storeSecret: string }
@@ -474,7 +475,7 @@ export async function receiveDeviceProbes(accountId: string, target: string, tar
 
 async function experimentalRoomId(accountId: string, target: string) {
   if (accountId === target) throw new Error("Test room requires a distinct peer.")
-  const bytes = new TextEncoder().encode(JSON.stringify(["chatplus-e2ee-test-room-v1", location.origin, ...[accountId,target].sort()]))
+  const bytes = new TextEncoder().encode(experimentalRoomInput(location.origin,accountId,target))
   return "!chatplus-test-" + hex(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes))) + ":chatplus.invalid"
 }
 type RoomKeyBatch = {
@@ -513,6 +514,7 @@ export async function shareExperimentalRoomKey(accountId: string, target: string
     if (!batch) {
       if (await machine.getMissingSessions([new sdk.UserId(directory.user)])) throw new Error("Prepare peer sessions before exchanging a test room key.")
       const room = new sdk.RoomId(roomId)
+      await journalWrite(JSON.stringify(["test-session",scope,identity.deviceId,target]),undefined)
       await machine.invalidateGroupSession(room)
       const settings = new sdk.EncryptionSettings()
       settings.historyVisibility = sdk.HistoryVisibility.Joined
@@ -538,9 +540,118 @@ export async function shareExperimentalRoomKey(accountId: string, target: string
       // decryption confirmation. Mark only this complete SDK request sent.
       await machine.markRequestAsSent(packet.requestId,sdk.RequestType.ToDevice,"{}")
     }
+    // Consume one local, never-transmitted event to capture the exact session
+    // identity. The sender must refuse implicit SDK rotation or roster changes.
+    const marker = megolmCiphertextSchema.parse(JSON.parse(await machine.encryptRoomEvent(new sdk.RoomId(roomId),"m.room.message",JSON.stringify({msgtype:"m.text",body:"local session marker"}))))
+    await journalWrite(JSON.stringify(["test-session",scope,identity.deviceId,target]),{sessionId:marker.session_id,recipients:snapshot,expiresAt:Date.now()+3600000})
     await journalWrite(key,undefined)
     return "Rotated experimental room key queued for " + snapshot.length + " compared device(s). Recipient import is not confirmed; chat encryption remains inactive."
   })
   if (result === null) throw new Error("Register this browser first.")
+  return result
+}
+
+
+type PendingTestMessage=Pick<ExperimentalSend,"eventId"|"createdAt"|"recipients"|"content">
+type TestSessionMarker={sessionId:string;recipients:ReturnType<typeof recipientSnapshot>;expiresAt:number}
+export type TestMessageView={id:string;sequence:number;createdAt:number;outgoing:boolean;body:string|null;status:"decrypted"|"unavailable"}
+
+async function experimentalMessageRequest(machine:Machine,scope:string,actor:string,version:number,identity:EnrollmentPublicIdentity,target:string,roomId:string,action:"send"|"history",fields:Partial<PendingTestMessage>&{after?:number}){
+  if(!Number.isSafeInteger(version)||version<0) throw new Error("Invalid device session.")
+  const sdk=await import("@matrix-org/matrix-sdk-crypto-wasm")
+  const proof:ExperimentalMessageProof={action,deviceId:identity.deviceId,peerAccountId:target,roomId,timestamp:Date.now(),nonce:hex(crypto.getRandomValues(new Uint8Array(32))),...fields}
+  const signature=(await machine.sign(experimentalMessageStatement(location.origin,actor,version,proof))).getSignature(new sdk.UserId("@u_"+scope+":chatplus.invalid"),new sdk.DeviceKeyId("ed25519:"+identity.deviceId))
+  if(!signature) throw new Error("Unable to sign experimental message request.")
+  const signed=experimentalMessageRequestSchema.parse({...proof,signature:signature.toBase64()})
+  const response=await fetch("/api/e2ee/experimental-messages",{method:"POST",credentials:"same-origin",cache:"no-store",headers:{"Content-Type":"application/json"},body:JSON.stringify(signed)})
+  const reply=await response.json()
+  if(!response.ok) throw new Error(reply.message||"Experimental ciphertext request failed.")
+  return reply
+}
+
+// A new send requires a completed room-key fanout marker. A retry must
+// explicitly reuse the exact journalled ciphertext and event ID, not new text.
+export async function sendExperimentalMessage(accountId:string,target:string,text?:string){
+  const result=await withRegisteredBrowser(accountId,async(scope,identity,_devices,machine,version)=>{
+    const sdk=await import("@matrix-org/matrix-sdk-crypto-wasm")
+    const directory=await queryPeer(machine,scope,identity,accountId,version,target)
+    if(!directory.devices.length||directory.devices.some(d=>d.comparison!=="matched")) throw new Error("Compare every peer device first.")
+    const snapshot=recipientSnapshot(directory.devices)
+    await pruneJournal()
+    const roomId=await experimentalRoomId(accountId,target)
+    const key=JSON.stringify(["test-message-out",scope,identity.deviceId,target])
+    let pending=await journalRead<PendingTestMessage>(key)
+    if(pending&&text!==undefined) throw new Error("An encrypted message is pending. Use retry before composing another.")
+    if(!pending&&text===undefined) return "No pending encrypted message."
+    if(!pending){
+      const marker=await journalRead<TestSessionMarker>(JSON.stringify(["test-session",scope,identity.deviceId,target]))
+      if(!marker||marker.expiresAt<=Date.now()||JSON.stringify(marker.recipients)!==JSON.stringify(snapshot)) throw new Error("Rotate and exchange a test room key for the current devices first.")
+      const eventId=hex(crypto.getRandomValues(new Uint8Array(16)))
+      const body=testMessageContent.parse({msgtype:"m.text",body:text?.trim(),chatplus_event_id:eventId})
+      const content=megolmCiphertextSchema.parse(JSON.parse(await machine.encryptRoomEvent(new sdk.RoomId(roomId),"m.room.message",JSON.stringify(body))))
+      if(content.session_id!==marker.sessionId||content.device_id!==identity.deviceId||content.sender_key!==identity.curve25519) throw new Error("SDK session changed. Rotate the test room key before sending.")
+      pending={eventId,createdAt:Date.now(),recipients:snapshot,content}
+      await journalWrite(key,pending)
+    }
+    if(JSON.stringify(pending.recipients)!==JSON.stringify(snapshot)||pending.content.device_id!==identity.deviceId||pending.content.sender_key!==identity.curve25519) throw new Error("Pending encrypted message has a different recipient roster; it cannot be sent.")
+    const reply=await experimentalMessageRequest(machine,scope,accountId,version,identity,target,roomId,"send",pending)
+    if(reply.eventId!==pending.eventId||!Number.isSafeInteger(reply.sequence)||reply.sequence<1||typeof reply.duplicate!=="boolean") throw new Error("Invalid encrypted message receipt.")
+    await journalWrite(key,undefined)
+    return "Encrypted test message accepted. Recipient decryption is not confirmed."
+  })
+  if(result===null) throw new Error("Register this browser first.")
+  return result
+}
+
+async function verifyHistorySignature(event:ExperimentalHistoryEvent,signingKey:string){
+  const signed=reconstructExperimentalSend(event)
+  const statement=experimentalMessageStatement(location.origin,event.senderAccountId,event.proof.authVersion,signed)
+  const key=await crypto.subtle.importKey("raw",decodeB64(signingKey),{name:"Ed25519"},false,["verify"])
+  if(!await crypto.subtle.verify("Ed25519",key,decodeB64(event.proof.signature),new TextEncoder().encode(statement))) throw new Error("Encrypted message signature mismatch.")
+  const hash=hex(new Uint8Array(await crypto.subtle.digest("SHA-256",new TextEncoder().encode(experimentalMessageIdentity(location.origin,event.senderAccountId,signed)))))
+  if(hash!==event.fingerprint) throw new Error("Encrypted message fingerprint mismatch.")
+}
+
+// Fetch a bounded history afresh. Decrypted text is returned only to the
+// visible React state, never persisted, sent to telemetry or server search.
+export async function readExperimentalMessages(accountId:string,target:string):Promise<TestMessageView[]>{
+  const result=await withRegisteredBrowser(accountId,async(scope,identity,_devices,machine,version)=>{
+    const sdk=await import("@matrix-org/matrix-sdk-crypto-wasm")
+    const directory=await queryPeer(machine,scope,identity,accountId,version,target)
+    const roomId=await experimentalRoomId(accountId,target)
+    const ownUser="@u_"+scope+":chatplus.invalid"
+    const views:TestMessageView[]=[]
+    let after=0
+    for(let i=0;i<4;i++){
+      const raw=await experimentalMessageRequest(machine,scope,accountId,version,identity,target,roomId,"history",{after})
+      const page=validateExperimentalHistory(raw,roomId,accountId,target,identity,after)
+      for(const event of page.events){
+        const outgoing=event.senderAccountId===accountId
+        const sender=outgoing?identity:directory.devices.find(d=>d.deviceId===event.senderDeviceId&&d.comparison==="matched")
+        const view:TestMessageView={id:JSON.stringify([event.senderAccountId,event.senderDeviceId,event.eventId]),sequence:event.sequence,createdAt:event.createdAt,outgoing,body:null,status:"unavailable"}
+        try{
+          if(!sender||event.content.sender_key!==sender.curve25519) throw new Error("Unverified sender.")
+          await verifyHistorySignature(event,sender.ed25519)
+          const user=outgoing?ownUser:directory.user
+          // Bind the Matrix event identifier to sender device and signed event
+          // identity, not an untrusted sequence or server timestamp.
+          const eventHash=hex(new Uint8Array(await crypto.subtle.digest("SHA-256",new TextEncoder().encode(view.id))))
+          const decrypted=await machine.decryptRoomEvent(JSON.stringify({type:"m.room.encrypted",sender:user,event_id:"$"+eventHash+":chatplus.invalid",origin_server_ts:event.createdAt,content:event.content}),new sdk.RoomId(roomId),new sdk.DecryptionSettings(sdk.TrustRequirement.Untrusted))
+          if(decrypted.sender?.toString()!==user||decrypted.senderDevice?.toString()!==sender.deviceId||
+            String(decrypted.senderCurve25519Key)!==sender.curve25519||String(decrypted.senderClaimedEd25519Key)!==sender.ed25519) throw new Error("Decrypted sender mismatch.")
+          const payload=JSON.parse(decrypted.event)
+          const content=testMessageContent.parse(payload.content)
+          if(payload.type!=="m.room.message"||content.chatplus_event_id!==event.eventId) throw new Error("Encrypted event identity mismatch.")
+          view.body=content.body
+          view.status="decrypted"
+        }catch{ /* Never show unauthenticated or undecryptable plaintext. */ }
+        views.push(view)
+      }
+      after=page.nextAfter
+      if(!page.hasMore) return views
+    }
+    throw new Error("Experimental history changed during retrieval. Refresh to retry.")
+  })
+  if(result===null) throw new Error("Register this browser first.")
   return result
 }
