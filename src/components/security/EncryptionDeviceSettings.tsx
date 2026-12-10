@@ -147,8 +147,8 @@ export default function EncryptionDeviceSettings() {
       if(action==="history")setTestMessages(await readExperimentalMessages(accountId,peer))
       else{
         const draft=action==="send"?testText:undefined
-        if(action==="send")setTestText("")
         setMessage(await sendExperimentalMessage(accountId,peer,draft))
+        if(action==="send")setTestText("")
       }
     }catch{
       setError("Experimental message operation failed. Check the compared devices, room-key exchange and pending encrypted retry.")

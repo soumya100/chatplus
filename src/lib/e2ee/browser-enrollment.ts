@@ -593,6 +593,7 @@ export async function sendExperimentalMessage(accountId:string,target:string,tex
       pending={eventId,createdAt:Date.now(),recipients:snapshot,content}
       await journalWrite(key,pending)
     }
+    if(pending.createdAt+EXPERIMENTAL_MESSAGE_RETENTION_MS<=Date.now()) throw new Error("Pending encrypted message expired.")
     if(JSON.stringify(pending.recipients)!==JSON.stringify(snapshot)||pending.content.device_id!==identity.deviceId||pending.content.sender_key!==identity.curve25519) throw new Error("Pending encrypted message has a different recipient roster; it cannot be sent.")
     const reply=await experimentalMessageRequest(machine,scope,accountId,version,identity,target,roomId,"send",pending)
     if(reply.eventId!==pending.eventId||!Number.isSafeInteger(reply.sequence)||reply.sequence<1||typeof reply.duplicate!=="boolean") throw new Error("Invalid encrypted message receipt.")
@@ -621,6 +622,7 @@ export async function readExperimentalMessages(accountId:string,target:string):P
     const roomId=await experimentalRoomId(accountId,target)
     const ownUser="@u_"+scope+":chatplus.invalid"
     const views:TestMessageView[]=[]
+    const seen=new Set<string>()
     let after=0
     for(let i=0;i<4;i++){
       const raw=await experimentalMessageRequest(machine,scope,accountId,version,identity,target,roomId,"history",{after})
@@ -629,6 +631,8 @@ export async function readExperimentalMessages(accountId:string,target:string):P
         const outgoing=event.senderAccountId===accountId
         const sender=outgoing?identity:directory.devices.find(d=>d.deviceId===event.senderDeviceId&&d.comparison==="matched")
         const view:TestMessageView={id:JSON.stringify([event.senderAccountId,event.senderDeviceId,event.eventId]),sequence:event.sequence,createdAt:event.createdAt,outgoing,body:null,status:"unavailable"}
+        if(seen.has(view.id)) throw new Error("Duplicate encrypted history identity.")
+        seen.add(view.id)
         try{
           if(!sender||event.content.sender_key!==sender.curve25519) throw new Error("Unverified sender.")
           await verifyHistorySignature(event,sender.ed25519)
