@@ -78,3 +78,22 @@ test("live SAS pull can bind the expected transaction without changing idle pull
   assert.notEqual(c.sasStatement("https://fixture.example","alice",2,idle),c.sasStatement("https://fixture.example","alice",2,live));
   assert.equal(c.sasRequestSchema.safeParse({...base,flowId:"bad"}).success,false);
 });
+
+
+test("SAS approval binds the exact displayed comparison, flow and expiry locally",()=>{
+  const view={phase:"compare",flowId,expiresAt:now+60_000,emoji:[],decimals:[1234,5678,9191]};
+  const binding=c.sasComparisonBinding(view,now);
+  assert.ok(binding);
+  assert.equal(c.matchesSasComparison(view,binding,now),true);
+  for(const changed of [{...view,flowId:"b".repeat(32)},{...view,expiresAt:now+60_001},{...view,decimals:[1234,5678,9190]},{...view,phase:"confirmed"},{...view,decimals:[1234,5678]},{...view,decimals:[999,5678,9191]},{...view,emoji:[{symbol:"🐶",description:"Dog"}]}]){
+    assert.equal(c.matchesSasComparison(changed,binding,now),false);
+  }
+  assert.equal(c.matchesSasComparison(view,binding,view.expiresAt),false);
+  assert.equal(c.matchesSasComparison(view,undefined,now),false);
+  assert.equal(c.sasComparisonBinding(null,now),null);
+  const emoji=Array.from({length:7},(_,i)=>({symbol:String(i),description:"Symbol "+i}));
+  const full={...view,emoji};
+  const fullBinding=c.sasComparisonBinding(full,now);
+  assert.ok(fullBinding);
+  assert.equal(c.matchesSasComparison({...full,emoji:[...emoji].reverse()},fullBinding,now),false);
+});

@@ -88,3 +88,22 @@ export function reconstructSasSend(item:QueuedSas):SasSend{
   return {action:"send",deviceId:item.senderDeviceId,peerAccountId:item.recipientAccountId,peerDeviceId:item.recipientDeviceId,flowId:item.flowId,eventId:item.eventId,event:item.event,timestamp:item.proof.timestamp,nonce:item.proof.nonce,signature:item.proof.signature}
 }
 export const sasQueueReceipt=z.object({state:z.enum(["pending","acknowledged"]),flowId:flow,eventId}).strict()
+
+
+// Local UI-to-controller binding, not a cryptographic proof or a transport
+// field. Never persist, log or send these human comparison values.
+const comparisonSchema=z.object({
+  phase:z.literal("compare"),flowId:flow,expiresAt:ms,
+  emoji:z.array(z.object({symbol:z.string().min(1).max(16),description:z.string().min(1).max(64)}).strict()).max(7),
+  decimals:z.array(z.number().int().min(1000).max(9191)).max(3),
+}).strict().refine(v=>(v.emoji.length===0||v.emoji.length===7)&&(v.decimals.length===0||v.decimals.length===3)&&(v.emoji.length===7||v.decimals.length===3))
+export function sasComparisonBinding(value:unknown,now=Date.now()):string|null{
+  const parsed=comparisonSchema.safeParse(value)
+  if(!parsed.success||parsed.data.expiresAt<=now)return null
+  const {flowId,expiresAt,emoji,decimals}=parsed.data
+  return canonicalSas(["chatplus-local-sas-comparison-v1",flowId,expiresAt,emoji,decimals])
+}
+export function matchesSasComparison(value:unknown,binding:string|undefined,now=Date.now()):boolean{
+  const current=sasComparisonBinding(value,now)
+  return current!==null&&typeof binding==="string"&&binding===current
+}

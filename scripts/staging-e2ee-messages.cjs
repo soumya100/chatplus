@@ -187,11 +187,42 @@ async function verifySas(alice,bob,base){
     assert.equal(await button(a,"Values match").count(),0);
   }finally{await a.unroute("**/api/e2ee/sas",failPull);}
   await closePair();
+  // Lose the response AFTER the server accepts a signed request. Do not
+  // replay the ambiguous native transition. The peer can cancel it, and a
+  // fresh initiator controller can acknowledge only the signed cancellation.
+  await openPair();
+  let committed=0,attempts=0;
+  const loseCommittedRequest=async route=>{
+    const payload=route.request().postDataJSON();
+    if(payload.action!=="send"||payload.event?.type!=="m.key.verification.request")return route.continue();
+    attempts++;
+    const response=await route.fetch({maxRedirects:0});
+    assert.equal(response.status(),202,"Lost-response fixture must commit first");
+    committed++;
+    await route.abort("failed");
+  };
+  await a.route("**/api/e2ee/sas",loseCommittedRequest);
+  try{
+    await press(a,"Request verification");
+    await panel(a).getByRole("alert").waitFor({state:"visible",timeout});
+    assert.equal(committed,1);
+    assert.equal(attempts,1,"Ambiguous committed verification request must not be replayed");
+    assert.equal(await button(a,"Values match").count(),0);
+  }finally{await a.unroute("**/api/e2ee/sas",loseCommittedRequest);}
+  await advance(b,"Refresh verification","Incoming verification request");
+  await advance(b,"Cancel verification","Verification cancelled");
+  await closePair();
   // Reload creates a fresh controller rather than restoring ephemeral state.
   await a.reload({waitUntil:"domcontentloaded"});
+  await selectPeer(alice,bob);
+  await click(a,"Interactive device verification");
+  await status(a,"Verification cancelled");
+  await settled(a);
+  await button(a,"Close verification").click({timeout});
+  await panel(a).waitFor({state:"hidden",timeout});
   await openPair();
   await closePair();
-  console.log("PASS: authenticated native SAS mismatch cancellation, new transaction, independent confirmation, concurrent-tab lock and interrupted read recovery.");
+  console.log("PASS: authenticated native SAS mismatch cancellation, new transaction, independent confirmation, concurrent-tab lock, interrupted read and committed-request loss recovery.");
 }
 async function prepare(account){
   await click(account.page,"Prepare peer sessions");

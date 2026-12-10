@@ -3,7 +3,7 @@
 import { validateEnrollmentStatement, type EnrollmentPublicIdentity, type EnrollmentChallenge } from "./enrollment-contract"
 import { comparePublicIdentity, publicIdentityCode, comparisonStatus, type IdentityPin } from "./identity-comparison"
 import { distributionStatement, validateDeviceQuery, validatePrekeyClaim, type DistributionProof } from "./distribution-contract"
-import {extractSasEvent,sasRequestSchema,sasStatement,sasEventIdentity,validateSasPull,reconstructSasSend,sasQueueReceipt,type SasProof,type SasEvent,type QueuedSas} from "./sas-contract"
+import {matchesSasComparison,sasComparisonBinding,extractSasEvent,sasRequestSchema,sasStatement,sasEventIdentity,validateSasPull,reconstructSasSend,sasQueueReceipt,type SasProof,type SasEvent,type QueuedSas} from "./sas-contract"
 import { consentRequestSchema,consentStatement,consentStatusSchema,type ConsentProof,type ConsentStatus } from "./consent-contract"
 import { experimentalMessageRequestSchema, experimentalMessageStatement, experimentalMessageIdentity, experimentalRoomInput, megolmCiphertextSchema, testMessageContent, validateExperimentalHistory, reconstructExperimentalSend, EXPERIMENTAL_MESSAGE_RETENTION_MS, type ExperimentalMessageProof, type ExperimentalSend, type ExperimentalHistoryEvent } from "./message-contract"
 import { SESSION_CHALLENGE_TYPE,SESSION_RECEIPT_TYPE,SESSION_CHALLENGE_TTL_MS,sessionChallengeMetadata,sessionSecretSchema,sessionEvidenceSchema,sessionCommitmentInput,sameSession,validateSessionChallenge,sessionEvidenceCurrent,type SessionEvidence,type SessionSecret } from "./session-readiness"
@@ -805,7 +805,7 @@ export async function inspectExperimentalSessionReadiness(accountId:string,targe
 
 export type SasAction="refresh"|"request"|"accept-request"|"start"|"accept-sas"|"confirm"|"mismatch"|"cancel"
 export type SasView={phase:"idle"|"waiting"|"accept-request"|"start"|"accept-sas"|"compare"|"confirmed"|"done"|"cancelled";flowId:string;expiresAt:number;emoji:{symbol:string;description:string}[];decimals:number[]}
-export type SasController={act:(action:SasAction,comparedFlow?:string)=>Promise<SasView>;close:()=>void}
+export type SasController={act:(action:SasAction,comparedBinding?:string)=>Promise<SasView>;close:()=>void}
 
 // Keep a single native machine alive for a single interactive ceremony.
 // Never persist ephemeral SAS state or automatically confirm a comparison.
@@ -944,15 +944,16 @@ export function openExperimentalSas(accountId:string,target:string,targetId:stri
         if(session?.canBePresented()){
           const emoji=(session.emoji()||[]).map(e=>({symbol:e.symbol,description:e.description}))
           const decimals=Array.from(session.decimals()||[])
-          if(emoji.length!==7&&decimals.length!==3)throw Error("Native SAS comparison is unavailable.")
-          return {...base,phase:"compare",emoji,decimals}
+          const comparison:SasView={...base,phase:"compare",emoji,decimals}
+          if(!sasComparisonBinding(comparison))throw Error("Native SAS comparison is unavailable.")
+          return comparison
         }
         if(session&&!session.hasBeenAccepted()&&request.weStarted())return {...base,phase:"accept-sas"}
         if(!session&&request.isReady()&&!request.weStarted())return {...base,phase:"start"}
         if(!session&&!request.weStarted()&&!request.isReady())return {...base,phase:"accept-request"}
         return {...base,phase:"waiting"}
       }
-      const act=async(action:SasAction,comparedFlow?:string)=>{
+      const act=async(action:SasAction,comparedBinding?:string)=>{
         if(closed||running)throw Error("Verification session unavailable or busy.")
         running=true
         try{
@@ -979,14 +980,14 @@ export function openExperimentalSas(accountId:string,target:string,targetId:stri
             if(state.phase!=="accept-sas"||!session)throw Error("No native SAS to accept.")
             await send(session.accept())
           }else if(action==="confirm"){
-            if(state.phase!=="compare"||comparedFlow!==flowId||!session||expiresAt<=Date.now())throw Error("Compare the current symbols before confirming.")
+            if(state.phase!=="compare"||!matchesSasComparison(state,comparedBinding)||!session||expiresAt<=Date.now())throw Error("Compare the current symbols before confirming.")
             ensureLive()
             const requests=await session.confirm()
             if(requests.some(packet=>!(packet instanceof sdk.ToDeviceRequest)))throw Error("Unexpected native verification upload.")
             for(const packet of requests)await send(packet)
           }else if(action==="mismatch"||action==="cancel"){
             if(!request||state.phase==="done"||state.phase==="cancelled")throw Error("No cancellable verification.")
-            if(action==="mismatch"&&(state.phase!=="compare"||comparedFlow!==flowId||!session))throw Error("No current comparison.")
+            if(action==="mismatch"&&(state.phase!=="compare"||!matchesSasComparison(state,comparedBinding)||!session))throw Error("No current comparison.")
             const packet=action==="mismatch"?session!.cancelWithCode("m.mismatched_sas"):request.cancel()
             if(packet)await send(packet)
           }

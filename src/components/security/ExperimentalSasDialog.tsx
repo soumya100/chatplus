@@ -1,6 +1,7 @@
 "use client"
 
 import {useEffect,useRef,useState} from "react"
+import {sasComparisonBinding} from "@/lib/e2ee/sas-contract"
 import {openExperimentalSas,type SasController,type SasAction,type SasView} from "@/lib/e2ee/browser-enrollment"
 
 export default function ExperimentalSasDialog({accountId,peer,deviceId,onClose}:{accountId:string;peer:string;deviceId:string;onClose:()=>void}){
@@ -8,7 +9,7 @@ export default function ExperimentalSasDialog({accountId,peer,deviceId,onClose}:
   const [view,setView]=useState<SasView|null>(null)
   const [busy,setBusy]=useState(true)
   const [error,setError]=useState("")
-  const [compared,setCompared]=useState(false)
+  const [comparedBinding,setComparedBinding]=useState<string|null>(null)
   const [now,setNow]=useState(Date.now())
   const actionInFlight=useRef(false)
   useEffect(()=>{
@@ -31,18 +32,22 @@ export default function ExperimentalSasDialog({accountId,peer,deviceId,onClose}:
   async function act(action:SasAction){
     const session=controller.current
     if(busy||error||!session||actionInFlight.current)return
-    if(action==="confirm"&&!compared)return
+    const visibleBinding=sasComparisonBinding(view)
+    if(action==="confirm"&&(!visibleBinding||comparedBinding!==visibleBinding))return
+    if(action==="mismatch"&&!visibleBinding)return
     const actionExpiry=view?.expiresAt??0
     if(actionExpiry>0&&actionExpiry<=Date.now())return
     actionInFlight.current=true
     setBusy(true)
     setError("")
     try{
-      const next=await session.act(action,action==="confirm"||action==="mismatch"?view?.flowId:undefined)
-      if(controller.current===session){setView(next);setCompared(false)}
-    }catch(cause){if(controller.current===session){setError(cause instanceof Error?cause.message:"Verification failed.");setView(null);setCompared(false)}}
+      const next=await session.act(action,action==="confirm"?comparedBinding??undefined:action==="mismatch"?visibleBinding??undefined:undefined)
+      if(controller.current===session){setView(next);setComparedBinding(null)}
+    }catch(cause){if(controller.current===session){setError(cause instanceof Error?cause.message:"Verification failed.");setView(null);setComparedBinding(null)}}
     finally{actionInFlight.current=false;if(controller.current===session)setBusy(false)}
   }
+  const visibleBinding=sasComparisonBinding(view,now)
+  const compared=visibleBinding!==null&&comparedBinding===visibleBinding
   const expiresAt=view?.expiresAt??0
   const expired=expiresAt>0&&expiresAt<=now
   const active=Boolean(view&&!expired&&!error&&!["done","cancelled"].includes(view.phase))
@@ -58,7 +63,7 @@ export default function ExperimentalSasDialog({accountId,peer,deviceId,onClose}:
     {active&&view?.phase==="compare"&&<>
       <div className="grid grid-cols-3 gap-2 sm:grid-cols-4">{view.emoji.map((item,index)=><div key={index} className="rounded-lg bg-slate-100 p-2 text-center dark:bg-zinc-800"><span className="block text-2xl">{item.symbol}</span><span className="text-xs">{item.description}</span></div>)}</div>
       <p className="text-sm font-mono">{view.decimals.join(" · ")}</p>
-      <label className="flex gap-2 text-sm"><input type="checkbox" checked={compared} disabled={busy} onChange={e=>setCompared(e.target.checked)}/>I independently compared these values with the other person.</label>
+      <label className="flex gap-2 text-sm"><input type="checkbox" checked={compared} disabled={busy} onChange={e=>setComparedBinding(e.target.checked?visibleBinding:null)}/>I independently compared these values with the other person.</label>
       <div className="flex flex-wrap gap-2"><button type="button" className={control+" bg-indigo-600 text-white"} disabled={busy||!compared} onClick={()=>void act("confirm")}>Values match</button><button type="button" className={control+" text-rose-600"} disabled={busy} onClick={()=>void act("mismatch")}>Values do not match</button></div>
     </>}
     {active&&<div className="flex flex-wrap gap-2">

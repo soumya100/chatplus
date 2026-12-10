@@ -175,7 +175,7 @@ test("native SAS confirmation exception preserves native browser dialog restrict
   const source = read(sasFile);
   // The exception is only for the exact existing guarded native SDK call.
   assert.match(source, /value instanceof sdk\.Sas/);
-  assert.match(source, /state\.phase!=="compare"\|\|comparedFlow!==flowId\|\|!session\|\|expiresAt<=Date\.now\(\)/);
+  assert.match(source, /state\.phase!=="compare"\|\|!matchesSasComparison\(state,comparedBinding\)\|\|!session\|\|expiresAt<=Date\.now\(\)/);
   assert.match(source, /const requests=await session\.confirm\(\)/);
   const sdkCall = "async function example(){const requests=await session.confirm()}";
   assert.deepEqual(findDialogCalls(sdkCall, sasFile), []);
@@ -1032,7 +1032,7 @@ test("SAS controller aborts on close, bounds network waits and guards native tra
   assert.match(browser,/if\(result\.phase==="done"\|\|result\.phase==="cancelled"\)close\(\)/);
   assert.match(dialog,/active\?openExperimentalSas\(accountId,peer,deviceId,lifecycle\.signal\):null/);
   assert.match(dialog,/lifecycle\.abort\(\)/);
-  assert.match(dialog,/if\(action==="confirm"&&!compared\)return/);
+  assert.match(dialog,/if\(action==="confirm"&&\(!visibleBinding\|\|comparedBinding!==visibleBinding\)\)return/);
   assert.match(dialog,/if\(controller\.current===session\)/);
   assert.match(dialog,/actionInFlight\.current=true/);
 });
@@ -1072,4 +1072,23 @@ test("cancelled SAS delivery distinguishes superseded packets from processed ack
   assert.match(staging,/advance\(a,"Values do not match","Verification cancelled"\)/);
   assert.match(staging,/assert\.equal\(aborted,1/);
   assert.match(staging,/navigator\.locks\.request\(lock\.name,\{ifAvailable:true\}/);
+});
+
+
+test("SAS comparison approvals cannot be reused for changed visible values",()=>{
+  const browser=read("src/lib/e2ee/browser-enrollment.ts");
+  const dialog=read("src/components/security/ExperimentalSasDialog.tsx");
+  assert.match(dialog,/setComparedBinding\(e\.target\.checked\?visibleBinding:null\)/);
+  assert.match(dialog,/comparedBinding===visibleBinding/);
+  assert.match(browser,/!matchesSasComparison\(state,comparedBinding\)/);
+  assert.match(browser,/const comparison:SasView=\{\.\.\.base,phase:"compare",emoji,decimals\}/);
+});
+
+
+test("staging SAS loss test commits before aborting and never replays the native request",()=>{
+  const script=read("scripts/staging-e2ee-messages.cjs");
+  assert.match(script,/assert\.equal\(response\.status\(\),202,"Lost-response fixture must commit first"\)/);
+  assert.match(script,/committed\+\+;\s+await route\.abort\("failed"\)/);
+  assert.match(script,/assert\.equal\(attempts,1,"Ambiguous committed verification request must not be replayed"\)/);
+  assert.match(script,/advance\(b,"Cancel verification","Verification cancelled"\)/);
 });
