@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto"
+import { isLegacyBlobUrl, legacyMediaStateKey } from "@/lib/legacy-media-state"
 import { conversationPolicyKey, PLAINTEXT_POLICY_ERROR } from "@/lib/e2ee/conversation-policy"
 import { fetchRedis } from "@/helpers/redis"
 import { authOptions } from "@/lib/auth"
@@ -35,7 +36,7 @@ const sendMessagePayloadValidator = z.object({
  
 const atomicPersistMessage = `
 -- chat-message-idempotency-v1
--- Last key is the durable encryption policy, never an unread counter.
+-- Last key is the durable encryption policy; penultimate key is media state.
 if redis.call("EXISTS", KEYS[#KEYS]) == 1 then return {-2, ""} end
 local existing = redis.call("GET", KEYS[1])
 if existing then
@@ -43,11 +44,16 @@ if existing then
   if previousFingerprint and previousFingerprint ~= ARGV[6] then return { -1, existing } end
   return { 0, existing }
 end
+if ARGV[9]=="1" then
+  local mediaState=redis.call("GET",KEYS[#KEYS-1])
+  if mediaState and mediaState~="attached" then return {-3,""} end
+  redis.call("SET",KEYS[#KEYS-1],"attached")
+end
 redis.call("ZADD", KEYS[3], ARGV[1], ARGV[2])
 if ARGV[3] ~= "" then redis.call("ZADD", KEYS[4], ARGV[4], ARGV[3]) end
 redis.call("ZADD", KEYS[5], ARGV[1], ARGV[7])
 if ARGV[8] ~= "" then redis.call("ZREM", KEYS[6], ARGV[8]) end
-for index = 7, #KEYS - 1 do redis.call("HINCRBY", KEYS[index], ARGV[5], 1) end
+for index = 7, #KEYS - 2 do redis.call("HINCRBY", KEYS[index], ARGV[5], 1) end
 redis.call("SET", KEYS[1], ARGV[2], "EX", 86400)
 redis.call("SET", KEYS[2], ARGV[6], "EX", 86400)
 return { 1, ARGV[2] }
@@ -67,9 +73,10 @@ async function persistMessageOnce(options: { senderId: string; chatId: string; r
     const serializedMessage = JSON.stringify(message)
     const expiryRaw = message.expiresAt ? JSON.stringify({ chatKey: messageKey, messageId: message.id, raw: serializedMessage }) : ""
     const deliveryKey = `chat:${chatId}:delivery:outbox`
-    const keys = [idempotencyKey, fingerprintKey, messageKey, "chat:expiring", deliveryKey, "media:orphans", ...recipientIds.map(memberId => `user:${memberId}:unread`), conversationPolicyKey(chatId)]
-    const result = await db.eval(atomicPersistMessage, keys, [String(message.timestamp), serializedMessage, expiryRaw, String(message.expiresAt || ""), chatId, fingerprint, outboxRecord, message.mediaUrl || ""]) as [number | string, string]
-    return { created: Number(result[0]) === 1, conflict: Number(result[0]) === -1, blocked: Number(result[0]) === -2, message: Number(result[0]) === -2 ? null : decodeRedisJson<Message>(result[1]) }
+    const trackedMedia = isLegacyBlobUrl(message.mediaUrl)
+    const keys = [idempotencyKey, fingerprintKey, messageKey, "chat:expiring", deliveryKey, "media:orphans", ...recipientIds.map(memberId => `user:${memberId}:unread`), legacyMediaStateKey(trackedMedia ? message.mediaUrl! : ""), conversationPolicyKey(chatId)]
+    const result = await db.eval(atomicPersistMessage, keys, [String(message.timestamp), serializedMessage, expiryRaw, String(message.expiresAt || ""), chatId, fingerprint, outboxRecord, message.mediaUrl || "", trackedMedia ? "1" : "0"]) as [number | string, string]
+    return { created: Number(result[0]) === 1, conflict: Number(result[0]) === -1, blocked: Number(result[0]) === -2, mediaUnavailable: Number(result[0]) === -3, message: Number(result[0]) < -1 ? null : decodeRedisJson<Message>(result[1]) }
 }
 
 async function isValidReplyTarget(chatId: string, replyTo?: { id: string }) {
@@ -173,6 +180,7 @@ export async function POST(req: Request) {
             operation = 'persist group message atomically'
             const persisted = await persistMessageOnce({ senderId: session.user.id, chatId, requestId, fingerprint, outboxRecord: deliveryRecord, message, recipientIds: recipientMembers })
             if (persisted.blocked) return new Response(PLAINTEXT_POLICY_ERROR, { status: 409 })
+            if (persisted.mediaUnavailable) return new Response("Attachment is no longer available. Upload it again.", { status: 409 })
             if (persisted.conflict) return new Response("Idempotency key was already used with a different message payload", { status: 409 })
             if (!persisted.created) return Response.json(persisted.message)
 
@@ -269,6 +277,7 @@ export async function POST(req: Request) {
         operation = 'persist direct message atomically'
         const persisted = await persistMessageOnce({ senderId: session.user.id, chatId, requestId, fingerprint, outboxRecord: deliveryRecord, message, recipientIds: [friendId] })
         if (persisted.blocked) return new Response(PLAINTEXT_POLICY_ERROR, { status: 409 })
+            if (persisted.mediaUnavailable) return new Response("Attachment is no longer available. Upload it again.", { status: 409 })
         if (persisted.conflict) return new Response("Idempotency key was already used with a different message payload", { status: 409 })
         if (!persisted.created) {
             if (await db.exists(conversationPolicyKey(chatId))) return new Response(PLAINTEXT_POLICY_ERROR, { status: 409 })

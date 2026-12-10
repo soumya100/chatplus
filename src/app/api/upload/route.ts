@@ -2,6 +2,7 @@ import { authOptions } from "@/lib/auth"
 import { hasCurrentChatAccess } from "@/lib/chat-access"
 import { conversationPolicyKey, PLAINTEXT_POLICY_ERROR } from "@/lib/e2ee/conversation-policy"
 import { parseLegacyUploadScope } from "@/lib/e2ee/legacy-upload-contract"
+import { isLegacyBlobUrl, legacyMediaStateKey } from "@/lib/legacy-media-state"
 import { db } from "@/lib/db"
 import { rateLimit } from "@/lib/ratelimit"
 import { handleUpload } from "@vercel/blob/client"
@@ -11,24 +12,14 @@ export const runtime = "nodejs"
 
 const MAX_UPLOAD_SIZE = 30 * 1024 * 1024
 
-// Accept only a single Vercel Blob store hostname. Substring checks are unsafe:
-// an attacker can place the trusted suffix in a path, query, or unrelated host.
-function isOwnedVercelBlobUrl(value: unknown): value is string {
-    if (typeof value !== "string") return false
-    try {
-        const parsed = new URL(value)
-        return parsed.protocol === "https:"
-            && !parsed.username
-            && !parsed.password
-            && !parsed.port
-            && /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.public\.blob\.vercel-storage\.com$/i.test(parsed.hostname)
-            && parsed.pathname.length > 1
-            && !parsed.search
-            && !parsed.hash
-    } catch {
-        return false
-    }
-}
+// A verified provider callback may arrive after message persistence. Never
+// recreate an orphan marker for an attachment already claimed or deleting.
+const atomicRegisterOrphan = `
+-- chatplus-legacy-orphan-register-v1
+if redis.call("EXISTS",KEYS[2])==1 then return 0 end
+redis.call("ZADD",KEYS[1],"NX",ARGV[2],ARGV[1])
+return 1
+`
 
 // Exact MIME allow-list. Wildcards like "image/*" are deliberately avoided:
 // an image/* entry also admits image/svg+xml, and SVG served inline executes
@@ -105,22 +96,16 @@ export async function POST(request: Request) {
                     addRandomSuffix: true,
                     tokenPayload: JSON.stringify({ userId: session.user.id, chatId, purpose: "legacy-chat-attachment-v1" })
                 }
+            },
+            onUploadCompleted: async ({blob,tokenPayload}) => {
+                let metadata
+                try { metadata=JSON.parse(tokenPayload||"{}") } catch { throw Error("Invalid upload completion metadata") }
+                if(metadata.purpose!=="legacy-chat-attachment-v1"||typeof metadata.userId!=="string"||!metadata.userId)throw Error("Invalid upload completion metadata")
+                parseLegacyUploadScope(JSON.stringify({version:1,chatId:metadata.chatId}))
+                if(!isLegacyBlobUrl(blob.url))throw Error("Invalid legacy upload URL")
+                await db.eval(atomicRegisterOrphan,["media:orphans",legacyMediaStateKey(blob.url)],[blob.url,String(Date.now())])
             }
         })
-
-        if (body?.type === "blob.upload-completed") {
-            const completedUrls = new Set<string>()
-            const candidates = [body?.payload?.blob, body?.payload, ...(Array.isArray(body?.payload?.files) ? body.payload.files : [])]
-            for (const candidate of candidates) {
-                const url = candidate?.url
-                if (isOwnedVercelBlobUrl(url)) completedUrls.add(url)
-            }
-            for (const url of completedUrls) {
-                // The message-send Lua transaction removes this marker atomically
-                // when the upload is attached. Unclaimed uploads expire via cron.
-                await db.zadd("media:orphans", { score: Date.now(), member: url })
-            }
-        }
 
         return Response.json(jsonResponse)
     } catch (error) {

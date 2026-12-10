@@ -60,39 +60,38 @@ test("media cleanup: scheduled endpoint rejects unauthenticated callers", async 
   assert.equal(result.status, 401);
 });
 
-test("upload: completed but unclaimed Blob uploads enter the orphan index", async () => {
-  h.reset();
-  h.seedSet("user:owner:friends",["member"]);
-  const url = "https://bucket.public.blob.vercel-storage.com/abandoned.png";
-  const request = new Request("http://localhost/api/upload", {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ type: "blob.upload-completed", payload: { clientPayload:JSON.stringify({version:1,chatId:"owner--member"}),files: [{ url, contentType: "image/png" }] } }),
-  });
-  const result = await upload.POST(request);
-  assert.equal(result.status, 200);
-  assert.deepEqual(await h.db.zrange("media:orphans", 0, -1), [url]);
+function completion(url,verified=true,metadata={userId:"owner",chatId:"owner--member",purpose:"legacy-chat-attachment-v1"}){
+  return upload.POST(new Request("http://localhost/api/upload",{
+    method:"POST",
+    headers:{"content-type":"application/json",...(verified?{"x-fixture-provider-verified":"1"}:{})},
+    body:JSON.stringify({type:"blob.upload-completed",payload:{blob:{url},tokenPayload:JSON.stringify(metadata)}})
+  }));
+}
+
+test("upload: verified completed but unclaimed uploads enter the orphan index once",async()=>{
+  h.reset({session:null});
+  const url="https://bucket.public.blob.vercel-storage.com/abandoned.png";
+  assert.equal((await completion(url,false)).status,400);
+  assert.equal((await completion(url,true,{userId:"owner"})).status,400);
+  assert.equal((await completion(url)).status,200);
+  const score=await h.db.zscore("media:orphans",url);
+  assert.equal((await completion(url)).status,200);
+  assert.equal(await h.db.zscore("media:orphans",url),score);
+  assert.deepEqual(await h.db.zrange("media:orphans",0,-1),[url]);
 });
 
-test("upload: rejects URLs that only contain the trusted Blob domain as a substring", async () => {
+test("upload: verified callbacks reject foreign and nonlegacy blob namespaces",async()=>{
   h.reset();
-  h.seedSet("user:owner:friends",["member"]);
-  const forgedUrls = [
+  for(const url of [
     "https://evil.example/.public.blob.vercel-storage.com/file.png",
     "https://evil.public.blob.vercel-storage.com.attacker.example/file.png",
     "https://evil.example/?next=.public.blob.vercel-storage.com/file.png",
     "https://user@bucket.public.blob.vercel-storage.com/file.png",
     "http://bucket.public.blob.vercel-storage.com/file.png",
-    "https://bucket.public.blob.vercel-storage.com.evil/file.png",
-  ];
-  const request = new Request("http://localhost/api/upload", {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ type: "blob.upload-completed", payload: { clientPayload:JSON.stringify({version:1,chatId:"owner--member"}),files: forgedUrls.map(url => ({ url, contentType: "image/png" })) } }),
-  });
-  const result = await upload.POST(request);
-  assert.equal(result.status, 200);
-  assert.deepEqual(await h.db.zrange("media:orphans", 0, -1), []);
+    "https://bucket.public.blob.vercel-storage.com/community-encrypted/file.bin",
+    "https://bucket.public.blob.vercel-storage.com/e2ee/file.bin"
+  ])assert.equal((await completion(url)).status,400);
+  assert.deepEqual(await h.db.zrange("media:orphans",0,-1),[]);
 });
 
 test("message send: attaching an uploaded Blob removes its orphan marker atomically", async () => {
@@ -163,4 +162,31 @@ test("community attachment expiry cleanup: retry storage failures, skip future o
   assert.equal(retry.data.deleted,1);
   assert.equal(retry.data.failed,0);
   assert.deepEqual(await h.db.zrange("community:attachment-expiry",0,-1),[future]);
+});
+
+
+test("late provider callback cannot reindex a previously attached legacy upload",async()=>{
+  h.reset();
+  h.seedSet("user:owner:friends",["member"]);
+  const url="https://bucket.public.blob.vercel-storage.com/late.png";
+  assert.equal((await send.POST(h.request({chatId:"owner--member",text:"",mediaUrl:url,mediaType:"image"}))).status,200);
+  assert.equal((await completion(url)).status,200);
+  assert.deepEqual(await h.db.zrange("media:orphans",0,-1),[]);
+});
+
+test("orphan cleanup claim excludes concurrent message attachment and survives storage outage",async()=>{
+  h.reset();
+  h.seedSet("user:owner:friends",["member"]);
+  const url="https://bucket.public.blob.vercel-storage.com/old.png";
+  await h.db.zadd("media:orphans",{score:Date.now()-8*24*60*60*1000,member:url});
+  h.setBlobFailure(true);
+  const run=()=>cleanup.GET(new Request("http://localhost/api/maintenance/media-cleanup",{headers:{authorization:"Bearer test-cron-secret"}}));
+  assert.equal((await responseData(await run())).data.failed,1);
+  assert.equal((await send.POST(h.request({chatId:"owner--member",text:"",mediaUrl:url,mediaType:"image"}))).status,409);
+  assert.equal(h.getDirectMessages().length,0);
+  h.setBlobFailure(false);
+  assert.equal((await responseData(await run())).data.deleted,1);
+  assert.equal((await completion(url)).status,200);
+  assert.deepEqual(await h.db.zrange("media:orphans",0,-1),[]);
+  assert.equal((await send.POST(h.request({chatId:"owner--member",text:"",mediaUrl:url,mediaType:"image"}))).status,409);
 });

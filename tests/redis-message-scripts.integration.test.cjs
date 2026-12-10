@@ -62,7 +62,7 @@ test("Redis Lua integration: message send is idempotent and increments unread on
   const fingerprint = "payload-fingerprint-v1";
   const outboxRecord = JSON.stringify({ event: "incoming-message", payload: JSON.parse(message) });
   const args = ["1000", message, "", "", "owner--member", fingerprint, outboxRecord, ""];
-  const keys = [idempotencyKey, fingerprintKey, CHAT, "chat:expiring", deliveryKey, orphanKey, unreadKey, "policy:fixture"];
+  const keys = [idempotencyKey, fingerprintKey, CHAT, "chat:expiring", deliveryKey, orphanKey, unreadKey, "media:state:fixture", "policy:fixture"];
 
   const first = (await evalLua(script, keys, args)).split("\n");
   const retry = (await evalLua(script, keys, args)).split("\n");
@@ -146,7 +146,7 @@ test("Redis Lua encryption latch atomically blocks plaintext persistence and edi
   const send=lua("src/app/api/message/send/route.ts","atomicPersistMessage");
   const edit=lua("src/app/api/message/edit/route.ts","atomicEdit");
   const policy="policy:fixture";
-  const keys=["idempotency:fixture","fingerprint:fixture",CHAT,"chat:expiring","outbox:fixture","orphans:fixture","unread:fixture",policy];
+  const keys=["idempotency:fixture","fingerprint:fixture",CHAT,"chat:expiring","outbox:fixture","orphans:fixture","unread:fixture","media:state:fixture",policy];
   const msg=seedMessage("legacy");
   const args=["1000",msg,"","","owner--member","fingerprint",JSON.stringify({payload:msg}),""];
   assert.equal((await evalLua(send,keys,args)).split("\n")[0],"1");
@@ -181,4 +181,33 @@ test("Redis Lua encryption latch blocks legacy delete, reaction and read atomica
   await redis(["DEL",policy]);
   assert.equal(Number(await evalLua(read,[unread,policy],["owner--member"])),1);
   assert.equal(Number(await redis(["HEXISTS",unread,"owner--member"])),0);
+});
+
+
+test("Redis serializes attachment persistence against late callbacks and orphan deletion claims",{skip:!enabled},async()=>{
+  await redis(["FLUSHDB"]);
+  const send=lua("src/app/api/message/send/route.ts","atomicPersistMessage");
+  const register=lua("src/app/api/upload/route.ts","atomicRegisterOrphan");
+  const claim=lua("src/app/api/maintenance/media-cleanup/route.ts","atomicClaimOrphan");
+  const finish=lua("src/app/api/maintenance/media-cleanup/route.ts","atomicFinishOrphan");
+  const url="https://bucket.public.blob.vercel-storage.com/fixture.png";
+  const state="media:state:fixture",orphans="media:orphans";
+  const keys=["id","fingerprint",CHAT,"chat:expiring","outbox",orphans,"unread",state,"policy"];
+  const msg=seedMessage("m1",{mediaUrl:url});
+  const args=["1000",msg,"","","owner--member","fp",JSON.stringify({payload:msg}),url,"1"];
+  assert.equal(Number(await evalLua(register,[orphans,state],[url,"1000"])),1);
+  assert.equal(Number(await evalLua(register,[orphans,state],[url,"2000"])),1);
+  assert.equal(Number(await redis(["ZSCORE",orphans,url])),1000);
+  assert.equal((await evalLua(send,keys,args)).split("\n")[0],"1");
+  assert.equal(Number(await evalLua(register,[orphans,state],[url,"3000"])),0);
+  assert.equal(Number(await redis(["ZCARD",orphans])),0);
+  assert.equal(Number(await evalLua(claim,[orphans,state],[url,"4000"])),0);
+  await redis(["FLUSHDB"]);
+  await evalLua(register,[orphans,state],[url,"1000"]);
+  assert.equal(Number(await evalLua(claim,[orphans,state],[url,"2000"])),1);
+  assert.equal((await evalLua(send,keys,args)).split("\n")[0],"-3");
+  assert.equal(Number(await redis(["ZCARD",CHAT])),0);
+  assert.equal(Number(await evalLua(finish,[orphans,state],[url])),1);
+  assert.equal(Number(await evalLua(register,[orphans,state],[url,"3000"])),0);
+  assert.equal((await evalLua(send,keys,args)).split("\n")[0],"-3");
 });

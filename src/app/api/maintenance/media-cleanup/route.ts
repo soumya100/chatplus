@@ -1,6 +1,7 @@
 import { db } from "@/lib/db"
 import { del } from "@vercel/blob"
 import { isCommunityEncryptedBlobUrl } from "@/lib/community-attachment"
+import { isLegacyBlobUrl, legacyMediaStateKey } from "@/lib/legacy-media-state"
 
 export const runtime = "nodejs"
 export const dynamic = "force-dynamic"
@@ -24,6 +25,29 @@ function isOwnedVercelBlob(url: unknown): url is string {
         return false
     }
 }
+
+// Claim before the external deletion. An attachment write and this claim
+// serialize in Redis; after a claim, no new message may attach that URL.
+const atomicClaimOrphan = `
+-- chatplus-legacy-orphan-claim-v1
+local score=redis.call("ZSCORE",KEYS[1],ARGV[1])
+if not score or tonumber(score)>tonumber(ARGV[2]) then return 0 end
+local state=redis.call("GET",KEYS[2])
+if state=="attached" or state=="deleted" then
+  redis.call("ZREM",KEYS[1],ARGV[1])
+  return 0
+end
+if state and state~="deleting" then return 0 end
+redis.call("SET",KEYS[2],"deleting")
+return 1
+`
+const atomicFinishOrphan = `
+-- chatplus-legacy-orphan-finish-v1
+if redis.call("GET",KEYS[2])~="deleting" then return 0 end
+redis.call("SET",KEYS[2],"deleted")
+redis.call("ZREM",KEYS[1],ARGV[1])
+return 1
+`
 
 /** Vercel Cron invokes this endpoint daily; failed jobs remain in Redis. */
 export async function GET(request: Request) {
@@ -60,11 +84,15 @@ export async function GET(request: Request) {
     const cutoff = Date.now() - ORPHAN_GRACE_MS
     for (const raw of orphanRows) {
         const url = typeof raw === "string" ? raw : String(raw)
-        const score = Number(await db.zscore("media:orphans", url))
-        if (!Number.isFinite(score) || score > cutoff) continue
         try {
-            if (isOwnedVercelBlob(url)) await del(url)
-            await db.zrem("media:orphans", url)
+            if (!isLegacyBlobUrl(url)) {
+                await db.zrem("media:orphans", url)
+                continue
+            }
+            const keys=["media:orphans",legacyMediaStateKey(url)]
+            if(Number(await db.eval(atomicClaimOrphan,keys,[url,String(cutoff)]))!==1)continue
+            await del(url)
+            await db.eval(atomicFinishOrphan,keys,[url])
             deleted += 1
         } catch (error) {
             failed += 1

@@ -488,6 +488,23 @@ if (script.includes("issue-password-reset-token-v1")) {
       applyExpire(keys[0], Math.max(1, Math.ceil((windowMs * 2) / 1000)));
       return [count, count <= limit ? 1 : 0];
     }
+    if (script.includes("chatplus-legacy-orphan-register-v1")) {
+      if(readRaw(keys[1])!=null)return 0;
+      if(zscore(keys[0],args[0])==null)zadd(keys[0],{score:Number(args[1]),member:args[0]});
+      return 1;
+    }
+    if (script.includes("chatplus-legacy-orphan-claim-v1")) {
+      const score=zscore(keys[0],args[0]);
+      if(score==null||Number(score)>Number(args[1]))return 0;
+      const state=readRaw(keys[1]);
+      if(state==="attached"||state==="deleted"){zrem(keys[0],args[0]);return 0;}
+      if(state&&state!=="deleting")return 0;
+      writeRaw(keys[1],"deleting");return 1;
+    }
+    if (script.includes("chatplus-legacy-orphan-finish-v1")) {
+      if(readRaw(keys[1])!=="deleting")return 0;
+      writeRaw(keys[1],"deleted");zrem(keys[0],args[0]);return 1;
+    }
     if (script.includes("chat-message-idempotency-v1")) {
       if (readRaw(keys.at(-1)) !== null && readRaw(keys.at(-1)) !== undefined) return [-2, ""];
       const existing = readRaw(keys[0]);
@@ -496,11 +513,16 @@ if (script.includes("issue-password-reset-token-v1")) {
         if (previousFingerprint && previousFingerprint !== args[5]) return [-1, existing];
         return [0, existing];
       }
+      if(args[8]==="1"){
+        const state=readRaw(keys.at(-2));
+        if(state&&state!=="attached")return [-3,""];
+        writeRaw(keys.at(-2),"attached");
+      }
       zadd(keys[2], { score: Number(args[0]), member: args[1] });
       if (args[2]) zadd(keys[3], { score: Number(args[3]), member: args[2] });
       zadd(keys[4], { score: Number(args[0]), member: args[6] });
       if (args[7]) zrem(keys[5], args[7]);
-      for (let index = 6; index < keys.length - 1; index += 1) {
+      for (let index = 6; index < keys.length - 2; index += 1) {
         const fields = hashFields(keys[index]);
         fields[args[4]] = Number(fields[args[4]] || 0) + 1;
         hashes.set(keys[index], fields);
@@ -762,9 +784,15 @@ const blob = {
 };
 
 const blobClient = {
-  async handleUpload({ body, request, onBeforeGenerateToken }) {
+  async handleUpload({ body, request, onBeforeGenerateToken, onUploadCompleted }) {
     if (!body || typeof body !== "object" || !body.type) {
       throw new Error("Invalid upload payload");
+    }
+    if (body.type === "blob.upload-completed" && onUploadCompleted) {
+      // Simulate only the provider-verified callback; the real SDK owns signature verification.
+      if(request.headers.get("x-fixture-provider-verified")!=="1")throw Error("Unverified provider callback");
+      await onUploadCompleted(body.payload);
+      return {type:body.type};
     }
     const config = await onBeforeGenerateToken(body.payload?.pathname, body.payload?.clientPayload);
     uploadConfigs.push(config);
