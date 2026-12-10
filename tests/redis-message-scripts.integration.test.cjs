@@ -110,9 +110,9 @@ test("Redis Lua integration: message delete strips media fields atomically", { s
   await redis(["FLUSHDB"]);
   await redis(["ZADD", CHAT, "1000", seedMessage("m1", { mediaUrl: "https://bucket.public.blob.vercel-storage.com/a.png", mediaType: "image", fileName: "a.png", fileSize: 5, senderImg: "/owner.png" })]);
 
-  assert.deepEqual(JSON.parse(await evalLua(script, [CHAT], ["m1", "attacker"])), { error: "Forbidden" });
+  assert.deepEqual(JSON.parse(await evalLua(script, [CHAT,"media:cleanup","policy:fixture"], ["m1", "attacker"])), { error: "Forbidden" });
   const cleanupKey = "media:cleanup"
-  const deleted = JSON.parse(await evalLua(script, [CHAT, cleanupKey], ["m1", "owner", "1700000000000"]));
+  const deleted = JSON.parse(await evalLua(script, [CHAT, cleanupKey,"policy:fixture"], ["m1", "owner", "1700000000000"]));
   assert.equal(deleted.message.isDeleted, true);
   assert.equal(deleted.message.text, "This message was deleted");
   assert.equal(deleted.message.mediaUrl, undefined);
@@ -127,16 +127,16 @@ test("Redis Lua integration: message react toggles per-user without losing other
   await redis(["FLUSHDB"]);
   await redis(["ZADD", CHAT, "1000", seedMessage("m1", { reactions: { "👍": ["member"] } })]);
 
-  const added = JSON.parse(await evalLua(script, [CHAT], ["m1", "🔥", "owner"]));
+  const added = JSON.parse(await evalLua(script, [CHAT,"policy:fixture"], ["m1", "🔥", "owner"]));
   assert.deepEqual(added.reactions, { "👍": ["member"], "🔥": ["owner"] });
 
-  const selfToggle = JSON.parse(await evalLua(script, [CHAT], ["m1", "🔥", "owner"]));
+  const selfToggle = JSON.parse(await evalLua(script, [CHAT,"policy:fixture"], ["m1", "🔥", "owner"]));
   assert.deepEqual(selfToggle.reactions, { "👍": ["member"] }, "toggling removes only the caller");
 
-  const join = JSON.parse(await evalLua(script, [CHAT], ["m1", "👍", "owner"]));
+  const join = JSON.parse(await evalLua(script, [CHAT,"policy:fixture"], ["m1", "👍", "owner"]));
   assert.deepEqual(join.reactions, { "👍": ["member", "owner"] }, "existing reactions are preserved");
 
-  const removed = JSON.parse(await evalLua(script, [CHAT], ["m1", "👍", "owner"]));
+  const removed = JSON.parse(await evalLua(script, [CHAT,"policy:fixture"], ["m1", "👍", "owner"]));
   assert.deepEqual(removed.reactions, { "👍": ["member"] });
 });
 
@@ -159,4 +159,26 @@ test("Redis Lua encryption latch atomically blocks plaintext persistence and edi
   assert.equal((await rows(CHAT))[0].text,"hello legacy");
   assert.equal((await rows("outbox:fixture")).length,1);
   assert.equal(await redis(["HGET","unread:fixture","owner--member"]),"1");
+});
+
+
+test("Redis Lua encryption latch blocks legacy delete, reaction and read atomically",{skip:!enabled},async()=>{
+  await redis(["FLUSHDB"]);
+  const remove=lua("src/app/api/message/delete/route.ts","atomicDelete");
+  const react=lua("src/app/api/message/react/route.ts","atomicReact");
+  const read=lua("src/app/api/message/read/route.ts","atomicLegacyRead");
+  const policy="policy:fixture",cleanup="media:cleanup",unread="user:owner:unread";
+  const message=seedMessage("m1",{mediaUrl:"https://bucket.public.blob.vercel-storage.com/a.png"});
+  await redis(["ZADD",CHAT,"1000",message]);
+  await redis(["HSET",unread,"owner--member","2"]);
+  await redis(["SET",policy,"reserved"]);
+  assert.deepEqual(JSON.parse(await evalLua(remove,[CHAT,cleanup,policy],["m1","owner","1000","false"])),{error:"PLAINTEXT_POLICY_BLOCKED"});
+  assert.deepEqual(JSON.parse(await evalLua(react,[CHAT,policy],["m1","👍","owner"])),{error:"PLAINTEXT_POLICY_BLOCKED"});
+  assert.equal(Number(await evalLua(read,[unread,policy],["owner--member"])),0);
+  assert.deepEqual(await rows(CHAT),[JSON.parse(message)]);
+  assert.equal((await rows(cleanup)).length,0);
+  assert.equal(await redis(["HGET",unread,"owner--member"]),"2");
+  await redis(["DEL",policy]);
+  assert.equal(Number(await evalLua(read,[unread,policy],["owner--member"])),1);
+  assert.equal(Number(await redis(["HEXISTS",unread,"owner--member"])),0);
 });

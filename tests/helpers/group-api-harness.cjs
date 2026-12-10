@@ -383,6 +383,11 @@ const db = {
   async exists(key) { const value = readRaw(key); return value === undefined || value === null ? 0 : 1; },
   async eval(script, keys, args) {
     if (scriptRaceHook) scriptRaceHook(script, keys, args);
+    if (script.includes("chatplus-legacy-read-v1")) {
+      if (readRaw(keys[1]) != null) return 0;
+      await db.hdel(keys[0],args[0]);
+      return 1;
+    }
     if (script.includes("chatplus-friendship-accept-v2")) {
       const [actor,peer,generation]=args;
       const a=parse(readRaw(keys[4])),b=parse(readRaw(keys[5]));
@@ -615,6 +620,7 @@ if (script.includes("issue-password-reset-token-v1")) {
     }
 
     if (script.includes("This message was deleted")) {
+      if (readRaw(keys[2]) != null) return JSON.stringify({error:"PLAINTEXT_POLICY_BLOCKED"});
       const rows = zsets.get(keys[0]) || [];
       const index = findMessageRowIndex(rows, args[0]);
       if (index < 0) return JSON.stringify({ error: "Message not found" });
@@ -640,6 +646,7 @@ if (script.includes("issue-password-reset-token-v1")) {
     }
 
     if (script.includes("Message cannot be reacted to")) {
+      if (readRaw(keys[1]) != null) return JSON.stringify({error:"PLAINTEXT_POLICY_BLOCKED"});
       const rows = zsets.get(keys[0]) || [];
       const index = findMessageRowIndex(rows, args[0]);
       if (index < 0) return JSON.stringify({ error: "Message not found" });

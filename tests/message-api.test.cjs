@@ -717,3 +717,45 @@ test("reserved legacy history and search reject even a stale client and never re
   h.setSession("other");
   assert.equal((await status(await history.GET(h.request(undefined,"GET","http://localhost/api/message/history?chatId="+DIRECT)))).status,403);
 });
+
+
+test("reserved direct conversation blocks legacy delete, react, read, typing and edit for either alias",async()=>{
+  h.reset();
+  seedDirectFriendship();
+  h.setDirectMessages([{id:"m1",senderId:"owner",text:"legacy",timestamp:1,mediaUrl:"https://bucket.public.blob.vercel-storage.com/a.png"}]);
+  h.seedHash("user:owner:unread",{[DIRECT]:2});
+  const {conversationPolicyKey}=h.loadRoute("src/lib/e2ee/conversation-policy.ts");
+  h.seedKv(conversationPolicyKey(DIRECT),"reserved");
+  for(const chatId of [DIRECT,"member--owner"]){
+    const base={chatId,messageId:"m1"};
+    for(const [route,payload] of [[remove,base],[react,{...base,emoji:"👍"}],[read,{chatId}],[typing,{chatId,isTyping:true}],[edit,{...base,newText:"changed"}]]){
+      assert.equal((await route.POST(h.request(payload))).status,409);
+    }
+  }
+  assert.equal(h.getDirectMessages()[0].text,"legacy");
+  assert.equal(h.getDirectMessages()[0].isDeleted,undefined);
+  assert.equal(h.getDirectMessages()[0].reactions,undefined);
+  assert.deepEqual(h.getHash("user:owner:unread"),{[DIRECT]:2});
+  assert.equal(h.pusherEvents.length,0);
+  assert.equal(h.blobCalls.length,0);
+});
+
+test("legacy mutation policy latch set during Redis preflight prevents storage and broadcast",async()=>{
+  const {conversationPolicyKey}=h.loadRoute("src/lib/e2ee/conversation-policy.ts");
+  for(const [route,payload,marker] of [
+    [remove,{chatId:DIRECT,messageId:"m1"},"This message was deleted"],
+    [react,{chatId:DIRECT,messageId:"m1",emoji:"👍"},"Message cannot be reacted to"],
+    [read,{chatId:DIRECT},"chatplus-legacy-read-v1"]
+  ]){
+    h.reset();
+    seedDirectFriendship();
+    h.setDirectMessages([{id:"m1",senderId:"owner",text:"legacy",timestamp:1}]);
+    h.seedHash("user:owner:unread",{[DIRECT]:2});
+    h.setScriptRaceHook(script=>{if(script.includes(marker))h.seedKv(conversationPolicyKey(DIRECT),"reserved");});
+    assert.equal((await route.POST(h.request(payload))).status,409);
+    assert.equal(h.getDirectMessages()[0].isDeleted,undefined);
+    assert.equal(h.getDirectMessages()[0].reactions,undefined);
+    assert.deepEqual(h.getHash("user:owner:unread"),{[DIRECT]:2});
+    assert.equal(h.pusherEvents.length,0);
+  }
+});

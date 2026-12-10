@@ -47,7 +47,7 @@ export async function POST(req: Request) {
     try {
         const session = await getServerSession(authOptions)
         const userId = session?.user?.id
-        if (!userId) return new Response("Unauthorized", { status: 401 })
+        if (!userId || session.user.mfaPending) return new Response("Unauthorized", { status: 401 })
 
         const parsed = editValidator.safeParse(await req.json())
         if (!parsed.success) return new Response("Invalid request payload", { status: 422 })
@@ -63,6 +63,7 @@ export async function POST(req: Request) {
             return new Response(result.error, { status })
         }
 
+        if (await db.exists(conversationPolicyKey(chatId))) return new Response(PLAINTEXT_POLICY_ERROR, { status: 409 })
         await Promise.allSettled([
             pusherServer.trigger(
                 toPusherKey(`private-chat:${chatId}`),

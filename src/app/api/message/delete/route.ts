@@ -1,3 +1,4 @@
+import { conversationPolicyKey, PLAINTEXT_POLICY_ERROR } from "@/lib/e2ee/conversation-policy"
 import { authOptions } from "@/lib/auth"
 import { hasCurrentChatAccess } from "@/lib/chat-access"
 import { db } from "@/lib/db"
@@ -29,6 +30,7 @@ function isOwnedVercelBlob(url: string) {
 }
 
 const atomicDelete = `
+if redis.call("EXISTS", KEYS[3]) == 1 then return cjson.encode({error = "PLAINTEXT_POLICY_BLOCKED"}) end
 local rows = redis.call("ZRANGE", KEYS[1], 0, -1)
 for _, raw in ipairs(rows) do
   local ok, message = pcall(cjson.decode, raw)
@@ -82,7 +84,7 @@ export async function POST(req: Request) {
     try {
         const session = await getServerSession(authOptions)
         const userId = session?.user?.id
-        if (!userId) return new Response("Unauthorized", { status: 401 })
+        if (!userId || session.user.mfaPending) return new Response("Unauthorized", { status: 401 })
 
         const parsed = deleteValidator.safeParse(await req.json())
         if (!parsed.success) return new Response("Invalid request payload", { status: 422 })
@@ -90,6 +92,8 @@ export async function POST(req: Request) {
         const canModerateGroupMessages = Boolean(session.user.isSuperAdmin) && chatId.startsWith("group--")
 
         if (!canModerateGroupMessages && !(await hasCurrentChatAccess(db, chatId, userId))) return new Response("Forbidden", { status: 403 })
+
+        if (await db.exists(conversationPolicyKey(chatId))) return new Response(PLAINTEXT_POLICY_ERROR, { status: 409 })
 
         // Preflight ownership; the Lua script repeats the check and enqueues
         // owned Blob URLs atomically with the tombstone before any external call.
@@ -100,9 +104,10 @@ export async function POST(req: Request) {
         }
         if (existing.senderId !== userId && !canModerateGroupMessages) return new Response("Forbidden: You can only delete your own messages", { status: 403 })
 
-        const rawResult = await db.eval(atomicDelete, [`chat:${chatId}:messages`, "media:cleanup"], [messageId, userId, String(Date.now()), String(canModerateGroupMessages)])
+        const rawResult = await db.eval(atomicDelete, [`chat:${chatId}:messages`, "media:cleanup", conversationPolicyKey(chatId)], [messageId, userId, String(Date.now()), String(canModerateGroupMessages)])
         const result = decodeResult(rawResult)
         if (result?.error) {
+            if (result.error === "PLAINTEXT_POLICY_BLOCKED") return new Response(PLAINTEXT_POLICY_ERROR, { status: 409 })
             const status = result.error === "Message not found" ? 404 : result.error === "Forbidden" ? 403 : 400
             return new Response(result.error, { status })
         }
@@ -122,6 +127,7 @@ export async function POST(req: Request) {
             }
         }
 
+        if (await db.exists(conversationPolicyKey(chatId))) return new Response(PLAINTEXT_POLICY_ERROR, { status: 409 })
         await Promise.allSettled([
             pusherServer.trigger(
                 toPusherKey(`private-chat:${chatId}`),

@@ -1,3 +1,4 @@
+import { conversationPolicyKey, PLAINTEXT_POLICY_ERROR } from "@/lib/e2ee/conversation-policy"
 import { authOptions } from "@/lib/auth"
 import { hasCurrentChatAccess } from "@/lib/chat-access"
 import { db } from "@/lib/db"
@@ -16,6 +17,7 @@ const reactValidator = z.object({
 // operation. A concurrent reaction can no longer overwrite another user's
 // update, and the ownership/deleted-message checks cannot be raced.
 const atomicReact = `
+if redis.call("EXISTS", KEYS[2]) == 1 then return cjson.encode({error = "PLAINTEXT_POLICY_BLOCKED"}) end
 local rows = redis.call("ZRANGE", KEYS[1], 0, -1)
 for _, raw in ipairs(rows) do
   local ok, message = pcall(cjson.decode, raw)
@@ -50,7 +52,7 @@ export async function POST(req: Request) {
     try {
         const session = await getServerSession(authOptions)
         const userId = session?.user?.id
-        if (!userId) return new Response("Unauthorized", { status: 401 })
+        if (!userId || session.user.mfaPending) return new Response("Unauthorized", { status: 401 })
 
         const parsed = reactValidator.safeParse(await req.json())
         if (!parsed.success) return new Response("Invalid request payload", { status: 422 })
@@ -58,13 +60,15 @@ export async function POST(req: Request) {
 
         if (!(await hasCurrentChatAccess(db, chatId, userId))) return new Response("Forbidden", { status: 403 })
 
-        const rawResult = await db.eval(atomicReact, [`chat:${chatId}:messages`], [messageId, emoji, userId])
+        const rawResult = await db.eval(atomicReact, [`chat:${chatId}:messages`, conversationPolicyKey(chatId)], [messageId, emoji, userId])
         const result = decodeResult(rawResult)
         if (result?.error) {
+            if (result.error === "PLAINTEXT_POLICY_BLOCKED") return new Response(PLAINTEXT_POLICY_ERROR, { status: 409 })
             const status = result.error === "Message not found" ? 404 : 400
             return new Response(result.error, { status })
         }
 
+        if (await db.exists(conversationPolicyKey(chatId))) return new Response(PLAINTEXT_POLICY_ERROR, { status: 409 })
         await Promise.allSettled([
             pusherServer.trigger(
                 toPusherKey(`private-chat:${chatId}`),

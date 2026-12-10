@@ -1,3 +1,4 @@
+import { conversationPolicyKey, PLAINTEXT_POLICY_ERROR } from "@/lib/e2ee/conversation-policy"
 import { authOptions } from "@/lib/auth"
 import { db } from "@/lib/db"
 import { pusherServer } from "@/lib/pusher"
@@ -14,7 +15,7 @@ export async function POST(req: Request) {
     try {
         const session = await getServerSession(authOptions)
         const userId = session?.user?.id
-        if (!userId) return new Response("Unauthorized", { status: 401 })
+        if (!userId || session.user.mfaPending) return new Response("Unauthorized", { status: 401 })
 
         let body: unknown
         try {
@@ -42,6 +43,7 @@ export async function POST(req: Request) {
             }
         }
 
+        if (await db.exists(conversationPolicyKey(chatId))) return new Response(PLAINTEXT_POLICY_ERROR, { status: 409 })
         await pusherServer.trigger(
             toPusherKey(`private-chat:${chatId}`),
             "user_typing",
