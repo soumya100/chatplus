@@ -13,6 +13,11 @@ on:
         required: false
         default: false
         type: boolean
+      validate_e2ee:
+        description: "Run experimental encrypted-message tests with dedicated accounts and read-only staging Redis audit"
+        required: false
+        default: false
+        type: boolean
       confirm_staging:
         description: "Type staging-only to confirm this is an isolated staging deployment"
         required: true
@@ -140,3 +145,23 @@ jobs:
           test -n "$CHATAPP_PASSKEY_TEST_TOTP_SECRET"
           export NODE_PATH="$(npm root -g)"
           node scripts/staging-passkeys-e2e.cjs
+
+
+      - name: Run dedicated authenticated E2EE message journey
+        if: inputs.validate_e2ee
+        env:
+          CHATAPP_E2EE_CONFIRMATION: dedicated-e2ee-fixtures
+          CHATAPP_E2EE_ALICE_EMAIL: ${{ secrets.CHATAPP_E2EE_ALICE_EMAIL }}
+          CHATAPP_E2EE_ALICE_PASSWORD: ${{ secrets.CHATAPP_E2EE_ALICE_PASSWORD }}
+          CHATAPP_E2EE_BOB_EMAIL: ${{ secrets.CHATAPP_E2EE_BOB_EMAIL }}
+          CHATAPP_E2EE_BOB_PASSWORD: ${{ secrets.CHATAPP_E2EE_BOB_PASSWORD }}
+          CHATAPP_E2EE_OUTSIDER_EMAIL: ${{ secrets.CHATAPP_E2EE_OUTSIDER_EMAIL }}
+          CHATAPP_E2EE_OUTSIDER_PASSWORD: ${{ secrets.CHATAPP_E2EE_OUTSIDER_PASSWORD }}
+          CHATAPP_E2EE_REDIS_REST_URL: ${{ vars.CHATAPP_E2EE_REDIS_REST_URL }}
+          CHATAPP_E2EE_REDIS_PREFIX: ${{ vars.CHATAPP_E2EE_REDIS_PREFIX }}
+          CHATAPP_E2EE_REDIS_READONLY_TOKEN: ${{ secrets.CHATAPP_E2EE_REDIS_READONLY_TOKEN }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF_NAME" = "staging"
+          export NODE_PATH="$(npm root -g)"
+          node scripts/staging-e2ee-messages.cjs

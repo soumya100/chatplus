@@ -858,3 +858,20 @@ test("experimental ciphertext history is opt-in and isolated from legacy chat st
   assert.match(contract,/megolmCiphertextSchema/);
   assert.doesNotMatch(store,/chat:.*:messages|pusher\.trigger/);
 });
+
+
+test("authenticated E2EE validation is explicitly staging-only and checks ciphertext storage and retries",()=>{
+  const workflow=read(".github/workflows/authenticated-staging-validation.yml");
+  const script=read("scripts/staging-e2ee-messages.cjs");
+  assert.match(workflow,/validate_e2ee:/);
+  assert.match(workflow,/if: inputs\.validate_e2ee/);
+  assert.match(workflow,/CHATAPP_E2EE_REDIS_READONLY_TOKEN/);
+  assert.match(script,/validateStagingOrigin\(\)/);
+  assert.match(script,/GITHUB_REF_NAME,"staging"/);
+  assert.match(script,/prefix,"staging:"/);
+  assert.match(script,/route\.abort\("failed"\)/);
+  assert.match(script,/assert\.deepEqual\(retry\.content,first\.content\)/);
+  assert.match(script,/redis\.hget\(/);
+  assert.match(script,/revokeCreated/);
+  assert.doesNotMatch(script,/redis\.(?:set|del|hset|flushdb)\(/);
+});
