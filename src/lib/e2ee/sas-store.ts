@@ -75,6 +75,7 @@ if action=="ack" then
   if not flow or flow.flowId~=flowId then return {-3,"{}"} end
   for _,item in ipairs(flow.events) do
     if item.eventId==eventId and item.senderAccountId==peer and item.recipientAccountId==actor and item.recipientDeviceId==ARGV[4] then
+      if item.superseded then return {-2,"{}"} end
       if not item.acknowledged then
         item.acknowledged=true
         item.record=nil
@@ -103,7 +104,7 @@ end
 if flow.flowId~=flowId then return {-2,"{}"} end
 for _,item in ipairs(flow.events) do
   if item.eventId==eventId and item.senderAccountId==actor then
-    if item.fingerprint~=record.fingerprint then return {-2,"{}"} end
+    if item.superseded or item.fingerprint~=record.fingerprint then return {-2,"{}"} end
     return {1,cjson.encode({state=item.acknowledged and "acknowledged" or "pending",flowId=flowId,eventId=eventId})}
   end
 end
@@ -118,6 +119,7 @@ if kind=="m.key.verification.cancel" then
   -- A cancellation supersedes undelivered handshake/MAC packets. Retain
   -- fingerprints for exact retry, but never deliver those payloads again.
   for _,item in ipairs(flow.events) do
+    if not item.acknowledged then item.superseded=true end
     item.acknowledged=true
     item.record=nil
   end

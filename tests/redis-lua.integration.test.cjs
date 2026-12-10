@@ -1153,7 +1153,11 @@ test("SAS inbox is pair scoped, nonce protected, idempotent and invalidated by f
   assert.equal((await call("send","recreate-invalidated","alice","one","request",flow))[0],-2);
   assert.equal((await call("send","fresh","alice","new","request","flow2"))[1].state,"pending");
   assert.equal((await call("send","early-done","bob","bad","done","flow2"))[0],-2);
+  const fetchedBeforeCancel=(await call("pull","before-cancel","bob","new","request","flow2"))[1];
+  assert.equal(fetchedBeforeCancel.events[0].eventId,"new");
   assert.equal((await call("send","cancel","alice","cancel-id","cancel","flow2"))[1].state,"pending");
+  assert.equal((await call("ack","superseded-ack","bob","new","request","flow2"))[0],-2,"a fetched but cancelled packet must never acknowledge successfully");
+  assert.equal((await call("send","superseded-retry","alice","new","request","flow2"))[0],-2,"discarded payload must not be reported delivered");
   assert.equal((await call("send","late-mac","bob","mac-id","mac","flow2"))[0],-2);
   assert.equal((await call("send","blocked-new","alice","new3","request","flow3"))[0],-2);
   const cancelled=(await call("pull","receive-cancel","bob","new","request","flow2"))[1];

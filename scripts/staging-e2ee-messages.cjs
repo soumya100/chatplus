@@ -56,7 +56,7 @@ async function enroll(account,base,name){
   account.deviceId=own[0].deviceId;
   await click(page,"Publish initial keys");
   await waitText(page,"Initial public keys published. Message encryption remains inactive.");
-  await page.getByText("This browser's public identity",{exact:true}).click();
+  await page.getByLabel("Public identity code",{exact:true}).waitFor({state:"visible",timeout});
   account.publicCode=await page.getByLabel("Public identity code",{exact:true}).inputValue();
   assert.equal(JSON.parse(account.publicCode)[2],account.deviceId);
 }
@@ -77,60 +77,121 @@ async function compare(account,peer){
 // participants. Never print SAS codes or verification packets.
 async function verifySas(alice,bob,base){
   const a=alice.page,b=bob.page;
-  for(const [account,peer] of [[alice,bob],[bob,alice]]){
-    const info=await responseJson(await account.context.request.get(base+"/api/e2ee/devices",{maxRedirects:0}),200,"SAS directory");
-    assert.equal(info.sasEnabled,true,"SAS must be enabled explicitly on isolated staging");
-    assert.equal(info.encryptionActive,false);
-    await selectPeer(account,peer);
-    await click(account.page,"Interactive device verification");
-  }
   const panel=page=>page.getByRole("region",{name:"Experimental native device verification"});
   const button=(page,name)=>panel(page).getByRole("button",{name,exact:true});
-  const status=(page,pattern)=>panel(page).getByText(pattern).waitFor({state:"visible",timeout});
-  async function advance(page,name,next){
+  const status=(page,pattern)=>panel(page).getByText(pattern,{exact:typeof pattern==="string"}).waitFor({state:"visible",timeout});
+  const settled=page=>panel(page).getByText("Processing verification…",{exact:true}).waitFor({state:"hidden",timeout});
+  async function press(page,name){
     await button(page,name).click({timeout});
+    await settled(page);
+  }
+  async function advance(page,name,next){
+    await press(page,name);
     await status(page,next);
   }
-  await status(a,"No active request");
-  await status(b,"No active request");
-  // An independent tab must not gain access to the same live crypto machine.
+  async function openPair(){
+    for(const [account,peer] of [[alice,bob],[bob,alice]]){
+      const info=await responseJson(await account.context.request.get(base+"/api/e2ee/devices",{maxRedirects:0}),200,"SAS directory");
+      assert.equal(info.sasEnabled,true,"SAS must be enabled explicitly on isolated staging");
+      assert.equal(info.encryptionActive,false);
+      await selectPeer(account,peer);
+      await click(account.page,"Interactive device verification");
+      await status(account.page,"No active request");
+      await settled(account.page);
+    }
+  }
+  async function closePair(){
+    for(const page of [a,b]){
+      await button(page,"Close verification").click({timeout});
+      await panel(page).waitFor({state:"hidden",timeout});
+    }
+  }
+  async function compareFlow(){
+    let requestId;
+    const observe=req=>{
+      if(new URL(req.url()).pathname!=="/api/e2ee/sas"||req.method()!=="POST")return;
+      const body=req.postDataJSON();
+      if(body.action==="send"&&body.event?.type==="m.key.verification.request")requestId=body.flowId;
+    };
+    a.on("request",observe);
+    try{
+      await advance(a,"Request verification","Waiting for peer; refresh after their action");
+    }finally{a.off("request",observe);}
+    assert.ok(/^[a-f0-9]{16,128}$/.test(requestId||""),"Expected native transaction ID");
+    await advance(b,"Refresh verification","Incoming verification request");
+    await advance(b,"Accept request","Both devices ready");
+    await advance(b,"Start SAS","Waiting for peer; refresh after their action");
+    await advance(a,"Refresh verification","Accept native SAS exchange");
+    await advance(a,"Accept SAS exchange","Waiting for peer; refresh after their action");
+    await press(b,"Refresh verification");
+    await advance(a,"Refresh verification","Compare the values independently");
+    await advance(b,"Refresh verification","Compare the values independently");
+    const decimals=page=>panel(page).locator("p.font-mono").last().innerText();
+    const left=await decimals(a),right=await decimals(b);
+    assert.ok(/^\d{4} · \d{4} · \d{4}$/.test(left)&&left===right,"Independent native SAS values must agree");
+    assert.equal(await button(a,"Values match").isEnabled(),false,"Explicit comparison required");
+    assert.equal(await button(b,"Values match").isEnabled(),false,"Peer must confirm independently");
+    return requestId;
+  }
+  await openPair();
+  // Actual nonblocking contention attempt, without opening another SDK store.
   const competing=await alice.context.newPage();
   try{
     await competing.goto(base+"/dashboard/security",{waitUntil:"domcontentloaded"});
-    const locked=await competing.evaluate(()=>navigator.locks.query());
-    assert.ok(locked.held.some(lock=>lock.name.startsWith("chatplus-e2ee:")),"Active verification must hold the account lock");
+    const blocked=await competing.evaluate(async()=>{
+      const state=await navigator.locks.query();
+      const lock=state.held.find(item=>item.name.startsWith("chatplus-e2ee:"));
+      if(!lock)return false;
+      return navigator.locks.request(lock.name,{ifAvailable:true},candidate=>candidate===null);
+    });
+    assert.equal(blocked,true,"Concurrent tab cannot acquire the live account lock");
   }finally{await competing.close();}
-  await advance(a,"Request verification","Waiting for peer; refresh after their action");
-  await advance(b,"Refresh verification","Incoming verification request");
-  await advance(b,"Accept request","Both devices ready");
-  await advance(b,"Start SAS","Waiting for peer; refresh after their action");
-  await advance(a,"Refresh verification","Accept native SAS exchange");
-  await advance(a,"Accept SAS exchange","Waiting for peer; refresh after their action");
-  await button(b,"Refresh verification").click({timeout});
-  await button(a,"Refresh verification").click({timeout});
-  await status(a,"Compare the values independently");
-  await button(b,"Refresh verification").click({timeout});
-  await status(b,"Compare the values independently");
-  const decimals=page=>panel(page).locator("p.font-mono").innerText();
-  const left=await decimals(a),right=await decimals(b);
-  assert.ok(/^\d{4} · \d{4} · \d{4}$/.test(left)&&left===right,"Independent native SAS values must agree");
-  assert.equal(await button(a,"Values match").isEnabled(),false,"Explicit comparison required");
+  const negativeFlow=await compareFlow();
+  await advance(a,"Values do not match","Verification cancelled");
+  await advance(b,"Refresh verification","Verification cancelled");
+  for(const page of [a,b]){
+    assert.equal(await button(page,"Values match").count(),0,"Cancelled flow cannot confirm");
+    assert.equal(await panel(page).getByText("Native SDK verification completed",{exact:true}).count(),0);
+  }
+  await closePair();
+  await openPair();
+  const positiveFlow=await compareFlow();
+  assert.notEqual(positiveFlow,negativeFlow,"Fresh verification must not reuse cancelled transaction ID");
   const acknowledge=page=>panel(page).getByLabel("I independently compared these values with the other person.");
   await acknowledge(a).check();
   await advance(a,"Values match","Waiting for the peer to confirm");
-  await button(b,"Refresh verification").click({timeout});
-  await status(b,"Compare the values independently");
+  await advance(b,"Refresh verification","Compare the values independently");
+  assert.equal(await button(b,"Values match").isEnabled(),false);
   await acknowledge(b).check();
-  await button(b,"Values match").click({timeout});
-  await button(a,"Refresh verification").click({timeout});
-  await status(a,"Native SDK verification completed");
-  if(await button(b,"Refresh verification").isVisible())await button(b,"Refresh verification").click({timeout});
+  await press(b,"Values match");
+  await advance(a,"Refresh verification","Native SDK verification completed");
+  if(await button(b,"Refresh verification").isVisible())await press(b,"Refresh verification");
   await status(b,"Native SDK verification completed");
-  for(const page of [a,b]){
-    await button(page,"Close verification").click({timeout});
-    await panel(page).waitFor({state:"hidden",timeout});
-  }
-  console.log("PASS: independent authenticated native SAS UI, explicit mutual confirmation, and account lock.");
+  await closePair();
+  // An aborted read is safe to simulate after terminal drain: it never
+  // mutates the handshake. The controller must close rather than auto-retry.
+  await openPair();
+  let aborted=0;
+  const failPull=async route=>{
+    if(route.request().postDataJSON()?.action==="pull"){
+      aborted++;
+      await route.abort("failed");
+    }else await route.continue();
+  };
+  await a.route("**/api/e2ee/sas",failPull);
+  try{
+    await press(a,"Refresh verification");
+    await panel(a).getByRole("alert").waitFor({state:"visible",timeout});
+    assert.equal(aborted,1,"Interrupted read must not be automatically retried");
+    assert.equal(await button(a,"Request verification").count(),0);
+    assert.equal(await button(a,"Values match").count(),0);
+  }finally{await a.unroute("**/api/e2ee/sas",failPull);}
+  await closePair();
+  // Reload creates a fresh controller rather than restoring ephemeral state.
+  await a.reload({waitUntil:"domcontentloaded"});
+  await openPair();
+  await closePair();
+  console.log("PASS: authenticated native SAS mismatch cancellation, new transaction, independent confirmation, concurrent-tab lock and interrupted read recovery.");
 }
 async function prepare(account){
   await click(account.page,"Prepare peer sessions");

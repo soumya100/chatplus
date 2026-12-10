@@ -1060,3 +1060,16 @@ test("SAS terminal transport retains replay tombstones and does not re-open canc
   assert.match(browser,/transport\("pull",flowId\?\{flowId\}:\{\}\)/);
   assert.match(browser,/page\.events\.length===1&&page\.events\[0\]\.event\.type==="m\.key\.verification\.cancel"/);
 });
+
+
+test("cancelled SAS delivery distinguishes superseded packets from processed acknowledgements",()=>{
+  const store=read("src/lib/e2ee/sas-store.ts");
+  assert.match(store,/if item\.superseded then return \{-2,"\{\}"\} end/);
+  assert.match(store,/if item\.superseded or item\.fingerprint~=record\.fingerprint/);
+  assert.match(store,/if not item\.acknowledged then item\.superseded=true end/);
+  const staging=read("scripts/staging-e2ee-messages.cjs");
+  assert.match(staging,/assert\.notEqual\(positiveFlow,negativeFlow/);
+  assert.match(staging,/advance\(a,"Values do not match","Verification cancelled"\)/);
+  assert.match(staging,/assert\.equal\(aborted,1/);
+  assert.match(staging,/navigator\.locks\.request\(lock\.name,\{ifAvailable:true\}/);
+});
