@@ -97,3 +97,20 @@ test("SAS approval binds the exact displayed comparison, flow and expiry locally
   assert.ok(fullBinding);
   assert.equal(c.matchesSasComparison({...full,emoji:[...emoji].reverse()},fullBinding,now),false);
 });
+
+
+test("SAS observed session identity changes on account switch, re-login and version change",()=>{
+  const identity=c.sasSessionIdentity("alice",2,now);
+  assert.ok(identity);
+  assert.notEqual(c.sasSessionIdentity("bob",2,now),identity);
+  assert.notEqual(c.sasSessionIdentity("alice",3,now),identity);
+  assert.notEqual(c.sasSessionIdentity("alice",2,now+1),identity);
+  for(const args of [["",2,now],["alice",-1,now],["alice",2,0],["alice",2,undefined],["alice",2,now,true],["alice",2,now,"false"]])assert.equal(c.sasSessionIdentity(...args),null);
+});
+test("SAS effective expiry never extends either deadline",()=>{
+  assert.equal(c.sasEffectiveExpiry(now+600000,0),now+600000);
+  assert.equal(c.sasEffectiveExpiry(now+600000,now+1000),now+1000);
+  assert.equal(c.sasEffectiveExpiry(now+1000,now+600000),now+1000);
+  assert.throws(()=>c.sasEffectiveExpiry(now,-1));
+  assert.throws(()=>c.sasEffectiveExpiry(NaN,now));
+});

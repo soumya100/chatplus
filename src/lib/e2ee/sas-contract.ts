@@ -107,3 +107,16 @@ export function matchesSasComparison(value:unknown,binding:string|undefined,now=
   const current=sasComparisonBinding(value,now)
   return current!==null&&typeof binding==="string"&&binding===current
 }
+
+
+// A browser ceremony is tied to one observed fully authenticated sign-in,
+// not merely an account or a revocation version.
+export function sasSessionIdentity(id:unknown,version:unknown,authenticatedAt:unknown,mfaPending:unknown=false):string|null{
+  if(!account.safeParse(id).success||typeof version!=="number"||!Number.isSafeInteger(version)||version<0||
+    typeof authenticatedAt!=="number"||!Number.isSafeInteger(authenticatedAt)||authenticatedAt<=0||mfaPending!==false)return null
+  return canonicalSas(["chatplus-sas-session-v1",id,version,authenticatedAt])
+}
+export function sasEffectiveExpiry(localDeadline:number,serverExpiry:number):number{
+  if(!Number.isSafeInteger(localDeadline)||localDeadline<=0||!Number.isSafeInteger(serverExpiry)||serverExpiry<0)throw Error("Invalid verification deadline.")
+  return serverExpiry===0?localDeadline:Math.min(localDeadline,serverExpiry)
+}

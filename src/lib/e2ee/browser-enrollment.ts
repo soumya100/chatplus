@@ -3,7 +3,7 @@
 import { validateEnrollmentStatement, type EnrollmentPublicIdentity, type EnrollmentChallenge } from "./enrollment-contract"
 import { comparePublicIdentity, publicIdentityCode, comparisonStatus, type IdentityPin } from "./identity-comparison"
 import { distributionStatement, validateDeviceQuery, validatePrekeyClaim, type DistributionProof } from "./distribution-contract"
-import {matchesSasComparison,sasComparisonBinding,extractSasEvent,sasRequestSchema,sasStatement,sasEventIdentity,validateSasPull,reconstructSasSend,sasQueueReceipt,type SasProof,type SasEvent,type QueuedSas} from "./sas-contract"
+import {sasSessionIdentity,sasEffectiveExpiry,matchesSasComparison,sasComparisonBinding,extractSasEvent,sasRequestSchema,sasStatement,sasEventIdentity,validateSasPull,reconstructSasSend,sasQueueReceipt,type SasProof,type SasEvent,type QueuedSas} from "./sas-contract"
 import { consentRequestSchema,consentStatement,consentStatusSchema,type ConsentProof,type ConsentStatus } from "./consent-contract"
 import { experimentalMessageRequestSchema, experimentalMessageStatement, experimentalMessageIdentity, experimentalRoomInput, megolmCiphertextSchema, testMessageContent, validateExperimentalHistory, reconstructExperimentalSend, EXPERIMENTAL_MESSAGE_RETENTION_MS, type ExperimentalMessageProof, type ExperimentalSend, type ExperimentalHistoryEvent } from "./message-contract"
 import { SESSION_CHALLENGE_TYPE,SESSION_RECEIPT_TYPE,SESSION_CHALLENGE_TTL_MS,sessionChallengeMetadata,sessionSecretSchema,sessionEvidenceSchema,sessionCommitmentInput,sameSession,validateSessionChallenge,sessionEvidenceCurrent,type SessionEvidence,type SessionSecret } from "./session-readiness"
@@ -134,7 +134,7 @@ async function writePins(scope: string, deviceId: string, pins: IdentityPin[], p
 // Read only existing browser identities. Never create a new device or send
 // private keys when inspecting/comparing the directory. Require the current
 // browser's actual SDK keys to match its active registry entry.
-async function withRegisteredBrowser<T>(accountId: string, fn: (scope: string, identity: EnrollmentPublicIdentity, devices: RemoteDevice[], machine: import("@matrix-org/matrix-sdk-crypto-wasm").OlmMachine, authVersion: number) => Promise<T>, exclusiveNow=false, signal?:AbortSignal): Promise<T | null> {
+async function withRegisteredBrowser<T>(accountId: string, fn: (scope: string, identity: EnrollmentPublicIdentity, devices: RemoteDevice[], machine: import("@matrix-org/matrix-sdk-crypto-wasm").OlmMachine, authVersion: number, authenticatedAt: number) => Promise<T>, exclusiveNow=false, signal?:AbortSignal): Promise<T | null> {
   const scope = await accountScope(accountId)
   return navigator.locks.request("chatplus-e2ee:" + scope, {ifAvailable:exclusiveNow}, async lock => {
     if(!lock)throw new Error("Another encryption operation or verification is active. Close it and retry.")
@@ -155,7 +155,7 @@ async function withRegisteredBrowser<T>(accountId: string, fn: (scope: string, i
       if (own.ed25519 !== identity.ed25519 || own.curve25519 !== identity.curve25519) throw new Error("Local browser keys do not match the registry. Verification stopped.")
       machine.roomKeyRequestsEnabled = false
       machine.roomKeyForwardingEnabled = false
-      return await fn(scope, identity, devices, machine, directory.authVersion)
+      return await fn(scope, identity, devices, machine, directory.authVersion, directory.authenticatedAt)
     } finally { machine.close() }
   })
 }
@@ -816,11 +816,13 @@ export function openExperimentalSas(accountId:string,target:string,targetId:stri
   if(signal?.aborted)stop()
   signal?.addEventListener("abort",stop,{once:true})
   const deadline=Date.now()+600_000
-  const timer=window.setTimeout(stop,600_000)
+  let timer=window.setTimeout(stop,600_000)
   const bounded=()=>AbortSignal.any([aborter.signal,AbortSignal.timeout(15_000)])
   return new Promise((resolve,reject)=>{
     let opened=false
-    void withRegisteredBrowser(accountId,async(scope,identity,_devices,machine,version)=>{
+    void withRegisteredBrowser(accountId,async(scope,identity,_devices,machine,version,authenticatedAt)=>{
+      const sessionIdentity=sasSessionIdentity(accountId,version,authenticatedAt)
+      if(!sessionIdentity)throw Error("Verification requires a complete authenticated session.")
       const sdk=await import("@matrix-org/matrix-sdk-crypto-wasm")
       aborter.signal.throwIfAborted()
       const initial=await queryPeer(machine,scope,identity,accountId,version,target,bounded())
@@ -832,15 +834,21 @@ export function openExperimentalSas(accountId:string,target:string,targetId:stri
       const lifetime=new Promise<void>(done=>{release=done})
       const close=()=>{closed=true;finishRequested=true;stop();if(!running)release()}
       aborter.signal.addEventListener("abort",close,{once:true})
+      const updateExpiry=(serverExpiry:number)=>{
+        if(expiresAt>0&&expiresAt!==serverExpiry)throw Error("Verification expiry changed.")
+        expiresAt=serverExpiry
+        window.clearTimeout(timer)
+        timer=window.setTimeout(stop,Math.max(0,sasEffectiveExpiry(deadline,expiresAt)-Date.now()))
+      }
       const ensureLive=()=>{
         aborter.signal.throwIfAborted()
-        if(closed||Date.now()>=deadline||(expiresAt>0&&Date.now()>=expiresAt))throw Error("Verification session expired or closed.")
+        if(closed||Date.now()>=sasEffectiveExpiry(deadline,expiresAt))throw Error("Verification session expired or closed.")
       }
       const currentDevice=async()=>{
         ensureLive()
         const account=await request(undefined,bounded())
         ensureLive()
-        if(closed||account.enabled!==true||account.sasEnabled!==true||account.accountId!==accountId||account.authVersion!==version||
+        if(closed||account.enabled!==true||account.sasEnabled!==true||sasSessionIdentity(account.accountId,account.authVersion,account.authenticatedAt)!==sessionIdentity||
           !Array.isArray(account.devices)||!account.devices.some((d:RemoteDevice)=>d.deviceId===identity.deviceId&&d.ed25519===identity.ed25519&&d.curve25519===identity.curve25519&&d.revokedAt===null))throw Error("Verification account or device changed.")
         const directory=await queryPeer(machine,scope,identity,accountId,version,target,bounded())
         ensureLive()
@@ -914,7 +922,7 @@ export function openExperimentalSas(accountId:string,target:string,targetId:stri
             await verifyIncoming(item)
             ensureLive()
             flowId=page.flowId
-            expiresAt=page.expiresAt
+            updateExpiry(page.expiresAt)
             const receipt=sasQueueReceipt.parse(await transport("ack",{flowId,eventId:item.eventId}))
             if(receipt.state!=="acknowledged"||receipt.flowId!==flowId||receipt.eventId!==item.eventId)throw Error("Invalid cancellation acknowledgement.")
             return
@@ -922,7 +930,7 @@ export function openExperimentalSas(accountId:string,target:string,targetId:stri
           if(page.events[0]?.event.type!=="m.key.verification.request")throw Error("Previous verification cannot be resumed. Wait for expiry.")
           flowId=page.flowId
         }
-        expiresAt=page.expiresAt
+        updateExpiry(page.expiresAt)
         for(const item of page.events){
           await verifyIncoming(item)
           ensureLive()
@@ -936,7 +944,7 @@ export function openExperimentalSas(accountId:string,target:string,targetId:stri
       }
       function view():SasView{
         const request=req(),session=sas()
-        const base={flowId,expiresAt,emoji:[] as SasView["emoji"],decimals:[] as number[]}
+        const base={flowId,expiresAt:sasEffectiveExpiry(deadline,expiresAt),emoji:[] as SasView["emoji"],decimals:[] as number[]}
         if(!flowId)return {...base,phase:"idle"}
         if(!request||request.timedOut()||request.isCancelled()||session?.isCancelled())return {...base,phase:"cancelled"}
         if(request.isDone()&&session?.isDone())return {...base,phase:"done"}

@@ -3,6 +3,8 @@
 import { useCallback, useEffect, useState } from "react"
 import { ShieldCheck, Smartphone, Loader2, RefreshCw } from "lucide-react"
 import { QRCodeSVG } from "qrcode.react"
+import { useSession } from "next-auth/react"
+import { sasSessionIdentity } from "@/lib/e2ee/sas-contract"
 import ExperimentalSasDialog from "./ExperimentalSasDialog"
 import { enrollCurrentBrowser, inspectBrowserIdentity, saveIdentityComparison, forgetIdentityComparison, publishBrowserInitialKeys, replenishBrowserKeys, inspectPeerDevices, comparePeerDevice, preparePeerSessions, sendDeviceProbe, receiveDeviceProbes, shareExperimentalRoomKey, sendExperimentalMessage, readExperimentalMessages, experimentalConsent, challengeExperimentalSession, inspectExperimentalSessionReadiness, type TestMessageView, type PeerDevice } from "@/lib/e2ee/browser-enrollment"
 import type { ConsentStatus } from "@/lib/e2ee/consent-contract"
@@ -12,6 +14,14 @@ import type { EnrollmentPublicIdentity } from "@/lib/e2ee/enrollment-contract"
 type RegisteredDevice = { deviceId: string; name: string; createdAt: number; revokedAt: number | null; trust: "unverified" }
 
 export default function EncryptionDeviceSettings() {
+  const {data:session,status}=useSession()
+  const user=session?.user
+  const identity=status==="authenticated"&&user?sasSessionIdentity(user.id,user.authVersion,user.authenticatedAt,user.mfaPending??false):null
+  if(!identity)return <p className="text-sm text-slate-500" role="status">Sign in to manage experimental encryption devices.</p>
+  return <SessionEncryptionDeviceSettings key={identity} sessionIdentity={identity}/>
+}
+
+function SessionEncryptionDeviceSettings({sessionIdentity}:{sessionIdentity:string}) {
   const [enabled, setEnabled] = useState(false)
   const [distributionEnabled, setDistributionEnabled] = useState(false)
   const [deviceEventsEnabled, setDeviceEventsEnabled] = useState(false)
@@ -49,6 +59,7 @@ export default function EncryptionDeviceSettings() {
     const response = await fetch("/api/e2ee/devices", { cache: "no-store" })
     const data = await response.json()
     if (!response.ok) throw new Error(data.message || "Unable to load encryption devices.")
+    if(data.enabled===true&&sasSessionIdentity(data.accountId,data.authVersion,data.authenticatedAt)!==sessionIdentity)throw new Error("Encryption session changed. Sign in again.")
     setEnabled(data.enabled === true)
     setDistributionEnabled(data.keyDistributionEnabled === true)
     setDeviceEventsEnabled(data.deviceEventsEnabled === true)
@@ -87,7 +98,7 @@ export default function EncryptionDeviceSettings() {
         setError(cause instanceof Error ? cause.message : "Local identity inspection failed.")
       }
     }
-  }, [])
+  }, [sessionIdentity])
   useEffect(() => {
     void load().catch(() => { setError("Unable to load encryption devices."); setLoaded(true) })
   }, [load])

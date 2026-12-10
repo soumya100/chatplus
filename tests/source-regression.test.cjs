@@ -1092,3 +1092,18 @@ test("staging SAS loss test commits before aborting and never replays the native
   assert.match(script,/assert\.equal\(attempts,1,"Ambiguous committed verification request must not be replayed"\)/);
   assert.match(script,/advance\(b,"Cancel verification","Verification cancelled"\)/);
 });
+
+
+test("SAS settings and controller are scoped to an observed complete authentication session",()=>{
+  const ui=read("src/components/security/EncryptionDeviceSettings.tsx");
+  const browser=read("src/lib/e2ee/browser-enrollment.ts");
+  const route=read("src/app/api/e2ee/devices/route.ts");
+  assert.match(ui,/useSession\(\)/);
+  assert.match(ui,/SessionEncryptionDeviceSettings key=\{identity\}/);
+  assert.match(ui,/sasSessionIdentity\(data\.accountId,data\.authVersion,data\.authenticatedAt\)!==sessionIdentity/);
+  assert.match(route,/authenticatedAt: session\.user\.authenticatedAt/);
+  assert.match(browser,/sasSessionIdentity\(account\.accountId,account\.authVersion,account\.authenticatedAt\)!==sessionIdentity/);
+  assert.match(browser,/if\(expiresAt>0&&expiresAt!==serverExpiry\)throw/);
+  assert.match(browser,/window\.setTimeout\(stop,Math\.max\(0,sasEffectiveExpiry\(deadline,expiresAt\)-Date\.now\(\)\)\)/);
+  assert.match(read("src/components/security/ExperimentalSasDialog.tsx"),/controller\.current=null\s+session\?\.close\(\)\s+setComparedBinding\(null\)/);
+});

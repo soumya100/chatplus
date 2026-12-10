@@ -51,12 +51,20 @@ export default function ExperimentalSasDialog({accountId,peer,deviceId,onClose}:
   const expiresAt=view?.expiresAt??0
   const expired=expiresAt>0&&expiresAt<=now
   const active=Boolean(view&&!expired&&!error&&!["done","cancelled"].includes(view.phase))
+  useEffect(()=>{
+    if(!expired||view?.phase==="done"||view?.phase==="cancelled")return
+    const session=controller.current
+    controller.current=null
+    session?.close()
+    setComparedBinding(null)
+    setBusy(false)
+  },[expired,view?.phase])
   const control="min-h-[44px] rounded-lg border px-3 py-2 text-sm font-semibold disabled:opacity-50"
   return <section aria-label="Experimental native device verification" className="space-y-3 rounded-xl border border-indigo-200 bg-white p-4 dark:border-indigo-900 dark:bg-zinc-900">
     <div className="flex flex-wrap items-start justify-between gap-2"><div><h3 className="text-sm font-semibold">Verify peer device (experimental)</h3><p className="break-all font-mono text-xs">{deviceId}</p></div><button type="button" className={control} onClick={()=>{controller.current?.close();controller.current=null;onClose()}}>Close verification</button></div>
     <p className="text-xs text-slate-500 dark:text-zinc-400">Use an independent trusted channel to compare the symbols on both devices. This tests native SDK verification only; it does not replace manual comparison or activate chat encryption. Leaving or reloading ends the local ceremony.</p>
     {error&&<p role="alert" className="text-sm text-rose-600 dark:text-rose-300">{error}</p>}
-    {expired&&<p role="alert" className="text-sm">Verification expired. Close and start a fresh session.</p>}
+    {expired&&view?.phase!=="done"&&view?.phase!=="cancelled"&&<p role="alert" className="text-sm">Verification expired. Close and start a fresh session.</p>}
     {busy&&<p role="status" className="text-xs">Processing verification…</p>}
     {view&&<p role="status" className="text-sm font-medium">{({idle:"No active request",waiting:"Waiting for peer; refresh after their action", "accept-request":"Incoming verification request",start:"Both devices ready", "accept-sas":"Accept native SAS exchange",compare:"Compare the values independently",confirmed:"Waiting for the peer to confirm",done:"Native SDK verification completed",cancelled:"Verification cancelled"})[view.phase]}</p>}
     {active&&expiresAt>0&&<p className="text-xs">Expires in {Math.max(0,Math.ceil((expiresAt-now)/1000))} seconds</p>}

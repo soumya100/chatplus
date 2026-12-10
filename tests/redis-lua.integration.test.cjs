@@ -1181,6 +1181,23 @@ test("SAS inbox is pair scoped, nonce protected, idempotent and invalidated by f
   assert.equal((await call("send","reopen-old","alice","new","request","flow2"))[0],-2);
   assert.equal((await call("send","after-complete","bob","new4","request","flow4"))[1].state,"pending");
   assert.equal((await call("pull","expired","bob","new","request","flow4",now+600001))[1].active,false);
+  assert.equal((await call("send","new-auth-flow","alice","new5","request","flow5"))[1].state,"pending");
+  await redis(["SET","user:bob",JSON.stringify({id:"bob",auth:{sessionVersion:4}})]);
+  assert.equal((await call("pull","old-auth-bob","bob","new","request","flow5"))[0],0);
+  assert.equal((await call("pull","peer-auth-changed","alice","new","request","flow5"))[1].active,false);
+  assert.equal((await call("send","old-auth-flow-replay","alice","new5","request","flow5"))[0],-2);
+  await redis(["SET","user:bob",JSON.stringify({id:"bob",auth:{sessionVersion:3}})]);
+  assert.equal((await call("send","real-expiry-flow","alice","new6","request","flow6"))[1].state,"pending");
+  const flowTtl=Number(await redis(["PTTL","sas:fixture"]));
+  const tombstoneTtl=Number(await redis(["PTTL","sas:used:flow6"]));
+  assert.ok(flowTtl>0&&flowTtl<=600000);
+  assert.ok(tombstoneTtl>flowTtl&&tombstoneTtl<=1200000);
+  // Accelerate actual Redis expiration without changing application code.
+  await redis(["PEXPIRE","sas:fixture","1"]);
+  for(let i=0;i<50&&Number(await redis(["EXISTS","sas:fixture"]))===1;i++)await new Promise(resolve=>setTimeout(resolve,10));
+  assert.equal(Number(await redis(["EXISTS","sas:fixture"])),0);
+  assert.equal((await call("pull","actual-expiry","bob","new","request","flow6"))[1].active,false);
+  assert.equal((await call("send","actual-expiry-replay","alice","new6","request","flow6"))[0],-2);
   await redis(["SREM","friends:alice","bob"]);
   assert.equal((await call("pull","removed"))[0],0);
 });
