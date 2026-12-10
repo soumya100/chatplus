@@ -453,3 +453,21 @@ test("users search: exact email bypasses oversized directory and stale or suspen
   assert.equal(ranked[0].id,"target");
   assert.ok(!ranked.some(user=>user.id==="suspended"));
 });
+
+
+test("experimental ciphertext wakeup channel is exact-account scoped, flag gated and MFA protected",async()=>{
+  const flags={E2EE_DEVICE_REGISTRY_ENABLED:"true",E2EE_KEY_DISTRIBUTION_ENABLED:"true",E2EE_DEVICE_EVENTS_ENABLED:"true",E2EE_EXPERIMENTAL_MESSAGES_ENABLED:"true",NEXTAUTH_URL:"https://fixture.example"};
+  const old=Object.fromEntries(Object.keys(flags).map(k=>[k,process.env[k]]));
+  try{
+    Object.assign(process.env,flags);
+    h.reset();
+    const channel=channel_name=>pusherCall({socket_id:"s1",channel_name});
+    assert.equal((await channel("private-e2ee-wakeup__owner")).status,200);
+    for(const name of ["private-e2ee-wakeup__member","private-e2ee-wakeup__owner__extra","private-e2ee-wakeup__owner-other"])assert.equal((await channel(name)).status,403);
+    h.setSession("owner","Owner",{mfaPending:true});
+    assert.equal((await channel("private-e2ee-wakeup__owner")).status,401);
+    h.setSession("owner");
+    process.env.E2EE_EXPERIMENTAL_MESSAGES_ENABLED="false";
+    assert.equal((await channel("private-e2ee-wakeup__owner")).status,403);
+  }finally{for(const [k,v] of Object.entries(old)){if(v===undefined)delete process.env[k];else process.env[k]=v;}}
+});

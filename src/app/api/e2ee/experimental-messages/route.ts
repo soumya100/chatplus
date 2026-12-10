@@ -4,6 +4,8 @@ import { rateLimit } from "@/lib/ratelimit"
 import { deviceRegistryOrigin } from "@/lib/e2ee/device-policy"
 import { experimentalMessageRequestSchema } from "@/lib/e2ee/message-contract"
 import { processExperimentalMessage } from "@/lib/e2ee/message-store"
+import { pusherServer } from "@/lib/pusher"
+import { e2eeWakeupChannel, E2EE_WAKEUP_EVENT, experimentalSendReceiptSchema } from "@/lib/e2ee/wakeup-contract"
 
 export const runtime="nodejs"
 export const dynamic="force-dynamic"
@@ -43,6 +45,19 @@ export async function POST(req:Request){
     if(result.status===-3) return json({message:"Recipient device set changed. Prepare and rotate the session."},409)
     if(result.status===-4) return json({message:"Experimental history limit reached."},429)
     if(result.status!==1) return json({message:"Encrypted message request denied."},403)
-    return json(result.body,body.action==="send"?202:200)
+    if(body.action==="send"){
+      const receipt=experimentalSendReceiptSchema.parse(result.body)
+      if(receipt.eventId!==body.eventId)throw Error("Unexpected encrypted send receipt.")
+      if(!receipt.duplicate){
+        // Only a wakeup, after durable ciphertext commit. No sender, room,
+        // event ID, sequence, ciphertext, keys or message text leaves here.
+        try{await pusherServer.trigger(e2eeWakeupChannel(body.peerAccountId),E2EE_WAKEUP_EVENT,{version:1})}catch{
+          // Polling recovers missed hints; never turn a committed send into a
+          // failure or log provider errors that could contain routing data.
+        }
+      }
+      return json(receipt,202)
+    }
+    return json(result.body,200)
   }catch{return json({message:"Experimental encrypted messaging unavailable."},503)}
 }

@@ -601,15 +601,17 @@ type PendingTestMessage=Pick<ExperimentalSend,"eventId"|"createdAt"|"recipients"
 type TestSessionMarker={sessionId:string;recipients:ReturnType<typeof recipientSnapshot>;expiresAt:number}
 export type TestMessageView={id:string;sequence:number;createdAt:number;outgoing:boolean;body:string|null;status:"decrypted"|"unavailable"}
 
-async function experimentalMessageRequest(machine:Machine,scope:string,actor:string,version:number,identity:EnrollmentPublicIdentity,target:string,roomId:string,action:"send"|"history",fields:Partial<PendingTestMessage>&{after?:number}){
+async function experimentalMessageRequest(machine:Machine,scope:string,actor:string,version:number,identity:EnrollmentPublicIdentity,target:string,roomId:string,action:"send"|"history",fields:Partial<PendingTestMessage>&{after?:number},signal?:AbortSignal){
+  signal?.throwIfAborted()
   if(!Number.isSafeInteger(version)||version<0) throw new Error("Invalid device session.")
   const sdk=await import("@matrix-org/matrix-sdk-crypto-wasm")
   const proof:ExperimentalMessageProof={action,deviceId:identity.deviceId,peerAccountId:target,roomId,timestamp:Date.now(),nonce:hex(crypto.getRandomValues(new Uint8Array(32))),...fields}
   const signature=(await machine.sign(experimentalMessageStatement(location.origin,actor,version,proof))).getSignature(new sdk.UserId("@u_"+scope+":chatplus.invalid"),new sdk.DeviceKeyId("ed25519:"+identity.deviceId))
   if(!signature) throw new Error("Unable to sign experimental message request.")
   const signed=experimentalMessageRequestSchema.parse({...proof,signature:signature.toBase64()})
-  const response=await fetch("/api/e2ee/experimental-messages",{method:"POST",credentials:"same-origin",cache:"no-store",headers:{"Content-Type":"application/json"},body:JSON.stringify(signed)})
+  const response=await fetch("/api/e2ee/experimental-messages",{method:"POST",credentials:"same-origin",cache:"no-store",headers:{"Content-Type":"application/json"},body:JSON.stringify(signed),signal})
   const reply=await response.json()
+  signal?.throwIfAborted()
   if(!response.ok) throw new Error(reply.message||"Experimental ciphertext request failed.")
   return reply
 }
@@ -660,19 +662,20 @@ async function verifyHistorySignature(event:ExperimentalHistoryEvent,signingKey:
 
 // Fetch a bounded history afresh. Decrypted text is returned only to the
 // visible React state, never persisted, sent to telemetry or server search.
-export async function readExperimentalMessages(accountId:string,target:string):Promise<TestMessageView[]>{
+export async function readExperimentalMessages(accountId:string,target:string,signal?:AbortSignal):Promise<TestMessageView[]>{
   const result=await withRegisteredBrowser(accountId,async(scope,identity,_devices,machine,version)=>{
     const sdk=await import("@matrix-org/matrix-sdk-crypto-wasm")
-    const directory=await queryPeer(machine,scope,identity,accountId,version,target)
+    const directory=await queryPeer(machine,scope,identity,accountId,version,target,signal)
     const roomId=await experimentalRoomId(accountId,target)
     const ownUser="@u_"+scope+":chatplus.invalid"
     const views:TestMessageView[]=[]
     const seen=new Set<string>()
     let after=0
     for(let i=0;i<4;i++){
-      const raw=await experimentalMessageRequest(machine,scope,accountId,version,identity,target,roomId,"history",{after})
+      const raw=await experimentalMessageRequest(machine,scope,accountId,version,identity,target,roomId,"history",{after},signal)
       const page=validateExperimentalHistory(raw,roomId,accountId,target,identity,after)
       for(const event of page.events){
+        signal?.throwIfAborted()
         const outgoing=event.senderAccountId===accountId
         const sender=outgoing?identity:directory.devices.find(d=>d.deviceId===event.senderDeviceId&&d.comparison==="matched")
         const view:TestMessageView={id:JSON.stringify([event.senderAccountId,event.senderDeviceId,event.eventId]),sequence:event.sequence,createdAt:event.createdAt,outgoing,body:null,status:"unavailable"}
@@ -694,13 +697,15 @@ export async function readExperimentalMessages(accountId:string,target:string):P
           view.body=content.body
           view.status="decrypted"
         }catch{ /* Never show unauthenticated or undecryptable plaintext. */ }
+        signal?.throwIfAborted()
         views.push(view)
       }
       after=page.nextAfter
       if(!page.hasMore) return views
     }
     throw new Error("Experimental history changed during retrieval. Refresh to retry.")
-  })
+  },Boolean(signal),signal)
+  signal?.throwIfAborted()
   if(result===null) throw new Error("Register this browser first.")
   return result
 }

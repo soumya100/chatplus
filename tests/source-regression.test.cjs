@@ -966,7 +966,7 @@ test("direct chat security mode gates legacy mounting, offline replay and upload
   assert.equal((input.match(/if \(beforePlaintextSend\) await beforePlaintextSend\(\)/g)||[]).length,3);
   assert.match(experimental,/sendExperimentalMessage/);
   assert.match(experimental,/readExperimentalMessages/);
-  assert.doesNotMatch(experimental,/api\/message\/send|uploadMedia|enqueueOfflineMessage|pusherClient/);
+  assert.doesNotMatch(experimental,/api\/message\/send|uploadMedia|enqueueOfflineMessage|pusherClient\.trigger/);
 });
 
 
@@ -1121,4 +1121,19 @@ test("direct chat-list notifications are metadata-only and fail closed on policy
   assert.match(list,/senderImg=\{isGroup \? message\.senderImg : ''\}/);
   assert.match(list,/await axios\.post\('\/api\/message\/read'[\s\S]*?setUnreadCounts/);
   assert.match(toast,/requireLegacyMode\(await fetchChatEncryptionStatus\(resolvedChatId/);
+});
+
+
+test("experimental ciphertext delivery uses only an account-scoped wakeup and bounded foreground refresh",()=>{
+  const route=read("src/app/api/e2ee/experimental-messages/route.ts");
+  const ui=read("src/components/Chat/ExperimentalConversation.tsx");
+  const auth=read("src/app/api/pusher/auth/route.ts");
+  assert.match(route,/if\(!receipt\.duplicate\)/);
+  assert.match(route,/pusherServer\.trigger\(e2eeWakeupChannel\(body\.peerAccountId\),E2EE_WAKEUP_EVENT,\{version:1\}\)/);
+  assert.match(auth,/isOwnE2eeWakeupChannel\(channelName, session\.user\.id\)/);
+  assert.match(ui,/e2eeWakeupSchema\.safeParse\(raw\)\.success/);
+  assert.match(ui,/window\.setInterval\(schedule,30000\)/);
+  assert.match(ui,/owner\.abort\(\)/);
+  assert.match(ui,/inFlight\.current/);
+  assert.match(ui,/ActiveExperimentalConversation key=\{JSON\.stringify\(\[identity,props\.peerId\]\)\}/);
 });

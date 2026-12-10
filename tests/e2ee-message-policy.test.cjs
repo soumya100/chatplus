@@ -50,3 +50,54 @@ test("history validation scopes events to the exact recipient and enforces monot
   assert.equal(c.testMessageContent.safeParse({msgtype:"m.text",body:"test",chatplus_event_id:event.eventId}).success,true);
   assert.equal(c.testMessageContent.safeParse({msgtype:"m.text",body:"test",chatplus_event_id:event.eventId,extra:"unexpected"}).success,false);
 });
+
+
+test("ciphertext wakeup event has a fixed content-free schema and exact account channel",()=>{
+  const w=load("src/lib/e2ee/wakeup-contract.ts");
+  assert.equal(w.e2eeWakeupChannel("alice"),"private-e2ee-wakeup__alice");
+  assert.equal(w.isOwnE2eeWakeupChannel("private-e2ee-wakeup__alice","alice"),true);
+  assert.equal(w.isOwnE2eeWakeupChannel("private-e2ee-wakeup__alice__bob","alice"),false);
+  assert.equal(w.isOwnE2eeWakeupChannel("private-e2ee-wakeup__alice__bob","alice__bob"),true);
+  assert.throws(()=>w.e2eeWakeupChannel("alice:other"));
+  assert.equal(w.e2eeWakeupSchema.safeParse({version:1}).success,true);
+  for(const field of ["text","ciphertext","roomId","eventId","senderId","sequence","mediaUrl"])assert.equal(w.e2eeWakeupSchema.safeParse({version:1,[field]:"forbidden"}).success,false);
+});
+
+test("experimental message route publishes only after new durable send and never fails accepted send on provider failure",async()=>{
+  const w=load("src/lib/e2ee/wakeup-contract.ts");
+  const now=Date.now(),key=Buffer.alloc(32,1).toString("base64").replace(/=+$/,"");
+  const eventId="a".repeat(32);
+  const request={action:"send",deviceId:"alice-device",peerAccountId:"bob",roomId:p.experimentalRoomFor("https://fixture.example","alice","bob"),timestamp:now,nonce:"b".repeat(64),signature:Buffer.alloc(64,2).toString("base64").replace(/=+$/,""),eventId,createdAt:now,recipients:[{deviceId:"bob-device",ed25519:key,curve25519:key}],content:{algorithm:"m.megolm.v1.aes-sha2",ciphertext:"Y2lwaGVydGV4dA",device_id:"alice-device",sender_key:key,session_id:key}};
+  let status=1,duplicate=false,failure=false,commits=0;
+  const triggers=[];
+  const flags=["E2EE_KEY_DISTRIBUTION_ENABLED","E2EE_DEVICE_EVENTS_ENABLED","E2EE_EXPERIMENTAL_MESSAGES_ENABLED"];
+  const old=Object.fromEntries(flags.map(k=>[k,process.env[k]]));
+  try{
+    for(const k of flags)process.env[k]="true";
+    const route=load("src/app/api/e2ee/experimental-messages/route.ts",{
+      "next-auth":{getServerSession:async()=>({user:{id:"alice",authVersion:2}})},
+      "@/lib/auth":{authOptions:{}},
+      "@/lib/ratelimit":{rateLimit:async()=>({success:true})},
+      "@/lib/e2ee/device-policy":{deviceRegistryOrigin:()=>"https://fixture.example"},
+      "@/lib/e2ee/message-contract":c,
+      "@/lib/e2ee/message-store":{processExperimentalMessage:async(_a,_v,_o,body)=>{commits++;return {status,body:body.action==="send"?{eventId,sequence:1,duplicate}:{events:[],nextAfter:0,hasMore:false}}}},
+      "@/lib/e2ee/wakeup-contract":w,
+      "@/lib/pusher":{pusherServer:{trigger:async(...args)=>{assert.ok(commits>0);triggers.push(args);if(failure)throw Error("provider offline")}}},
+    });
+    const post=body=>route.POST(new Request("https://fixture.example/api/e2ee/experimental-messages",{method:"POST",headers:{"Content-Type":"application/json",origin:"https://fixture.example"},body:JSON.stringify(body)}));
+    assert.equal((await post(request)).status,202);
+    assert.deepEqual(triggers,[["private-e2ee-wakeup__bob","experimental_ciphertext_pending",{version:1}]]);
+    duplicate=true;
+    assert.equal((await post(request)).status,202);
+    assert.equal(triggers.length,1);
+    duplicate=false;status=0;
+    assert.equal((await post(request)).status,403);
+    assert.equal(triggers.length,1);
+    status=1;failure=true;
+    assert.equal((await post(request)).status,202);
+    assert.equal(triggers.length,2);
+    const {eventId:ignored,createdAt,recipients,content,...proof}=request;
+    assert.equal((await post({...proof,action:"history",after:0})).status,200);
+    assert.equal(triggers.length,2);
+  }finally{for(const [k,v] of Object.entries(old)){if(v===undefined)delete process.env[k];else process.env[k]=v;}}
+});
