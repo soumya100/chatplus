@@ -216,8 +216,11 @@ test("pusher auth: group chat channels require membership", async () => {
   assert.equal((await status(await pusherCall({ socket_id: "s1", channel_name: "private-chat__group--does-not-exist" }))).status, 403);
 });
 
-test("pusher auth: direct chat channels require participation and well-formed ids", async () => {
+test("pusher auth: direct chat channels require current friendship, participation and well-formed ids", async () => {
   h.reset();
+  assert.equal((await status(await pusherCall({ socket_id: "s1", channel_name: "private-chat__owner--member" }))).status, 403, "no current friendship");
+  h.seedSet("user:owner:friends", ["member"]);
+  h.seedSet("user:member:friends", ["owner"]);
   assert.equal((await status(await pusherCall({ socket_id: "s1", channel_name: "private-chat__owner--member" }))).status, 200);
   assert.equal((await status(await pusherCall({ socket_id: "s1", channel_name: "private-chat__member--admin" }))).status, 403, "not a participant");
   assert.equal((await status(await pusherCall({ socket_id: "s1", channel_name: "private-chat__owner--admin--extra" }))).status, 403, "malformed chat id");
@@ -227,6 +230,8 @@ test("pusher auth: presence channels carry safe user metadata", async () => {
   h.reset();
   h.setSession("owner", "Owner", { image: "/owner.png" });
   h.seedSet("group:g1:members", ["owner", "member"]);
+  h.seedSet("user:owner:friends", ["member"]);
+  h.seedSet("user:member:friends", ["owner"]);
   assert.equal((await status(await pusherCall({ socket_id: "s1", channel_name: "presence-chat__group--g1" }))).status, 200);
   const groupPresence = h.pusherAuthCalls[h.pusherAuthCalls.length - 1];
   assert.equal(groupPresence.presenceData.user_id, "owner");
@@ -235,6 +240,39 @@ test("pusher auth: presence channels carry safe user metadata", async () => {
   const directPresence = h.pusherAuthCalls[h.pusherAuthCalls.length - 1];
   assert.equal(directPresence.presenceData.user_info.image, "/owner.png");
   assert.equal((await status(await pusherCall({ socket_id: "s1", channel_name: "presence-online-users" }))).status, 200, "global presence is open to authenticated users");
+});
+
+test("pusher auth: reserved direct chats reject both channel types and both chat aliases", async () => {
+  h.reset();
+  h.seedSet("user:owner:friends", ["member"]);
+  h.seedSet("user:member:friends", ["owner"]);
+  const { conversationPolicyKey } = h.loadRoute("src/lib/e2ee/conversation-policy.ts");
+  const channel = name => pusherCall({ socket_id: "s1", channel_name: name });
+  assert.equal((await status(await channel("private-chat__owner--member"))).status, 200);
+  assert.equal((await status(await channel("presence-chat__member--owner"))).status, 200);
+  const before = h.pusherAuthCalls.length;
+  h.seedKv(conversationPolicyKey("owner--member"), "reserved");
+  for (const prefix of ["private-chat__", "presence-chat__"]) {
+    for (const chatId of ["owner--member", "member--owner"]) {
+      assert.equal((await status(await channel(prefix + chatId))).status, 403);
+    }
+  }
+  assert.equal(h.pusherAuthCalls.length, before, "denied requests must not reach Pusher authorization");
+});
+
+test("pusher auth: removed friends and incomplete MFA sessions cannot subscribe", async () => {
+  h.reset();
+  h.seedSet("user:owner:friends", ["member"]);
+  h.seedSet("user:member:friends", ["owner"]);
+  const channel = name => pusherCall({ socket_id: "s1", channel_name: name });
+  assert.equal((await status(await channel("private-chat__owner--member"))).status, 200);
+  h.seedSet("user:owner:friends", []);
+  assert.equal((await status(await channel("private-chat__owner--member"))).status, 403);
+  assert.equal((await status(await channel("presence-chat__owner--member"))).status, 403);
+  h.seedSet("user:owner:friends", ["member"]);
+  h.setSession("owner", "Owner", { mfaPending: true });
+  assert.equal((await status(await channel("private-chat__owner--member"))).status, 401);
+  assert.equal((await status(await channel("private-user__owner"))).status, 401);
 });
 
 test("pusher auth: form-encoded client requests are supported", async () => {
