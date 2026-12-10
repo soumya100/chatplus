@@ -255,3 +255,41 @@ test("legacy maintenance excludes encrypted namespaces including encoded aliases
   assert.deepEqual(h.blobCalls,[]);
   assert.equal(h.getZset("media:cleanup").length,0);
 });
+
+
+test("shared tracked attachments survive deletion until the final reference is removed",async()=>{
+  h.reset();
+  h.seedSet("user:owner:friends",["member"]);
+  h.seedSet("user:member:friends",["owner"]);
+  const remove=h.loadRoute("src/app/api/message/delete/route.ts");
+  const {legacyMediaStateKey}=h.loadRoute("src/lib/legacy-media-state.ts");
+  const url="https://bucket.public.blob.vercel-storage.com/shared.png";
+  const add=()=>send.POST(h.request({chatId:"owner--member",text:"",mediaUrl:url,mediaType:"image"}));
+  const a=await add(),b=await add();
+  assert.equal(a.status,200);assert.equal(b.status,200);
+  const first=await a.json(),second=await b.json();
+  const refs=legacyMediaStateKey(url)+":refs";
+  assert.equal(h.getSetMembers(refs).length,2);
+  assert.equal((await remove.POST(h.request({chatId:"owner--member",messageId:first.id}))).status,200);
+  assert.deepEqual(h.blobCalls,[]);
+  assert.equal(h.getSetMembers(refs).length,1);
+  assert.equal((await remove.POST(h.request({chatId:"owner--member",messageId:second.id}))).status,200);
+  assert.equal(h.getSetMembers(refs).length,0);
+  assert.deepEqual(h.blobCalls,[url]);
+  assert.equal((await add()).status,409,"cleanup claim must reject a later attachment");
+});
+
+test("deferred media deletion claim serializes with a new attachment",async()=>{
+  h.reset();
+  h.seedSet("user:owner:friends",["member"]);
+  const url="https://bucket.public.blob.vercel-storage.com/cleanup-race.png";
+  const job=JSON.stringify({url,queuedAt:Date.now()-1});
+  await h.db.zadd("media:cleanup",{score:Date.now()-1,member:job});
+  h.setBlobFailure(true);
+  const run=()=>cleanup.GET(new Request("http://localhost/api/maintenance/media-cleanup",{headers:{authorization:"Bearer test-cron-secret"}}));
+  assert.equal((await responseData(await run())).data.failed,1);
+  assert.equal((await send.POST(h.request({chatId:"owner--member",text:"",mediaUrl:url,mediaType:"image"}))).status,409);
+  h.setBlobFailure(false);
+  assert.equal((await responseData(await run())).data.deleted,1);
+  assert.equal((await responseData(await run())).data.deleted,0);
+});

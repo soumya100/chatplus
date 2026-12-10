@@ -1,6 +1,6 @@
 import { db } from "@/lib/db"
 import { conversationPolicyKey } from "@/lib/e2ee/conversation-policy"
-import { isLegacyBlobUrl, legacyChatIdFromMessageKey } from "@/lib/legacy-media-state"
+import { isLegacyBlobUrl, legacyChatIdFromMessageKey, legacyMediaStateKey } from "@/lib/legacy-media-state"
 
 export const dynamic = "force-dynamic"
 export const runtime = "nodejs"
@@ -26,7 +26,10 @@ if not redis.call("ZSCORE",KEYS[1],ARGV[5]) then
 end
 local ok,message=pcall(cjson.decode,ARGV[5])
 if not ok or type(message)~="table" or message.id~=ARGV[6] or type(message.expiresAt)~="number" or message.expiresAt>tonumber(ARGV[2]) then return -2 end
-if ARGV[7]~="" then redis.call("ZADD",KEYS[4],ARGV[2],ARGV[7]) end
+if ARGV[7]~="" then
+  if KEYS[5] then redis.call("SREM",KEYS[5]..":refs",KEYS[1].."|"..message.id) end
+  redis.call("ZADD",KEYS[4],ARGV[2],ARGV[7])
+end
 redis.call("ZREM",KEYS[1],ARGV[5])
 redis.call("ZREM",KEYS[2],ARGV[1])
 return 1
@@ -106,7 +109,7 @@ export async function GET(req: Request) {
           continue
         }
         const keys=[entry.chatKey,"chat:expiring",conversationPolicyKey(chatId),"media:cleanup"]
-        const mutate=(mode:string,raw="",job="")=>db.eval(atomicExpireLegacy,keys,[indexRaw,String(now),String(now+RETRY_MS),mode,raw,entry.messageId,job])
+        const mutate=(mode:string,raw="",job="",url="")=>db.eval(atomicExpireLegacy,[...keys,legacyMediaStateKey(url)],[indexRaw,String(now),String(now+RETRY_MS),mode,raw,entry.messageId,job])
         const probe=Number(await mutate("probe"))
         if(probe!==1){if(probe===-1)deferred++;continue}
 
@@ -149,7 +152,7 @@ export async function GET(req: Request) {
         }
 
         const job=isLegacyBlobUrl(parsed.message.mediaUrl)?JSON.stringify({url:parsed.message.mediaUrl,chatKey:entry.chatKey,queuedAt:now}):""
-        const result=Number(await mutate("expire",currentRaw,job))
+        const result=Number(await mutate("expire",currentRaw,job,parsed.message.mediaUrl || ""))
         if(result===1){deleted++;if(job)queuedMedia++}
         else if(result<0)deferred++
       }

@@ -47,6 +47,8 @@ end
 if ARGV[9]=="1" then
   local mediaState=redis.call("GET",KEYS[#KEYS-1])
   if mediaState and mediaState~="attached" then return {-3,""} end
+  local message=cjson.decode(ARGV[2])
+  redis.call("SADD",KEYS[#KEYS-1]..":refs",KEYS[3].."|"..message.id)
   redis.call("SET",KEYS[#KEYS-1],"attached")
 end
 redis.call("ZADD", KEYS[3], ARGV[1], ARGV[2])

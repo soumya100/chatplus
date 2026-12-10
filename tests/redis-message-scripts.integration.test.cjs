@@ -112,7 +112,7 @@ test("Redis Lua integration: message delete strips media fields atomically", { s
 
   assert.deepEqual(JSON.parse(await evalLua(script, [CHAT,"media:cleanup","policy:fixture"], ["m1", "attacker"])), { error: "Forbidden" });
   const cleanupKey = "media:cleanup"
-  const deleted = JSON.parse(await evalLua(script, [CHAT, cleanupKey,"policy:fixture"], ["m1", "owner", "1700000000000"]));
+  const deleted = JSON.parse(await evalLua(script, [CHAT, cleanupKey,"policy:fixture","media:state:fixture"], ["m1", "owner", "1700000000000","false",JSON.parse(await redis(["ZRANGE",CHAT,"0","-1"])).mediaUrl]));
   assert.equal(deleted.message.isDeleted, true);
   assert.equal(deleted.message.text, "This message was deleted");
   assert.equal(deleted.message.mediaUrl, undefined);
@@ -239,4 +239,32 @@ test("Redis expiry atomically checks reservation and exact row before queueing m
   assert.equal((await rows(CHAT)).length,0);
   assert.equal((await rows(keys[1])).length,0);
   assert.deepEqual(await rows(keys[3]),[JSON.parse(job)]);
+});
+
+
+test("Redis shared attachment references serialize with cleanup claims",{skip:!enabled},async()=>{
+  await redis(["FLUSHDB"]);
+  const send=lua("src/app/api/message/send/route.ts","atomicPersistMessage");
+  const remove=lua("src/app/api/message/delete/route.ts","atomicDelete");
+  const claim=lua("src/lib/legacy-media-cleanup.ts","atomicClaimLegacyCleanup");
+  const finish=lua("src/lib/legacy-media-cleanup.ts","atomicFinishLegacyCleanup");
+  const state="media:state:fixture",policy="policy:fixture",queue="media:cleanup",url="https://bucket.public.blob.vercel-storage.com/shared.png";
+  const persist=(id,chat)=>evalLua(send,["id:"+id,"fp:"+id,chat,"expiry","outbox","orphans","unread",state,policy],["1000",seedMessage(id,{mediaUrl:url}),"","","owner--member","fp","{}",url,"1"]);
+  const a=CHAT,b="chat:other:messages";
+  assert.equal((await persist("a",a)).split("\n")[0],"1");
+  assert.equal((await persist("b",b)).split("\n")[0],"1");
+  assert.equal(Number(await redis(["SCARD",state+":refs"])),2);
+  const erase=(id,chat)=>evalLua(remove,[chat,queue,policy,state],[id,"owner","2000","false",url]);
+  const first=JSON.parse(await erase("a",a)).cleanupRecord;
+  const keys=[queue,state,policy];
+  // Explicitly exercise the scoped flag rather than rely on provider IO.
+  assert.equal(Number(await evalLua(claim,keys,[first,"2000","1","3000"])),-1);
+  assert.equal(Number(await redis(["SCARD",state+":refs"])),1);
+  const second=JSON.parse(await erase("b",b)).cleanupRecord;
+  assert.equal(Number(await redis(["SCARD",state+":refs"])),0);
+  assert.equal(Number(await evalLua(claim,keys,[second,"2000","1","3000"])),1);
+  assert.equal((await persist("c",a)).split("\n")[0],"-3");
+  assert.equal(Number(await evalLua(finish,keys,[second])),1);
+  assert.equal((await persist("d",a)).split("\n")[0],"-3");
+  assert.equal(Number(await evalLua(claim,keys,[first,"4000","1","5000"])),0);
 });

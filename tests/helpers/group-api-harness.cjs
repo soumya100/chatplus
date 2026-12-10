@@ -497,7 +497,7 @@ if (script.includes("issue-password-reset-token-v1")) {
       if(zscore(keys[0],raw)==null){zadd(keys[1],{score:Number(retry),member:index});return -2;}
       const message=parse(raw);
       if(!message||message.id!==id||typeof message.expiresAt!=="number"||message.expiresAt>Number(now))return -2;
-      if(job)zadd(keys[3],{score:Number(now),member:job});
+      if(job){if(keys[4])srem(keys[4]+":refs",keys[0]+"|"+message.id);zadd(keys[3],{score:Number(now),member:job});}
       zrem(keys[0],raw);zrem(keys[1],index);return 1;
     }
     if (script.includes("chatplus-legacy-orphan-register-v1")) {
@@ -505,11 +505,24 @@ if (script.includes("issue-password-reset-token-v1")) {
       if(zscore(keys[0],args[0])==null)zadd(keys[0],{score:Number(args[1]),member:args[0]});
       return 1;
     }
+    if(script.includes("chatplus-legacy-cleanup-claim-v1")){
+      const [job,now,scoped,retry]=args,score=zscore(keys[0],job);
+      if(score==null||Number(score)>Number(now))return 0;
+      if((scoped==="1"&&readRaw(keys[2])!=null)||smembers(keys[1]+":refs").length){zadd(keys[0],{score:Number(retry),member:job});return -1;}
+      const state=readRaw(keys[1]);
+      if(state==="deleted"){zrem(keys[0],job);return 0;}
+      if(state&&state!=="attached"&&state!=="deleting")return -1;
+      writeRaw(keys[1],"deleting");return 1;
+    }
+    if(script.includes("chatplus-legacy-cleanup-finish-v1")){
+      if(readRaw(keys[1])!=="deleting")return 0;
+      writeRaw(keys[1],"deleted");zrem(keys[0],args[0]);return 1;
+    }
     if (script.includes("chatplus-legacy-orphan-claim-v1")) {
       const score=zscore(keys[0],args[0]);
       if(score==null||Number(score)>Number(args[1]))return 0;
       const state=readRaw(keys[1]);
-      if(state==="attached"||state==="deleted"){zrem(keys[0],args[0]);return 0;}
+      if(state==="attached"||state==="deleted"||smembers(keys[1]+":refs").length){zrem(keys[0],args[0]);return 0;}
       if(state&&state!=="deleting")return 0;
       writeRaw(keys[1],"deleting");return 1;
     }
@@ -528,6 +541,7 @@ if (script.includes("issue-password-reset-token-v1")) {
       if(args[8]==="1"){
         const state=readRaw(keys.at(-2));
         if(state&&state!=="attached")return [-3,""];
+        sadd(keys.at(-2)+":refs",keys[2]+"|"+parse(args[1]).id);
         writeRaw(keys.at(-2),"attached");
       }
       zadd(keys[2], { score: Number(args[0]), member: args[1] });
@@ -661,8 +675,10 @@ if (script.includes("issue-password-reset-token-v1")) {
       const message = parse(rows[index].member);
       if (message.senderId === "system" || message.isDeleted) return JSON.stringify({ error: "Message cannot be deleted" });
       if (message.senderId !== args[1] && args[3] !== "true") return JSON.stringify({ error: "Forbidden" });
+      if((message.mediaUrl||"")!==(args[4]||""))return JSON.stringify({error:"MEDIA_CHANGED"});
       let cleanupRecord = null;
       if (message.mediaUrl && /https:\/\/[^/]+\.public\.blob\.vercel-storage\.com\//.test(message.mediaUrl)) {
+        if(keys[3]&&args[4])srem(keys[3]+":refs",keys[0]+"|"+message.id);
         cleanupRecord = JSON.stringify({url:message.mediaUrl,chatKey:keys[0],queuedAt:Number(args[2])});
         zadd(keys[1], { score: Number(args[2]), member: cleanupRecord });
       }

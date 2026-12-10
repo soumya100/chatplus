@@ -5,8 +5,8 @@ import { db } from "@/lib/db"
 import { pusherServer } from "@/lib/pusher"
 import { toPusherKey } from "@/lib/utils"
 import { getServerSession } from "next-auth"
-import { del } from "@vercel/blob"
-import { isLegacyBlobUrl } from "@/lib/legacy-media-state"
+import { isLegacyBlobUrl, legacyMediaStateKey } from "@/lib/legacy-media-state"
+import { processLegacyCleanupJob } from "@/lib/legacy-media-cleanup"
 import { z } from "zod"
 
 const deleteValidator = z.object({
@@ -26,8 +26,10 @@ for _, raw in ipairs(rows) do
     if message.senderId ~= ARGV[2] and ARGV[4] ~= "true" then
       return cjson.encode({error = "Forbidden"})
     end
+    if (message.mediaUrl or "")~=(ARGV[5] or "") then return cjson.encode({error="MEDIA_CHANGED"}) end
     local cleanupRecord = nil
     if message.mediaUrl and string.match(message.mediaUrl, "^https://[A-Za-z0-9][A-Za-z0-9%-]*%.public%.blob%.vercel%-storage%.com/") then
+      if KEYS[4] and ARGV[5]~="" then redis.call("SREM",KEYS[4]..":refs",KEYS[1].."|"..message.id) end
       cleanupRecord = cjson.encode({url = message.mediaUrl, chatKey = KEYS[1], queuedAt = tonumber(ARGV[3])})
       redis.call("ZADD", KEYS[2], tonumber(ARGV[3]), cleanupRecord)
     end
@@ -89,10 +91,11 @@ export async function POST(req: Request) {
         }
         if (existing.senderId !== userId && !canModerateGroupMessages) return new Response("Forbidden: You can only delete your own messages", { status: 403 })
 
-        const rawResult = await db.eval(atomicDelete, [`chat:${chatId}:messages`, "media:cleanup", conversationPolicyKey(chatId)], [messageId, userId, String(Date.now()), String(canModerateGroupMessages)])
+        const rawResult = await db.eval(atomicDelete, [`chat:${chatId}:messages`, "media:cleanup", conversationPolicyKey(chatId), legacyMediaStateKey(existing.mediaUrl || "")], [messageId, userId, String(Date.now()), String(canModerateGroupMessages), existing.mediaUrl || ""])
         const result = decodeResult(rawResult)
         if (result?.error) {
             if (result.error === "PLAINTEXT_POLICY_BLOCKED") return new Response(PLAINTEXT_POLICY_ERROR, { status: 409 })
+            if (result.error === "MEDIA_CHANGED") return new Response("Message attachment changed. Retry deletion.", { status: 409 })
             const status = result.error === "Message not found" ? 404 : result.error === "Forbidden" ? 403 : 400
             return new Response(result.error, { status })
         }
@@ -104,8 +107,7 @@ export async function POST(req: Request) {
             try {
                 const cleanup = JSON.parse(result.cleanupRecord) as { url: string }
                 if (isLegacyBlobUrl(cleanup.url) && !(await db.exists(conversationPolicyKey(chatId)))) {
-                    await del(cleanup.url)
-                    await db.zrem("media:cleanup", result.cleanupRecord)
+                    await processLegacyCleanupJob(result.cleanupRecord, cleanup.url, conversationPolicyKey(chatId))
                 }
             } catch (error) {
                 console.error("[message/delete] Blob cleanup deferred for retry")

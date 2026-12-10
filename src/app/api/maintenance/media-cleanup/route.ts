@@ -3,6 +3,7 @@ import { del } from "@vercel/blob"
 import { isCommunityEncryptedBlobUrl } from "@/lib/community-attachment"
 import { isLegacyBlobUrl, legacyMediaStateKey, legacyChatIdFromMessageKey } from "@/lib/legacy-media-state"
 import { conversationPolicyKey } from "@/lib/e2ee/conversation-policy"
+import { processLegacyCleanupJob } from "@/lib/legacy-media-cleanup"
 
 export const runtime = "nodejs"
 export const dynamic = "force-dynamic"
@@ -17,7 +18,7 @@ const atomicClaimOrphan = `
 local score=redis.call("ZSCORE",KEYS[1],ARGV[1])
 if not score or tonumber(score)>tonumber(ARGV[2]) then return 0 end
 local state=redis.call("GET",KEYS[2])
-if state=="attached" or state=="deleted" then
+if state=="attached" or state=="deleted" or redis.call("SCARD",KEYS[2]..":refs")>0 then
   redis.call("ZREM",KEYS[1],ARGV[1])
   return 0
 end
@@ -53,18 +54,15 @@ export async function GET(request: Request) {
                 await db.zrem("media:cleanup", serialized)
                 continue
             }
+            let policyKey:string|undefined
             if (record.chatKey !== undefined) {
                 const chatId=legacyChatIdFromMessageKey(record.chatKey)
                 if(!chatId){await db.zrem("media:cleanup",serialized);continue}
-                if(await db.exists(conversationPolicyKey(chatId))){
-                    deferred++
-                    await db.zadd("media:cleanup",{score:Date.now()+60*60*1000,member:serialized})
-                    continue
-                }
+                policyKey=conversationPolicyKey(chatId)
             }
-            await del(record.url)
-            await db.zrem("media:cleanup", serialized)
-            deleted += 1
+            const result=await processLegacyCleanupJob(serialized,record.url,policyKey)
+            if(result==="deleted")deleted++
+            else if(result==="deferred")deferred++
         } catch (error) {
             failed += 1
             console.error("[media-cleanup] Deferred deletion job retained")
