@@ -117,15 +117,76 @@ test("group member removal confirmation closes independently from the parent dia
   assert.doesNotMatch(source, /\b(?:window\.)?(?:alert|confirm|prompt)\s*\(/);
 });
 
+// Inspect call expressions instead of matching arbitrary text. Keep the
+// conservative member-call restriction, with one narrowly scoped exception
+// for the native Matrix SAS confirmation (not a DOM confirmation dialog).
+function findDialogCalls(source, relativePath) {
+  const ts = require("typescript");
+  const ast = ts.createSourceFile(relativePath, source, ts.ScriptTarget.Latest, true);
+  const hits = [];
+  const forbidden = new Set(["alert", "confirm", "prompt"]);
+  function unwrap(node) {
+    while (ts.isParenthesizedExpression(node) || ts.isNonNullExpression(node) ||
+      ts.isAsExpression(node) || ts.isTypeAssertionExpression(node)) node = node.expression;
+    return node;
+  }
+  function visit(node) {
+    if (ts.isCallExpression(node)) {
+      const callee = unwrap(node.expression);
+      let name, receiver;
+      if (ts.isIdentifier(callee)) name = callee.text;
+      else if (ts.isPropertyAccessExpression(callee)) {
+        name = callee.name.text;
+        receiver = unwrap(callee.expression);
+      } else if (ts.isElementAccessExpression(callee) && ts.isStringLiteralLike(callee.argumentExpression)) {
+        name = callee.argumentExpression.text;
+        receiver = unwrap(callee.expression);
+      }
+      if (forbidden.has(name)) {
+        // Permit precisely the guarded SDK call in its verification controller.
+        // All other confirm/alert/prompt calls, even in this file, still fail.
+        const nativeSasConfirmation = relativePath === "src/lib/e2ee/browser-enrollment.ts" &&
+          name === "confirm" && ts.isPropertyAccessExpression(callee) && !callee.questionDotToken &&
+          !node.questionDotToken && receiver && ts.isIdentifier(receiver) && receiver.text === "session" &&
+          node.arguments.length === 0 && ts.isAwaitExpression(node.parent) &&
+          ts.isVariableDeclaration(node.parent.parent) && ts.isIdentifier(node.parent.parent.name) &&
+          node.parent.parent.name.text === "requests";
+        if (!nativeSasConfirmation) hits.push({ line: ast.getLineAndCharacterOfPosition(node.getStart(ast)).line + 1, name });
+      }
+    }
+    ts.forEachChild(node, visit);
+  }
+  visit(ast);
+  return hits;
+}
+
 test("application source contains no native browser alert, confirm, or prompt calls", () => {
   const sourceRoot = path.join(root, "src");
-  const sourceFiles = walk(sourceRoot).filter(file => /\.(?:[cm]?[jt]sx?)$/.test(file) && !file.includes(`${path.sep}api${path.sep}`));
-  const nativeDialogCall = /\b(?:(?:window|globalThis)\s*\.\s*)?(?:alert|confirm|prompt)\s*\(/;
-
+  const sourceFiles = walk(sourceRoot).filter(file => /\.(?:[cm]?[jt]sx?)$/.test(file) && !file.includes(path.sep+"api"+path.sep));
   for (const file of sourceFiles) {
+    const relative = path.relative(root, file).replaceAll(path.sep, "/");
     const source = fs.readFileSync(file, "utf8");
-    assert.doesNotMatch(source, nativeDialogCall, `Native browser dialog call found in ${path.relative(root, file)}`);
+    assert.deepEqual(findDialogCalls(source, relative), [], "Native browser dialog call found in "+relative);
   }
+});
+
+test("native SAS confirmation exception preserves native browser dialog restrictions", () => {
+  const sasFile = "src/lib/e2ee/browser-enrollment.ts";
+  const source = read(sasFile);
+  // The exception is only for the exact existing guarded native SDK call.
+  assert.match(source, /value instanceof sdk\.Sas/);
+  assert.match(source, /state\.phase!=="compare"\|\|comparedFlow!==flowId\|\|!session\|\|expiresAt<=Date\.now\(\)/);
+  assert.match(source, /const requests=await session\.confirm\(\)/);
+  const sdkCall = "async function example(){const requests=await session.confirm()}";
+  assert.deepEqual(findDialogCalls(sdkCall, sasFile), []);
+  assert.equal(findDialogCalls(sdkCall, "src/components/Other.tsx").length, 1);
+  for (const sample of [
+    "confirm('unsafe')", "window.confirm('unsafe')", "globalThis.alert('unsafe')",
+    "window['prompt']('unsafe')", "window?.confirm?.('unsafe')",
+    "session.confirm('unsafe')", "session.confirm()", "other.confirm()",
+    "async function example(){const requests=await window.confirm()}",
+  ]) assert.equal(findDialogCalls(sample, sasFile).length, 1, sample);
+  assert.deepEqual(findDialogCalls("// confirm('text')\nconst text='alert(hello)';", sasFile), []);
 });
 
 test("group settings keep admin-only controls, tabs, and responsive modal boundaries", () => {
