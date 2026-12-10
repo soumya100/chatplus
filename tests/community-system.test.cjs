@@ -7,6 +7,7 @@ process.env.CRON_SECRET = "test-cron-secret";
 const groupCreate = h.loadRoute("src/app/api/group/create/route.ts");
 const groupList = h.loadRoute("src/app/api/group/list/route.ts");
 const cron = h.loadRoute("src/app/api/cron/cleanup-expired-messages/route.ts");
+const maintenance = h.loadRoute("src/app/api/maintenance/media-cleanup/route.ts");
 const communityCreate = h.loadRoute("src/app/api/community/route.ts");
 const communityMutate = h.loadRoute("src/app/api/community/[communityId]/route.ts");
 
@@ -14,6 +15,8 @@ const status = async response => ({ status: response.status, data: response.head
 const call = async (route, payload, url = "http://localhost/api/test") =>
   status(await route.POST(h.request(payload, "POST", url)));
 const cronRun = async () => status(await cron.GET(new Request("http://localhost/api/cron/cleanup-expired-messages", { headers: { authorization: `Bearer ${process.env.CRON_SECRET}` } })));
+
+const maintenanceRun = async () => status(await maintenance.GET(new Request("http://localhost/api/maintenance/media-cleanup", { headers: { authorization: `Bearer ${process.env.CRON_SECRET}` } })));
 
 // ------------------------------------------------------------- group create
 test("group create: registers the group, member indexes and notifies everyone", async () => {
@@ -57,7 +60,7 @@ test("cron cleanup: fails closed without or with a wrong secret", async () => {
   assert.equal(wrongSecret.status, 401);
 });
 
-test("cron cleanup: removes expired messages and their owned attachments", async () => {
+test("cron cleanup: removes expired messages and durably queues their attachments for maintenance", async () => {
   h.reset();
   const live = { id: "keep-me", senderId: "owner", text: "still fresh", timestamp: Date.now(), receiverId: "member" };
   const expired = { id: "kill-me", senderId: "owner", text: "gone soon", timestamp: Date.now() - 7200_000, receiverId: "member", expiresAt: Date.now() - 1000 };
@@ -69,9 +72,21 @@ test("cron cleanup: removes expired messages and their owned attachments", async
   const result = await cronRun();
   assert.equal(result.status, 200);
   assert.equal(result.data.deleted, 1);
-  assert.deepEqual(h.blobCalls, [blobUrl], "owned attachments are deleted from Blob");
+  assert.equal(result.data.queuedMedia, 1);
+  assert.deepEqual(h.blobCalls, [], "expiry must not delete a file before committing the message removal");
+  const jobs = h.getZset("media:cleanup");
+  assert.equal(jobs.length, 1);
+  assert.equal(jobs[0].value.url, blobUrl);
+  assert.equal(jobs[0].value.chatKey, "chat:owner--member:messages");
   assert.deepEqual(h.getDirectMessages().map(message => message.id), ["keep-me"], "only the expired message is removed");
   assert.deepEqual(h.getZset("chat:expiring"), [], "expiry index entry is consumed");
+  const processed = await maintenanceRun();
+  assert.equal(processed.status, 200);
+  assert.equal(processed.data.deleted, 1);
+  assert.equal(processed.data.failed, 0);
+  assert.deepEqual(h.blobCalls, [blobUrl]);
+  assert.deepEqual(h.getZset("media:cleanup"), []);
+  assert.equal((await maintenanceRun()).data.deleted, 0, "completed job must not run twice");
 });
 
 test("cron cleanup: reconciles entries whose message was edited to expire later", async () => {
@@ -90,7 +105,7 @@ test("cron cleanup: reconciles entries whose message was edited to expire later"
   assert.ok(index[0].score > Date.now(), "entry rescheduled to the message's current expiry");
 });
 
-test("cron cleanup: corrupt entries are pruned and blob failures return 503", async () => {
+test("cron cleanup: corrupt entries are pruned and maintenance retains failed Blob jobs for retry", async () => {
   h.reset();
   h.seedZsetEntry("chat:expiring", 1, "not-json-at-all");
   const first = await cronRun();
@@ -103,9 +118,24 @@ test("cron cleanup: corrupt entries are pruned and blob failures return 503", as
   h.seedZsetEntry("chat:expiring", expired.expiresAt, JSON.stringify({ chatKey: "chat:owner--member:messages", messageId: "blob-fail", raw: JSON.stringify(expired) }));
   h.setBlobFailure(true);
   const failing = await cronRun();
-  assert.equal(failing.status, 503);
-  assert.equal(failing.data.blobFailures, 1);
-  assert.deepEqual(h.getDirectMessages().map(message => message.id), ["blob-fail"], "message retained so cleanup can retry");
+  assert.equal(failing.status, 200);
+  assert.equal(failing.data.deleted, 1);
+  assert.equal(failing.data.queuedMedia, 1);
+  assert.deepEqual(h.getDirectMessages(), [], "expired message must remain removed even when Blob is unavailable");
+  assert.deepEqual(h.blobCalls, []);
+  const pending=h.getZset("media:cleanup");
+  assert.equal(pending.length, 1);
+  const failed = await maintenanceRun();
+  assert.equal(failed.status, 200);
+  assert.equal(failed.data.failed, 1);
+  assert.equal(failed.data.deleted, 0);
+  assert.deepEqual(h.getZset("media:cleanup"), pending, "failed storage deletion remains durably queued");
+  h.setBlobFailure(false);
+  const retried = await maintenanceRun();
+  assert.equal(retried.data.deleted, 1);
+  assert.equal(retried.data.failed, 0);
+  assert.deepEqual(h.getZset("media:cleanup"), []);
+  assert.deepEqual(h.blobCalls, [expired.mediaUrl, expired.mediaUrl], "storage deletion retried exactly once");
 });
 
 // ---------------------------------------------------------------- community
