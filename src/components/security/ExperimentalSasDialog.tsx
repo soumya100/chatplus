@@ -35,7 +35,8 @@ export default function ExperimentalSasDialog({accountId,peer,deviceId,onClose}:
     }catch(cause){if(mounted.current){setError(cause instanceof Error?cause.message:"Verification failed.");setView(null);setCompared(false)}}
     finally{if(mounted.current)setBusy(false)}
   }
-  const expired=Boolean(view?.expiresAt&&view.expiresAt<=now)
+  const expiresAt=view?.expiresAt??0
+  const expired=expiresAt>0&&expiresAt<=now
   const active=Boolean(view&&!expired&&!error&&!["done","cancelled"].includes(view.phase))
   const control="min-h-[44px] rounded-lg border px-3 py-2 text-sm font-semibold disabled:opacity-50"
   return <section aria-label="Experimental native device verification" className="space-y-3 rounded-xl border border-indigo-200 bg-white p-4 dark:border-indigo-900 dark:bg-zinc-900">
@@ -45,7 +46,7 @@ export default function ExperimentalSasDialog({accountId,peer,deviceId,onClose}:
     {expired&&<p role="alert" className="text-sm">Verification expired. Close and start a fresh session.</p>}
     {busy&&<p role="status" className="text-xs">Processing verification…</p>}
     {view&&<p role="status" className="text-sm font-medium">{({idle:"No active request",waiting:"Waiting for peer; refresh after their action", "accept-request":"Incoming verification request",start:"Both devices ready", "accept-sas":"Accept native SAS exchange",compare:"Compare the values independently",confirmed:"Waiting for the peer to confirm",done:"Native SDK verification completed",cancelled:"Verification cancelled"})[view.phase]}</p>}
-    {active&&view?.expiresAt>0&&<p className="text-xs">Expires in {Math.max(0,Math.ceil((view.expiresAt-now)/1000))} seconds</p>}
+    {active&&expiresAt>0&&<p className="text-xs">Expires in {Math.max(0,Math.ceil((expiresAt-now)/1000))} seconds</p>}
     {active&&view?.phase==="compare"&&<>
       <div className="grid grid-cols-3 gap-2 sm:grid-cols-4">{view.emoji.map((item,index)=><div key={index} className="rounded-lg bg-slate-100 p-2 text-center dark:bg-zinc-800"><span className="block text-2xl">{item.symbol}</span><span className="text-xs">{item.description}</span></div>)}</div>
       <p className="text-sm font-mono">{view.decimals.join(" · ")}</p>

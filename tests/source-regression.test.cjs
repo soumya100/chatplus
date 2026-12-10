@@ -1009,3 +1009,14 @@ test("SAS transport is default off and uses separate authenticated short-lived s
   assert.match(store,/#flow\.events>=32/);
   assert.doesNotMatch(store,/conversationPolicyKey|setLocalTrust|private-chat:/);
 });
+
+
+test("experimental SAS countdown uses a null-safe expiry without displaying expired comparison controls",()=>{
+  const dialog=read("src/components/security/ExperimentalSasDialog.tsx");
+  assert.match(dialog,/const expiresAt=view\?\.expiresAt\?\?0/);
+  assert.match(dialog,/const expired=expiresAt>0&&expiresAt<=now/);
+  assert.match(dialog,/const active=Boolean\(view&&!expired&&!error/);
+  assert.match(dialog,/active&&expiresAt>0&&<p[^>]*>Expires in \{Math\.max\(0,Math\.ceil\(\(expiresAt-now\)\/1000\)\)\}/);
+  assert.match(dialog,/active&&view\?\.phase==="compare"/);
+  assert.doesNotMatch(dialog,/view\.expiresAt|view\?\.expiresAt>0/);
+});
