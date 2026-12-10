@@ -1,0 +1,29 @@
+name: E2EE protocol spike
+on:
+  pull_request:
+    paths:
+      - 'experiments/e2ee/**'
+      - '.github/workflows/e2ee-protocol-spike.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  browser-interop:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: experiments/e2ee
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: '22'
+      - name: Install isolated fixture dependencies
+        run: npm install --ignore-scripts --no-fund --no-audit --package-lock=false
+      - name: Install browser engines
+        run: npx --no-install playwright install --with-deps chromium firefox webkit
+      - name: Run independent browser encryption interoperability
+        run: npm test
