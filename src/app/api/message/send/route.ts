@@ -103,7 +103,7 @@ export async function POST(req: Request) {
 
         operation = 'authenticate sender'
         const session = await getServerSession(authOptions)
-        if (!session?.user?.id) {
+        if (!session?.user?.id || session.user.mfaPending) {
             return new Response('Unauthorized', { status: 401 })
         }
 
@@ -285,14 +285,20 @@ export async function POST(req: Request) {
         const broadcastResults = await Promise.allSettled([
             pusherServer.trigger(toPusherKey(`private-chat:${chatId}`), 'incoming-message', pusherMessage),
             pusherServer.trigger(toPusherKey(`private-user:${friendId}:chats`), 'new_message', {
-                ...pusherMessage,
-                senderName: parsedSender?.name
+                // Personal notifications carry routing metadata only. Never
+                // duplicate text, reply excerpts, media URLs or filenames.
+                id: message.id,
+                senderId: message.senderId,
+                receiverId: message.receiverId,
+                timestamp: message.timestamp,
+                senderName: parsedSender?.name || 'User'
             })
         ])
         if (broadcastResults[0].status === 'fulfilled') await db.zrem(deliveryKey, deliveryRecord)
         else console.error('Pusher direct chat delivery deferred to outbox retry:', broadcastResults[0].reason)
         if (broadcastResults[1].status === 'rejected') console.error('Pusher direct chat-list notification failed:', broadcastResults[1].reason)
 
+        if (await db.exists(conversationPolicyKey(chatId))) return new Response(PLAINTEXT_POLICY_ERROR, { status: 409 })
         return Response.json(message)
     } catch (error) {
         console.error(`[message/send] Failed during ${operation}:`, error)

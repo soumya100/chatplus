@@ -759,3 +759,27 @@ test("legacy mutation policy latch set during Redis preflight prevents storage a
     assert.equal(h.pusherEvents.length,0);
   }
 });
+
+
+test("direct personal notification carries routing metadata only, never message or attachment content",async()=>{
+  h.reset();
+  seedDirectFriendship();
+  h.setDirectMessages([{id:"reply-source",senderId:"member",receiverId:"owner",text:"secret reply source",timestamp:1}]);
+  const response=await send.POST(h.request({chatId:DIRECT,text:"secret text",mediaUrl:"https://bucket.public.blob.vercel-storage.com/private.png",mediaType:"image",fileName:"private.png",fileSize:5,replyTo:{id:"reply-source",senderName:"Member",text:"secret reply source"}}));
+  assert.equal(response.status,200);
+  const personal=h.pusherEvents.find(e=>e.event==="new_message"&&e.channel==="private-user:member:chats");
+  assert.ok(personal);
+  assert.deepEqual(Object.keys(personal.payload).sort(),["id","receiverId","senderId","senderName","timestamp"].sort());
+  assert.equal(personal.payload.senderId,"owner");
+  assert.equal(personal.payload.receiverId,"member");
+  const chat=h.pusherEvents.find(e=>e.event==="incoming-message");
+  assert.equal(chat.payload.text,"secret text","ordinary legacy chat delivery is preserved");
+});
+
+test("MFA-pending session cannot send direct legacy messages",async()=>{
+  h.reset();
+  seedDirectFriendship();
+  h.setSession("owner","Owner",{mfaPending:true});
+  assert.equal((await send.POST(h.request({chatId:DIRECT,text:"blocked"}))).status,401);
+  assert.equal(h.pusherEvents.length,0);
+});

@@ -1107,3 +1107,18 @@ test("SAS settings and controller are scoped to an observed complete authenticat
   assert.match(browser,/window\.setTimeout\(stop,Math\.max\(0,sasEffectiveExpiry\(deadline,expiresAt\)-Date\.now\(\)\)\)/);
   assert.match(read("src/components/security/ExperimentalSasDialog.tsx"),/controller\.current=null\s+session\?\.close\(\)\s+setComparedBinding\(null\)/);
 });
+
+
+test("direct chat-list notifications are metadata-only and fail closed on policy uncertainty",()=>{
+  const send=read("src/app/api/message/send/route.ts");
+  const list=read("src/components/dashboardLayout/ChatList.tsx");
+  const toast=read("src/common/UnseenChatToast/index.tsx");
+  assert.match(send,/private-user:\$\{friendId\}:chats[\s\S]*?id: message\.id,\s*senderId: message\.senderId,\s*receiverId: message\.receiverId,\s*timestamp: message\.timestamp/);
+  assert.match(list,/message\.receiverId !== sessionId/);
+  assert.match(list,/requireLegacyMode\(security\)/);
+  assert.match(list,/notificationAbort\.abort\(\)/);
+  assert.match(list,/New message — open conversation to view/);
+  assert.match(list,/senderImg=\{isGroup \? message\.senderImg : ''\}/);
+  assert.match(list,/await axios\.post\('\/api\/message\/read'[\s\S]*?setUnreadCounts/);
+  assert.match(toast,/requireLegacyMode\(await fetchChatEncryptionStatus\(resolvedChatId/);
+});
