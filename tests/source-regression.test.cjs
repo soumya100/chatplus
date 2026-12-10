@@ -918,3 +918,16 @@ test("consent readiness is read-only and direct plaintext broadcast rechecks the
   assert.match(store,/activationAllowed=false,encryptionActive=false/);
   assert.match(send,/operation = 'broadcast direct message'\s+if \(await db\.exists\(conversationPolicyKey\(chatId\)\)\) return new Response\(PLAINTEXT_POLICY_ERROR/);
 });
+
+
+test("experimental session readiness requires native decryption and an encrypted challenge response",()=>{
+  const browser=read("src/lib/e2ee/browser-enrollment.ts");
+  const contract=read("src/lib/e2ee/session-readiness.ts");
+  assert.match(browser,/machine\.encryptRoomEvent\(new sdk\.RoomId\(roomId\),SESSION_CHALLENGE_TYPE/);
+  assert.match(browser,/device\.encryptToDeviceEvent\(SESSION_CHALLENGE_TYPE,\{\.\.\.metadata,ciphertext\}\)/);
+  assert.match(browser,/device\.encryptToDeviceEvent\(SESSION_RECEIPT_TYPE,secret\)/);
+  assert.match(browser,/evidence\.commitment!==await sha256Text/);
+  assert.match(browser,/await journalWrite\(key,receipt\)[\s\S]*?if\(receipt\.response\)/);
+  assert.match(contract,/SESSION_CHALLENGE_TTL_MS=10\*60\*1000/);
+  assert.match(browser,/Real chat activation remains unavailable/);
+});

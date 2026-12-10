@@ -5,6 +5,7 @@ import { comparePublicIdentity, publicIdentityCode, comparisonStatus, type Ident
 import { distributionStatement, validateDeviceQuery, validatePrekeyClaim, type DistributionProof } from "./distribution-contract"
 import { consentRequestSchema,consentStatement,consentStatusSchema,type ConsentProof,type ConsentStatus } from "./consent-contract"
 import { experimentalMessageRequestSchema, experimentalMessageStatement, experimentalMessageIdentity, experimentalRoomInput, megolmCiphertextSchema, testMessageContent, validateExperimentalHistory, reconstructExperimentalSend, EXPERIMENTAL_MESSAGE_RETENTION_MS, type ExperimentalMessageProof, type ExperimentalSend, type ExperimentalHistoryEvent } from "./message-contract"
+import { SESSION_CHALLENGE_TYPE,SESSION_RECEIPT_TYPE,SESSION_CHALLENGE_TTL_MS,sessionChallengeMetadata,sessionSecretSchema,sessionEvidenceSchema,sessionCommitmentInput,sameSession,validateSessionChallenge,sessionEvidenceCurrent,type SessionEvidence,type SessionSecret } from "./session-readiness"
 import { DEVICE_PROBE_TYPE, DEVICE_EVENT_RETENTION_MS, deviceProbeContent, deviceEventStatement, deviceEventIdentity, deviceEventRequestSchema, validateDeviceInbox, reconstructSendProof, olmEventContent, extractOlmEnvelope, validateRoomKeyPackets, validateTestRoomKey, type DeviceEventProof, type DeviceEnvelope, type QueuedDeviceEvent } from "./device-event-contract"
 
 type LocalDevice = { scope: string; deviceId: string; storeSecret: string }
@@ -328,7 +329,7 @@ export async function replenishBrowserKeys(accountId: string): Promise<string> {
 
 
 type PendingProbe = { eventId: string; createdAt: number; envelope: DeviceEnvelope }
-type ProbeReceipt = { fingerprint: string; expiresAt: number }
+type ProbeReceipt = { fingerprint: string; expiresAt: number; response?: PendingProbe }
 async function journalRead<T>(key: string): Promise<T | undefined> {
   const db = await openDatabase()
   try {
@@ -435,7 +436,7 @@ export async function sendDeviceProbe(accountId: string, target: string, targetI
 // leave a replay undecryptable; fail closed instead of acknowledging it.
 export async function receiveDeviceProbes(accountId: string, target: string, targetId: string) {
   const result = await withRegisteredBrowser(accountId, async (scope, identity, _devices, machine, version) => {
-    const {peer, user} = await matchedPeer(machine, scope, identity, accountId, version, target, targetId)
+    const {peer, user, device} = await matchedPeer(machine, scope, identity, accountId, version, target, targetId)
     const sdk = await import("@matrix-org/matrix-sdk-crypto-wasm")
     await pruneJournal()
     const raw = await eventRequest(machine, scope, accountId, version, identity, target, targetId, "pull")
@@ -445,13 +446,14 @@ export async function receiveDeviceProbes(accountId: string, target: string, tar
     for (const event of page.events) {
       await verifyIncomingProbe(event, peer)
       const key = JSON.stringify(["in", scope, identity.deviceId, target, targetId, event.eventId])
-      const receipt = await journalRead<ProbeReceipt>(key)
+      let receipt = await journalRead<ProbeReceipt>(key)
       if (receipt && receipt.fingerprint !== event.fingerprint) throw new Error("Conflicting device event identity.")
       if (!receipt) {
         const processed = await machine.receiveSyncChangesMsc4186(JSON.stringify([{type:"m.room.encrypted", sender:user, content:olmEventContent(event.envelope)}]), new sdk.DeviceLists(), new Map())
         if (processed.length !== 1 || !(processed[0] instanceof sdk.DecryptedToDeviceEvent) || processed[0].encryptionInfo.senderCurve25519Key !== peer.curve25519) throw new Error("Diagnostic could not be decrypted; no acknowledgement sent.")
         const decrypted = JSON.parse(processed[0].rawEvent)
         if (decrypted.sender !== user) throw new Error("Unexpected decrypted sender; no acknowledgement sent.")
+        let response:PendingProbe|undefined
         if (decrypted.type === DEVICE_PROBE_TYPE) {
           const content = deviceProbeContent.safeParse(decrypted.content)
           if (!content.success || content.data.eventId !== event.eventId) throw new Error("Unexpected diagnostic; no acknowledgement sent.")
@@ -460,8 +462,44 @@ export async function receiveDeviceProbes(accountId: string, target: string, tar
           // isolated room binding before acknowledging; never use these keys
           // for real chats. Production requires pre-import isolation/review.
           validateTestRoomKey(decrypted.content,expectedRoom)
+        } else if(decrypted.type===SESSION_CHALLENGE_TYPE){
+          const challenge=validateSessionChallenge(decrypted.content,expectedRoom,peer,identity.deviceId)
+          // Expired but authentic challenges need no response and cannot
+          // contribute readiness evidence. Do not block the inbox forever.
+          if(challenge.expiresAt>Date.now()){
+            const eventHash=await sha256Text(JSON.stringify(["chatplus-session-challenge-event-v1",target,peer.deviceId,challenge.challengeId]))
+            const opened=await machine.decryptRoomEvent(JSON.stringify({type:"m.room.encrypted",sender:user,event_id:"$"+eventHash+":chatplus.invalid",origin_server_ts:event.createdAt,content:challenge.ciphertext}),new sdk.RoomId(expectedRoom),new sdk.DecryptionSettings(sdk.TrustRequirement.Untrusted))
+            if(opened.sender?.toString()!==user||opened.senderDevice?.toString()!==peer.deviceId||String(opened.senderCurve25519Key)!==peer.curve25519||
+              String(opened.senderClaimedEd25519Key)!==peer.ed25519)throw new Error("Challenge sender identity mismatch.")
+            const payload=JSON.parse(opened.event)
+            const secret=sessionSecretSchema.parse(payload.content)
+            if(payload.type!==SESSION_CHALLENGE_TYPE||!sameSession(secret,challenge))throw new Error("Unexpected decrypted session challenge.")
+            const sealed=await device.encryptToDeviceEvent(SESSION_RECEIPT_TYPE,secret)
+            response={eventId:hex(crypto.getRandomValues(new Uint8Array(16))),createdAt:Date.now(),envelope:extractOlmEnvelope(JSON.parse(sealed),identity.curve25519,peer.curve25519)}
+          }
+        } else if(decrypted.type===SESSION_RECEIPT_TYPE){
+          const value=sessionSecretSchema.parse(decrypted.content)
+          if(value.roomId!==expectedRoom||value.senderDeviceId!==identity.deviceId||value.recipientDeviceId!==peer.deviceId)throw new Error("Unexpected session receipt identity.")
+          const marker=await journalRead<TestSessionMarker>(JSON.stringify(["test-session",scope,identity.deviceId,target]))
+          const receiptKey=sessionReadinessKey(scope,identity.deviceId,target,targetId)
+          const evidence=await journalRead<PendingSessionEvidence>(receiptKey)
+          const expected=marker?.recipients.find(d=>d.deviceId===peer.deviceId)
+          // Obsolete receipts may be acknowledged, but never become evidence
+          // for a rotated session, different device or expired challenge.
+          if(marker&&marker.expiresAt>Date.now()&&expected&&evidence&&sessionEvidenceCurrent(evidence,{roomId:expectedRoom,sessionId:marker.sessionId,senderDeviceId:identity.deviceId,recipient:expected})&&sameSession(evidence,value)){
+            if(expected.ed25519!==peer.ed25519||expected.curve25519!==peer.curve25519||
+              evidence.commitment!==await sha256Text(sessionCommitmentInput(location.origin,accountId,target,value)))throw new Error("Session receipt commitment mismatch.")
+            await journalWrite(receiptKey,{...evidence,confirmedAt:Date.now()})
+          }
         } else throw new Error("Unexpected decrypted device event; no acknowledgement sent.")
-        await journalWrite(key, {fingerprint:event.fingerprint, expiresAt:event.expiresAt})
+        receipt={fingerprint:event.fingerprint, expiresAt:event.expiresAt,...(response?{response}:{})}
+        await journalWrite(key,receipt)
+      }
+      if(receipt.response){
+        const response=receipt.response
+        if(response.envelope.senderKey!==identity.curve25519||response.envelope.recipientKey!==peer.curve25519)throw new Error("Stored receipt device identity changed.")
+        const queued=await eventRequest(machine,scope,accountId,version,identity,target,targetId,"send",response)
+        if(queued.state!=="pending"&&queued.state!=="acknowledged")throw new Error("Invalid encrypted receipt queue response.")
       }
       const ack = await eventRequest(machine, scope, accountId, version, identity, target, targetId, "ack", {eventId:event.eventId})
       if (ack.state !== "acknowledged") throw new Error("Invalid device acknowledgement.")
@@ -689,6 +727,70 @@ export async function experimentalConsent(accountId:string,target:string,action:
     const data=await response.json()
     if(!response.ok)throw new Error(data.message||"Consent request failed.")
     return consentStatusSchema.parse(data)
+  })
+  if(result===null)throw new Error("Register this browser first.")
+  return result
+}
+
+
+type PendingSessionEvidence=SessionEvidence & {packet:PendingProbe}
+const sessionReadinessKey=(scope:string,deviceId:string,target:string,targetId:string)=>JSON.stringify(["test-session-evidence",scope,deviceId,target,targetId])
+async function sha256Text(value:string){
+  return hex(new Uint8Array(await crypto.subtle.digest("SHA-256",new TextEncoder().encode(value))))
+}
+
+// The random challenge is encrypted inside Megolm, then that ciphertext is
+// carried inside authenticated Olm. Only a hash commitment and encrypted
+// packet are journalled by the sender; the receipt travels inside Olm.
+export async function challengeExperimentalSession(accountId:string,target:string,targetId:string){
+  const result=await withRegisteredBrowser(accountId,async(scope,identity,_devices,machine,version)=>{
+    const sdk=await import("@matrix-org/matrix-sdk-crypto-wasm")
+    const directory=await queryPeer(machine,scope,identity,accountId,version,target)
+    if(!directory.devices.length||directory.devices.some(d=>d.comparison!=="matched"))throw new Error("Compare all current peer devices.")
+    const snapshot=recipientSnapshot(directory.devices)
+    const recipient=snapshot.find(d=>d.deviceId===targetId)
+    const roomId=await experimentalRoomId(accountId,target)
+    const marker=await journalRead<TestSessionMarker>(JSON.stringify(["test-session",scope,identity.deviceId,target]))
+    if(!recipient||!marker||marker.expiresAt<=Date.now()||JSON.stringify(marker.recipients)!==JSON.stringify(snapshot))throw new Error("Rotate and exchange the test room key for current devices first.")
+    const device=await machine.getDevice(new sdk.UserId(directory.user),new sdk.DeviceId(targetId))
+    if(!device||device.ed25519Key?.toBase64()!==recipient.ed25519||device.curve25519Key?.toBase64()!==recipient.curve25519)throw new Error("Compared recipient device unavailable.")
+    await pruneJournal()
+    const key=sessionReadinessKey(scope,identity.deviceId,target,targetId)
+    let evidence=await journalRead<PendingSessionEvidence>(key)
+    if(evidence&&!sessionEvidenceCurrent(evidence,{roomId,sessionId:marker.sessionId,senderDeviceId:identity.deviceId,recipient}))evidence=undefined
+    if(evidence?.confirmedAt)return "This recipient has confirmed the current experimental session."
+    if(!evidence){
+      const metadata=sessionChallengeMetadata.parse({challengeId:hex(crypto.getRandomValues(new Uint8Array(16))),roomId,sessionId:marker.sessionId,senderDeviceId:identity.deviceId,recipientDeviceId:targetId,expiresAt:Math.min(marker.expiresAt,Date.now()+SESSION_CHALLENGE_TTL_MS)})
+      const value=sessionSecretSchema.parse({...metadata,secret:hex(crypto.getRandomValues(new Uint8Array(32)))})
+      const ciphertext=megolmCiphertextSchema.parse(JSON.parse(await machine.encryptRoomEvent(new sdk.RoomId(roomId),SESSION_CHALLENGE_TYPE,JSON.stringify(value))))
+      if(ciphertext.session_id!==marker.sessionId||ciphertext.device_id!==identity.deviceId||ciphertext.sender_key!==identity.curve25519)throw new Error("SDK rotated the session. Exchange the new test key first.")
+      const sealed=await device.encryptToDeviceEvent(SESSION_CHALLENGE_TYPE,{...metadata,ciphertext})
+      const commitment=await sha256Text(sessionCommitmentInput(location.origin,accountId,target,value))
+      evidence={...sessionEvidenceSchema.parse({...metadata,recipient,commitment}),packet:{eventId:hex(crypto.getRandomValues(new Uint8Array(16))),createdAt:Date.now(),envelope:extractOlmEnvelope(JSON.parse(sealed),identity.curve25519,recipient.curve25519)}}
+      await journalWrite(key,evidence)
+    }
+    if(evidence.packet.envelope.senderKey!==identity.curve25519||evidence.packet.envelope.recipientKey!==recipient.curve25519)throw new Error("Stored challenge identity changed.")
+    const reply=await eventRequest(machine,scope,accountId,version,identity,target,targetId,"send",evidence.packet)
+    if(reply.state!=="pending"&&reply.state!=="acknowledged")throw new Error("Invalid challenge queue receipt.")
+    return "Encrypted session challenge queued. The recipient must retrieve test events, then retrieve the response on this browser."
+  })
+  if(result===null)throw new Error("Register this browser first.")
+  return result
+}
+
+export async function inspectExperimentalSessionReadiness(accountId:string,target:string){
+  const result=await withRegisteredBrowser(accountId,async(scope,identity,_devices,machine,version)=>{
+    const directory=await queryPeer(machine,scope,identity,accountId,version,target)
+    const snapshot=recipientSnapshot(directory.devices)
+    const roomId=await experimentalRoomId(accountId,target)
+    const marker=await journalRead<TestSessionMarker>(JSON.stringify(["test-session",scope,identity.deviceId,target]))
+    if(!marker||marker.expiresAt<=Date.now()||!snapshot.length||directory.devices.some(d=>d.comparison!=="matched")||JSON.stringify(marker.recipients)!==JSON.stringify(snapshot))return "No current compared experimental session. Exchange a new test room key."
+    let confirmed=0
+    for(const recipient of snapshot){
+      const evidence=await journalRead<PendingSessionEvidence>(sessionReadinessKey(scope,identity.deviceId,target,recipient.deviceId))
+      if(evidence?.confirmedAt&&evidence.confirmedAt<=Date.now()&&evidence.confirmedAt<evidence.expiresAt&&sessionEvidenceCurrent(evidence,{roomId,sessionId:marker.sessionId,senderDeviceId:identity.deviceId,recipient}))confirmed++
+    }
+    return confirmed+" of "+snapshot.length+" recipient device(s) confirmed this experimental session. Real chat activation remains unavailable."
   })
   if(result===null)throw new Error("Register this browser first.")
   return result
