@@ -3,13 +3,18 @@ on:
   pull_request:
     paths:
       - 'experiments/e2ee/**'
+      - 'src/lib/e2ee/**'
+      - 'src/app/api/e2ee/**'
+      - 'src/components/security/EncryptionDeviceSettings.tsx'
+      - 'src/components/Chat/ExperimentalConversation.tsx'
       - '.github/workflows/e2ee-protocol-spike.yml'
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
   browser-interop:
-    runs-on: ubuntu-latest
+    # Keep the OS stable for the pinned Playwright browser dependency set.
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     defaults:
       run:
@@ -23,7 +28,20 @@ jobs:
           node-version: '22'
       - name: Install isolated fixture dependencies
         run: npm install --ignore-scripts --no-fund --no-audit --package-lock=false
+      - name: Install browser system dependencies (bounded retry)
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3; do
+            if npx --no-install playwright install-deps chromium firefox webkit; then
+              exit 0
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "::error::Browser system dependency installation failed after three attempts."
+              exit 1
+            fi
+            sleep "$((attempt * 5))"
+          done
       - name: Install browser engines
-        run: npx --no-install playwright install --with-deps chromium firefox webkit
+        run: npx --no-install playwright install chromium firefox webkit
       - name: Run independent browser encryption interoperability
         run: npm test
