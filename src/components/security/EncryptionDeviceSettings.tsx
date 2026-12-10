@@ -3,7 +3,8 @@
 import { useCallback, useEffect, useState } from "react"
 import { ShieldCheck, Smartphone, Loader2, RefreshCw } from "lucide-react"
 import { QRCodeSVG } from "qrcode.react"
-import { enrollCurrentBrowser, inspectBrowserIdentity, saveIdentityComparison, forgetIdentityComparison, publishBrowserInitialKeys, replenishBrowserKeys, inspectPeerDevices, comparePeerDevice, preparePeerSessions, sendDeviceProbe, receiveDeviceProbes, shareExperimentalRoomKey, sendExperimentalMessage, readExperimentalMessages, type TestMessageView, type PeerDevice } from "@/lib/e2ee/browser-enrollment"
+import { enrollCurrentBrowser, inspectBrowserIdentity, saveIdentityComparison, forgetIdentityComparison, publishBrowserInitialKeys, replenishBrowserKeys, inspectPeerDevices, comparePeerDevice, preparePeerSessions, sendDeviceProbe, receiveDeviceProbes, shareExperimentalRoomKey, sendExperimentalMessage, readExperimentalMessages, experimentalConsent, type TestMessageView, type PeerDevice } from "@/lib/e2ee/browser-enrollment"
+import type { ConsentStatus } from "@/lib/e2ee/consent-contract"
 import type { ComparisonStatus } from "@/lib/e2ee/identity-comparison"
 import type { EnrollmentPublicIdentity } from "@/lib/e2ee/enrollment-contract"
 
@@ -14,6 +15,9 @@ export default function EncryptionDeviceSettings() {
   const [distributionEnabled, setDistributionEnabled] = useState(false)
   const [deviceEventsEnabled, setDeviceEventsEnabled] = useState(false)
   const [experimentalMessagesEnabled,setExperimentalMessagesEnabled]=useState(false)
+  const [consentEnabled,setConsentEnabled]=useState(false)
+  const [consent,setConsent]=useState<ConsentStatus|null>(null)
+  const [consentConfirmed,setConsentConfirmed]=useState(false)
   const [testText,setTestText]=useState("")
   const [testMessages,setTestMessages]=useState<TestMessageView[]>([])
   const [keyInventory, setKeyInventory] = useState("")
@@ -46,6 +50,9 @@ export default function EncryptionDeviceSettings() {
     setDistributionEnabled(data.keyDistributionEnabled === true)
     setDeviceEventsEnabled(data.deviceEventsEnabled === true)
     setExperimentalMessagesEnabled(data.experimentalMessagesEnabled === true)
+    setConsentEnabled(data.consentEnabled === true)
+    setConsent(null)
+    setConsentConfirmed(false)
     setTestText("")
     setTestMessages([])
     setPeerDevices([])
@@ -135,6 +142,25 @@ export default function EncryptionDeviceSettings() {
       setPeerDevices([])
       setError(cause instanceof Error ? cause.message : "Peer operation failed.")
     } finally { setBusy(false) }
+  }
+
+  async function consentAction(action:"status"|"propose"|"accept"|"cancel"){
+    if(!consentEnabled||busy||!accountId||!localIdentity||!peer)return
+    if((action==="propose"||action==="accept")&&!consentConfirmed)return
+    if((action==="accept"||action==="cancel")&&(!consent||consent.state==="none"))return
+    setBusy(true)
+    setError("")
+    setMessage("")
+    try{
+      const next=await experimentalConsent(accountId,peer,action,consent&&consent.state!=="none"?consent.offerId:undefined)
+      setConsent(next)
+      setConsentConfirmed(false)
+      setMessage(next.state==="agreed"?"Mutual consent recorded. Conversation encryption is not active.":action==="propose"?"Consent proposal recorded. Waiting for the other participant.":action==="cancel"?"Experimental consent withdrawn.":"Consent status refreshed.")
+    }catch(cause){
+      setConsent(null)
+      setConsentConfirmed(false)
+      setError(cause instanceof Error?cause.message:"Consent operation failed.")
+    }finally{setBusy(false)}
   }
 
   async function testMessageAction(action:"send"|"retry"|"history"){
@@ -284,7 +310,7 @@ export default function EncryptionDeviceSettings() {
           <p className="text-sm font-semibold">Peer device comparison</p>
           <p className="text-xs text-slate-500 dark:text-zinc-400">Compare public keys directly with your friend through an independent trusted channel. No chat messages are sent. When device events are enabled, compared devices can exchange fixed diagnostics and isolated test-room keys after session preparation.</p>
           <label htmlFor="e2ee-peer" className="block text-sm font-medium">Friend</label>
-          <select id="e2ee-peer" value={peer} disabled={busy} onChange={event => { setPeer(event.target.value); setTestText(""); setTestMessages([]); setPeerDevices([]); setPeerDevice(""); setRemoteCode(""); setRemoteConfirmed(false) }} className="w-full rounded-xl border border-slate-300 bg-transparent px-3 py-2 text-sm dark:border-zinc-700">
+          <select id="e2ee-peer" value={peer} disabled={busy} onChange={event => { setPeer(event.target.value); setConsent(null); setConsentConfirmed(false); setTestText(""); setTestMessages([]); setPeerDevices([]); setPeerDevice(""); setRemoteCode(""); setRemoteConfirmed(false) }} className="w-full rounded-xl border border-slate-300 bg-transparent px-3 py-2 text-sm dark:border-zinc-700">
             <option value="">Select friend</option>
             {friends.map(friend => <option key={friend.id} value={friend.id}>{friend.name}</option>)}
           </select>
@@ -307,6 +333,18 @@ export default function EncryptionDeviceSettings() {
           <button type="button" disabled={busy || !peerDevices.length || peerDevices.some(device => device.comparison !== "matched")} onClick={() => void peerOperation("prepare")} className="min-h-[44px] rounded-xl border border-indigo-200 px-3 text-sm font-semibold text-indigo-700 disabled:opacity-50 dark:border-indigo-900 dark:text-indigo-300">Prepare peer sessions</button>
           {deviceEventsEnabled && <button type="button" disabled={busy || !peerDevices.length || peerDevices.some(device => device.comparison !== "matched")} onClick={() => void exchangeTestRoomKey()} className="min-h-[44px] rounded-xl border border-indigo-200 px-3 text-sm font-semibold text-indigo-700 disabled:opacity-50 dark:border-indigo-900 dark:text-indigo-300">Rotate and exchange test room key</button>}
           {deviceEventsEnabled && <p className="text-xs text-slate-500 dark:text-zinc-400">Test room only. Queue acceptance is not confirmation that a recipient imported the key. Existing chat messages remain unencrypted.</p>}
+          {consentEnabled && peer && <section aria-label="Experimental conversation consent" className="space-y-3 rounded-xl border border-slate-200 p-3 dark:border-zinc-700">
+            <p className="text-sm font-semibold">Conversation encryption consent</p>
+            <p className="text-xs text-slate-500 dark:text-zinc-400">Preparation only. Mutual consent does not activate encryption or change existing chats. Approval expires after 24 hours or when account sessions or registered device identities change.</p>
+            <p role="status" className="text-sm font-medium">{!consent?"Check consent status":consent.plaintextBlocked?"Conversation reserved — activation unavailable":consent.state==="none"?"No active proposal":consent.state==="agreed"?"Both participants agreed — activation unavailable":consent.proposedByMe?"Waiting for peer approval":"Peer has proposed encryption"}</p>
+            {consent && consent.state!=="none" && <p className="text-xs text-slate-500">Expires {new Date(consent.expiresAt).toLocaleString()}</p>}
+            <button type="button" disabled={busy} onClick={()=>void consentAction("status")} className="min-h-[44px] rounded-xl border px-3 text-sm font-medium disabled:opacity-50">Refresh consent status</button>
+            {consent && !consent.plaintextBlocked && (consent.state==="none" || (consent.state==="offered" && !consent.proposedByMe)) && <>
+              <label className="flex items-start gap-2 text-sm"><input type="checkbox" checked={consentConfirmed} disabled={busy} onChange={event=>setConsentConfirmed(event.target.checked)}/>I agree to prepare encrypted messaging with the compared devices. I understand this does not activate encryption.</label>
+              <button type="button" disabled={busy||!consentConfirmed||!peerDevices.length||peerDevices.some(d=>d.comparison!=="matched")} onClick={()=>void consentAction(consent.state==="none"?"propose":"accept")} className="min-h-[44px] rounded-xl bg-indigo-600 px-3 text-sm font-semibold text-white disabled:opacity-50">{consent.state==="none"?"Propose encryption":"Accept proposal"}</button>
+            </>}
+            {consent && consent.state!=="none" && <button type="button" disabled={busy} onClick={()=>void consentAction("cancel")} className="min-h-[44px] rounded-xl border px-3 text-sm font-medium disabled:opacity-50">Withdraw consent</button>}
+          </section>}
           {experimentalMessagesEnabled && peer && <section aria-label="Experimental encrypted test conversation" className="space-y-3 rounded-xl border border-indigo-200 bg-indigo-50/40 p-3 dark:border-indigo-900 dark:bg-indigo-950/20">
             <p className="text-sm font-semibold">Encrypted test conversation</p>
             <p className="text-xs text-slate-600 dark:text-zinc-400">Use synthetic test text only. Exchange a test room key first; the recipient must retrieve test events before decrypting. This is not production chat encryption.</p>

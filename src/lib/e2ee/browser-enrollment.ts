@@ -3,6 +3,7 @@
 import { validateEnrollmentStatement, type EnrollmentPublicIdentity, type EnrollmentChallenge } from "./enrollment-contract"
 import { comparePublicIdentity, publicIdentityCode, comparisonStatus, type IdentityPin } from "./identity-comparison"
 import { distributionStatement, validateDeviceQuery, validatePrekeyClaim, type DistributionProof } from "./distribution-contract"
+import { consentRequestSchema,consentStatement,consentStatusSchema,type ConsentProof,type ConsentStatus } from "./consent-contract"
 import { experimentalMessageRequestSchema, experimentalMessageStatement, experimentalMessageIdentity, experimentalRoomInput, megolmCiphertextSchema, testMessageContent, validateExperimentalHistory, reconstructExperimentalSend, EXPERIMENTAL_MESSAGE_RETENTION_MS, type ExperimentalMessageProof, type ExperimentalSend, type ExperimentalHistoryEvent } from "./message-contract"
 import { DEVICE_PROBE_TYPE, DEVICE_EVENT_RETENTION_MS, deviceProbeContent, deviceEventStatement, deviceEventIdentity, deviceEventRequestSchema, validateDeviceInbox, reconstructSendProof, olmEventContent, extractOlmEnvelope, validateRoomKeyPackets, validateTestRoomKey, type DeviceEventProof, type DeviceEnvelope, type QueuedDeviceEvent } from "./device-event-contract"
 
@@ -657,5 +658,38 @@ export async function readExperimentalMessages(accountId:string,target:string):P
     throw new Error("Experimental history changed during retrieval. Refresh to retry.")
   })
   if(result===null) throw new Error("Register this browser first.")
+  return result
+}
+
+
+// Signed, non-activating consent. The exact current peer roster must be
+// independently compared before proposing or accepting. The server checks
+// both full active registries again; incomplete public-key directories fail.
+export async function experimentalConsent(accountId:string,target:string,action:"status"|"propose"|"accept"|"cancel",offerId?:string):Promise<ConsentStatus>{
+  const result=await withRegisteredBrowser(accountId,async(scope,identity,devices,machine,version)=>{
+    if(!Number.isSafeInteger(version)||version<0)throw new Error("Invalid device session.")
+    const sdk=await import("@matrix-org/matrix-sdk-crypto-wasm")
+    const proof:ConsentProof={action,deviceId:identity.deviceId,peerAccountId:target,timestamp:Date.now(),nonce:hex(crypto.getRandomValues(new Uint8Array(32)))}
+    if(action==="propose"||action==="accept"){
+      const peer=await queryPeer(machine,scope,identity,accountId,version,target)
+      if(!peer.devices.length||peer.devices.some(d=>d.comparison!=="matched"))throw new Error("Compare every peer device before recording consent.")
+      const ownPins=await readPins(scope,identity.deviceId)
+      const active=devices.filter(d=>d.revokedAt===null)
+      if(active.some(d=>d.deviceId!==identity.deviceId&&comparisonStatus(d,ownPins.find(pin=>pin.deviceId===d.deviceId))!=="matched"))throw new Error("Compare all other active devices on your account before recording consent.")
+      proof.ownRoster=active.map(({deviceId,ed25519,curve25519})=>({deviceId,ed25519,curve25519}))
+      proof.peerRoster=recipientSnapshot(peer.devices)
+    }
+    if(action==="propose")proof.offerId=hex(crypto.getRandomValues(new Uint8Array(16)))
+    if(action==="accept"||action==="cancel")proof.offerId=offerId
+    proof.timestamp=Date.now()
+    const signature=(await machine.sign(consentStatement(location.origin,accountId,version,proof))).getSignature(new sdk.UserId("@u_"+scope+":chatplus.invalid"),new sdk.DeviceKeyId("ed25519:"+identity.deviceId))
+    if(!signature)throw new Error("Unable to sign consent request.")
+    const payload=consentRequestSchema.parse({...proof,signature:signature.toBase64()})
+    const response=await fetch("/api/e2ee/consent",{method:"POST",credentials:"same-origin",cache:"no-store",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)})
+    const data=await response.json()
+    if(!response.ok)throw new Error(data.message||"Consent request failed.")
+    return consentStatusSchema.parse(data)
+  })
+  if(result===null)throw new Error("Register this browser first.")
   return result
 }

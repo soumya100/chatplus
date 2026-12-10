@@ -1,0 +1,130 @@
+import {createHash} from "node:crypto"
+import {db} from "../db"
+import {listRegisteredDevices} from "./device-store"
+import {conversationPolicyKey} from "./conversation-policy"
+import {CONSENT_TTL_MS,consentStatusSchema,type ConsentRequest} from "./consent-contract"
+import {verifyConsent} from "./consent-policy"
+
+const digest=(value:string)=>createHash("sha256").update(value).digest("hex")
+const registry=(id:string)=>"e2ee:devices:"+digest(id)
+
+// Consent is deliberately separate from the persistent deny-plaintext latch.
+// This script can never write, delete or expire the latch (KEYS[9]).
+const consentAtomic = `
+-- chatplus-e2ee-consent-v1
+local aRaw=redis.call("GET",KEYS[1])
+local bRaw=redis.call("GET",KEYS[2])
+if not aRaw or not bRaw then return {0,"{}"} end
+local a=cjson.decode(aRaw)
+local b=cjson.decode(bRaw)
+local actor=ARGV[1]
+local peer=ARGV[2]
+local version=tonumber(ARGV[3])
+local peerVersion=tonumber((b.auth or {}).sessionVersion or 0)
+if actor==peer or a.id~=actor or b.id~=peer or
+  (a.suspendedAt and a.suspendedAt~=cjson.null) or (b.suspendedAt and b.suspendedAt~=cjson.null) or
+  tonumber((a.auth or {}).sessionVersion or 0)~=version then return {0,"{}"} end
+if redis.call("SISMEMBER",KEYS[5],peer)~=1 or redis.call("SISMEMBER",KEYS[6],actor)~=1 then return {0,"{}"} end
+local function active(key,id,ed,curve)
+  local raw=redis.call("HGET",key,id)
+  if not raw then return false end
+  local d=cjson.decode(raw)
+  return d.deviceId==id and d.ed25519==ed and d.curve25519==curve and (not d.revokedAt or d.revokedAt==cjson.null)
+end
+if not active(KEYS[3],ARGV[4],ARGV[5],ARGV[6]) then return {0,"{}"} end
+local action=ARGV[7]
+if action~="status" and action~="propose" and action~="accept" and action~="cancel" then return {0,"{}"} end
+if not redis.call("SET",KEYS[7],"1","EX",180,"NX") then return {-1,"{}"} end
+local now=tonumber(ARGV[8])
+local offer=ARGV[9]
+local function rosterMatches(key,expected)
+  if type(expected)~="table" or #expected<1 or #expected>10 then return false end
+  local byId={}
+  for _,d in ipairs(expected) do
+    if byId[d.deviceId] then return false end
+    byId[d.deviceId]=d
+  end
+  local rows=redis.call("HGETALL",key)
+  local count=0
+  for i=1,#rows,2 do
+    local d=cjson.decode(rows[i+1])
+    if not d.revokedAt or d.revokedAt==cjson.null then
+      local e=byId[rows[i]]
+      if not e or d.deviceId~=rows[i] or e.ed25519~=d.ed25519 or e.curve25519~=d.curve25519 then return false end
+      count=count+1
+    end
+  end
+  return count==#expected
+end
+local function registryFor(id)
+  if id==actor then return KEYS[3] elseif id==peer then return KEYS[4] end
+  return nil
+end
+local raw=redis.call("GET",KEYS[8])
+local current=raw and cjson.decode(raw) or nil
+if current then
+  local pKey=registryFor(current.proposedBy)
+  local qKey=registryFor(current.proposedTo)
+  local pVersion=current.proposedBy==actor and version or peerVersion
+  local qVersion=current.proposedTo==actor and version or peerVersion
+  if not pKey or not qKey or pKey==qKey or tonumber(current.expiresAt)<=now or
+    tonumber(current.proposerVersion)~=pVersion or tonumber(current.peerVersion)~=qVersion or
+    not rosterMatches(pKey,current.proposerRoster) or not rosterMatches(qKey,current.peerRoster) then
+    redis.call("DEL",KEYS[8])
+    current=nil
+  end
+end
+local function view()
+  local result={state="none",activationAllowed=false,encryptionActive=false,plaintextBlocked=redis.call("EXISTS",KEYS[9])==1}
+  if current then
+    result.state=current.state
+    result.offerId=current.offerId
+    result.expiresAt=current.expiresAt
+    result.proposedByMe=current.proposedBy==actor
+  end
+  return {1,cjson.encode(result)}
+end
+if action=="status" then return view() end
+if action=="cancel" then
+  if not current or current.offerId~=offer then return {-2,"{}"} end
+  redis.call("DEL",KEYS[8])
+  current=nil
+  return view()
+end
+if redis.call("EXISTS",KEYS[9])==1 then return {-4,"{}"} end
+local ownRoster=cjson.decode(ARGV[10])
+local peerRoster=cjson.decode(ARGV[11])
+if not rosterMatches(KEYS[3],ownRoster) or not rosterMatches(KEYS[4],peerRoster) then return {-3,"{}"} end
+if action=="propose" then
+  if current then
+    if current.offerId==offer and current.proposedBy==actor then return view() end
+    return {-2,"{}"}
+  end
+  current={state="offered",offerId=offer,proposedBy=actor,proposedTo=peer,proposerVersion=version,peerVersion=peerVersion,
+    proposerRoster=ownRoster,peerRoster=peerRoster,proposedAt=now,expiresAt=now+tonumber(ARGV[12]),proposerDevice=ARGV[4]}
+  redis.call("SET",KEYS[8],cjson.encode(current),"PX",tonumber(ARGV[12]))
+  return view()
+end
+if not current or current.offerId~=offer or current.proposedTo~=actor or current.proposedBy~=peer then return {-2,"{}"} end
+if current.state=="agreed" then return view() end
+if current.state~="offered" then return {-2,"{}"} end
+current.state="agreed"
+current.acceptedAt=now
+current.acceptorDevice=ARGV[4]
+redis.call("SET",KEYS[8],cjson.encode(current),"PX",math.max(1,tonumber(current.expiresAt)-now))
+return view()
+`
+
+export async function processConsent(origin:string,actor:string,version:number,request:ConsentRequest){
+  const own=(await listRegisteredDevices(actor)).find(d=>d.deviceId===request.deviceId)
+  if(!own||!verifyConsent(origin,actor,version,request,own))return {status:0,body:{}}
+  const peer=request.peerAccountId
+  const keys=["user:"+actor,"user:"+peer,registry(actor),registry(peer),"user:"+actor+":friends","user:"+peer+":friends",
+    "e2ee:consent-nonce:"+digest(JSON.stringify([actor,own.deviceId,request.nonce])),
+    "e2ee:conversation-consent:"+digest(JSON.stringify([origin,...[actor,peer].sort()])),conversationPolicyKey([actor,peer].sort().join("--"))]
+  const [status,raw]=await db.eval(consentAtomic,keys,[actor,peer,String(version),own.deviceId,own.ed25519,own.curve25519,request.action,String(Date.now()),
+    "offerId" in request?request.offerId:"","ownRoster" in request?JSON.stringify(request.ownRoster):"[]",
+    "peerRoster" in request?JSON.stringify(request.peerRoster):"[]",String(CONSENT_TTL_MS)]) as [number|string,unknown]
+  if(Number(status)!==1)return {status:Number(status),body:{}}
+  return {status:1,body:consentStatusSchema.parse(typeof raw==="string"?JSON.parse(raw):raw)}
+}

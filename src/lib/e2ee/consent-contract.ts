@@ -1,0 +1,31 @@
+import { z } from "zod"
+import { messageRecipientsSchema } from "./message-contract"
+
+export const CONSENT_TTL_MS=24*60*60*1000
+const account=z.string().regex(/^[A-Za-z0-9_-]{1,128}$/)
+const device=z.string().regex(/^[A-Za-z0-9_-]{8,64}$/)
+const offerId=z.string().regex(/^[a-f0-9]{32}$/)
+const timestamp=z.number().int().positive().max(Number.MAX_SAFE_INTEGER)
+const proof={deviceId:device,peerAccountId:account,timestamp,nonce:z.string().regex(/^[a-f0-9]{64}$/),signature:z.string().regex(/^[A-Za-z0-9+/]{85}[AQgw]$/)}
+export const consentRequestSchema=z.discriminatedUnion("action",[
+  z.object({...proof,action:z.literal("status")}).strict(),
+  z.object({...proof,action:z.literal("propose"),offerId,ownRoster:messageRecipientsSchema,peerRoster:messageRecipientsSchema}).strict(),
+  z.object({...proof,action:z.literal("accept"),offerId,ownRoster:messageRecipientsSchema,peerRoster:messageRecipientsSchema}).strict(),
+  z.object({...proof,action:z.literal("cancel"),offerId}).strict(),
+])
+export type ConsentRequest=z.infer<typeof consentRequestSchema>
+type ConsentOffer=Extract<ConsentRequest,{action:"propose"|"accept"}>
+export type ConsentProof=Omit<ConsentRequest,"signature"> & Partial<Pick<ConsentOffer,"offerId"|"ownRoster"|"peerRoster">>
+function roster(rows:ConsentOffer["ownRoster"]){
+  return [...rows].sort((a,b)=>a.deviceId<b.deviceId?-1:a.deviceId>b.deviceId?1:0).map(d=>[d.deviceId,d.ed25519,d.curve25519])
+}
+export function consentStatement(origin:string,actor:string,version:number,request:ConsentProof){
+  return JSON.stringify(["chatplus-e2ee-consent-v1",origin,actor,version,request.action,request.deviceId,request.peerAccountId,request.timestamp,request.nonce,request.offerId||"",request.ownRoster?roster(request.ownRoster):null,request.peerRoster?roster(request.peerRoster):null])
+}
+const common={activationAllowed:z.literal(false),encryptionActive:z.literal(false),plaintextBlocked:z.boolean()}
+export const consentStatusSchema=z.discriminatedUnion("state",[
+  z.object({...common,state:z.literal("none")}).strict(),
+  z.object({...common,state:z.literal("offered"),offerId,expiresAt:timestamp,proposedByMe:z.boolean()}).strict(),
+  z.object({...common,state:z.literal("agreed"),offerId,expiresAt:timestamp,proposedByMe:z.boolean()}).strict(),
+])
+export type ConsentStatus=z.infer<typeof consentStatusSchema>

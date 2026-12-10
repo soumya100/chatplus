@@ -16,7 +16,7 @@ function walk(directory) {
 test("the API route inventory is complete and every route exports an HTTP handler", () => {
   const apiRoot = path.join(root, "src/app/api");
   const routes = walk(apiRoot).filter(file => /route\.(ts|js)$/.test(file));
-  assert.equal(routes.length, 62, "update this inventory assertion when adding or removing API routes");
+  assert.equal(routes.length, 63, "update this inventory assertion when adding or removing API routes");
 
   for (const file of routes) {
     const source = fs.readFileSync(file, "utf8");
@@ -874,4 +874,16 @@ test("authenticated E2EE validation is explicitly staging-only and checks cipher
   assert.match(script,/redis\.hget\(/);
   assert.match(script,/revokeCreated/);
   assert.doesNotMatch(script,/redis\.(?:set|del|hset|flushdb)\(/);
+});
+
+
+test("experimental consent cannot activate or downgrade a conversation policy",()=>{
+  const route=read("src/app/api/e2ee/consent/route.ts");
+  const store=read("src/lib/e2ee/consent-store.ts");
+  assert.match(route,/E2EE_CONSENT_ENABLED/);
+  assert.match(route,/recentDeviceSession/);
+  assert.match(store,/current\.proposedTo~=actor/);
+  assert.match(store,/rosterMatches/);
+  assert.match(store,/activationAllowed=false,encryptionActive=false/);
+  assert.doesNotMatch(store,/redis\.call\("(?:SET|DEL|EXPIRE|PEXPIRE)",KEYS\[9\]/);
 });

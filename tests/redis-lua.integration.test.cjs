@@ -1022,3 +1022,47 @@ test("experimental ciphertext history is roster-bound, device-scoped, idempotent
   await redis(["SREM","friends:alice","bob"]);
   assert.equal((await call("history","removed-friend",{actor:"bob",device:other}))[0],0);
 });
+
+
+test("E2EE consent requires both distinct participants and exact rosters, expires, and never activates the plaintext latch",{skip:!enabled},async()=>{
+  await redis(["FLUSHDB"]);
+  const script=lua("src/lib/e2ee/consent-store.ts","consentAtomic");
+  const a={deviceId:"alice-device",ed25519:"sign-a",curve25519:"curve-a",revokedAt:null};
+  const b={deviceId:"bob-device",ed25519:"sign-b",curve25519:"curve-b",revokedAt:null};
+  const now=Date.now(),ttl=86400000,offer="offer-1";
+  await redis(["SET","user:alice",JSON.stringify({id:"alice",auth:{sessionVersion:2}})]);
+  await redis(["SET","user:bob",JSON.stringify({id:"bob",auth:{sessionVersion:3}})]);
+  await redis(["HSET","registry:alice",a.deviceId,JSON.stringify(a)]);
+  await redis(["HSET","registry:bob",b.deviceId,JSON.stringify(b)]);
+  await redis(["SADD","friends:alice","bob"]);
+  await redis(["SADD","friends:bob","alice"]);
+  const pub=d=>({deviceId:d.deviceId,ed25519:d.ed25519,curve25519:d.curve25519});
+  async function call(action,nonce,actor="alice",id=offer,time=now){
+    const peer=actor==="alice"?"bob":"alice",own=actor==="alice"?a:b,other=actor==="alice"?b:a;
+    const keys=["user:"+actor,"user:"+peer,"registry:"+actor,"registry:"+peer,"friends:"+actor,"friends:"+peer,"nonce:"+nonce,"consent:fixture","policy:fixture"];
+    const args=[actor,peer,actor==="alice"?"2":"3",own.deviceId,own.ed25519,own.curve25519,action,String(time),id,JSON.stringify([pub(own)]),JSON.stringify([pub(other)]),String(ttl)];
+    const [status,body]=(await evalLua(script,keys,args)).split("\n");return [Number(status),JSON.parse(body)];
+  }
+  assert.equal((await call("status","initial"))[1].state,"none");
+  assert.equal((await call("propose","p1"))[1].state,"offered");
+  assert.equal((await call("accept","self"))[0],-2);
+  assert.equal((await call("accept","wrong","bob","other-offer"))[0],-2);
+  assert.equal((await call("accept","accept","bob"))[1].state,"agreed");
+  assert.equal((await call("accept","accept","bob"))[0],-1);
+  assert.equal((await call("status","agreed"))[1].activationAllowed,false);
+  assert.equal(await redis(["EXISTS","policy:fixture"]),"0");
+  assert.equal((await call("cancel","withdraw","bob"))[1].state,"none");
+  assert.equal((await call("propose","p2"))[1].state,"offered");
+  await redis(["HSET","registry:bob","new-device",JSON.stringify({deviceId:"new-device",ed25519:"new-sign",curve25519:"new-curve",revokedAt:null})]);
+  assert.equal((await call("status","roster-change"))[1].state,"none");
+  assert.equal((await call("propose","partial"))[0],-3);
+  await redis(["HDEL","registry:bob","new-device"]);
+  assert.equal((await call("propose","p3"))[1].state,"offered");
+  assert.equal((await call("status","expired","alice",offer,now+ttl+1))[1].state,"none");
+  await redis(["SET","policy:fixture","reserved"]);
+  assert.equal((await call("propose","reserved"))[0],-4);
+  assert.equal((await call("status","reserved-status"))[1].plaintextBlocked,true);
+  assert.equal(await redis(["GET","policy:fixture"]),"reserved");
+  await redis(["SREM","friends:alice","bob"]);
+  assert.equal((await call("status","removed"))[0],0);
+});
