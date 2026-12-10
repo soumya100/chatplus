@@ -1,4 +1,7 @@
 import { authOptions } from "@/lib/auth"
+import { hasCurrentChatAccess } from "@/lib/chat-access"
+import { conversationPolicyKey, PLAINTEXT_POLICY_ERROR } from "@/lib/e2ee/conversation-policy"
+import { parseLegacyUploadScope } from "@/lib/e2ee/legacy-upload-contract"
 import { db } from "@/lib/db"
 import { rateLimit } from "@/lib/ratelimit"
 import { handleUpload } from "@vercel/blob/client"
@@ -76,23 +79,31 @@ export async function POST(request: Request) {
         const jsonResponse = await handleUpload({
             body,
             request,
-            onBeforeGenerateToken: async () => {
+            onBeforeGenerateToken: async (_pathname, clientPayload) => {
                 const session = await getServerSession(authOptions)
 
-                if (!session?.user?.id) {
+                if (!session?.user?.id || session.user.mfaPending) {
                     throw new Error("Unauthorized")
                 }
+
+                const { chatId } = parseLegacyUploadScope(clientPayload)
+                if (!(await hasCurrentChatAccess(db, chatId, session.user.id))) throw new Error("UPLOAD_FORBIDDEN")
+                if (await db.exists(conversationPolicyKey(chatId))) throw new Error("UPLOAD_POLICY_BLOCKED")
 
                 // Limit token creation per authenticated user to stop upload
                 // endpoint abuse before a Blob token is minted.
                 const quota = await rateLimit(session.user.id, "blob_upload", { limit: 10, windowSeconds: 60 * 60 })
                 if (!quota.success) throw new Error("UPLOAD_RATE_LIMITED")
 
+                // Recheck after the asynchronous quota operation. A token
+                // already issued before reservation cannot be revoked here.
+                if (!(await hasCurrentChatAccess(db, chatId, session.user.id))) throw new Error("UPLOAD_FORBIDDEN")
+                if (await db.exists(conversationPolicyKey(chatId))) throw new Error("UPLOAD_POLICY_BLOCKED")
                 return {
                     allowedContentTypes: ALLOWED_CONTENT_TYPES,
                     maximumSizeInBytes: MAX_UPLOAD_SIZE,
                     addRandomSuffix: true,
-                    tokenPayload: JSON.stringify({ userId: session.user.id })
+                    tokenPayload: JSON.stringify({ userId: session.user.id, chatId, purpose: "legacy-chat-attachment-v1" })
                 }
             }
         })
@@ -114,11 +125,8 @@ export async function POST(request: Request) {
         return Response.json(jsonResponse)
     } catch (error) {
         const message = error instanceof Error ? error.message : "Unable to initialize upload"
-        console.error("File upload initialization error:", message)
-
-        return Response.json(
-            { error: message },
-            { status: message === "Unauthorized" ? 401 : message === "UPLOAD_RATE_LIMITED" ? 429 : 400 }
-        )
+        const status = message === "Unauthorized" ? 401 : message === "UPLOAD_FORBIDDEN" ? 403 : message === "UPLOAD_POLICY_BLOCKED" ? 409 : message === "UPLOAD_RATE_LIMITED" ? 429 : 400
+        const safeMessage = message === "UPLOAD_POLICY_BLOCKED" ? PLAINTEXT_POLICY_ERROR : message === "UPLOAD_SCOPE_REQUIRED" ? "Conversation required. Refresh the application and retry." : message === "UPLOAD_FORBIDDEN" ? "Forbidden" : message === "Unauthorized" ? "Unauthorized" : message === "UPLOAD_RATE_LIMITED" ? "Upload limit reached." : "Unable to initialize upload. Check the file format and size."
+        return Response.json({ error: safeMessage }, { status, headers: { "Cache-Control": "private, no-store" } })
     }
 }

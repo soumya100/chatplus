@@ -304,7 +304,8 @@ test("avatar: validates payload, updates only the caller's record", async () => 
 
 // -------------------------------------------------------------------- upload
 test("upload: issues client tokens only for authenticated sessions with a bounded allow-list", async () => {
-  const validPayload = { type: "blob.generate-client-token", payload: { pathname: "a.png", callbackUrl: "http://localhost/api/upload" } };
+  const clientPayload=JSON.stringify({version:1,chatId:"owner--member"});
+  const validPayload = { type: "blob.generate-client-token", payload: { pathname: "a.png", callbackUrl: "http://localhost/api/upload",clientPayload } };
   h.reset({ session: null });
   const unauth = await status(await upload.POST(h.request(validPayload)));
   assert.equal(unauth.status, 401);
@@ -312,6 +313,7 @@ test("upload: issues client tokens only for authenticated sessions with a bounde
   const invalid = await status(await upload.POST(h.request({ nope: true })));
   assert.equal(invalid.status, 400, "payload without a type is rejected");
   h.reset();
+  h.seedSet("user:owner:friends",["member"]);
   const ok = await status(await upload.POST(h.request(validPayload)));
   assert.equal(ok.status, 200);
   const config = h.uploadConfigs[0];
@@ -338,7 +340,7 @@ test("upload: issues client tokens only for authenticated sessions with a bounde
   }
   const uploadProbe = (extension, contentType) => ({
     type: "blob.generate-client-token",
-    payload: { pathname: `a.${extension}`, callbackUrl: "http://localhost/api/upload", contentType },
+    payload: { pathname: `a.${extension}`, callbackUrl: "http://localhost/api/upload", contentType,clientPayload },
   });
   const rejectionProbes = [
     { label: "SVG", extension: "sv" + "g", contentType: browserActiveTypes[0] },
@@ -369,7 +371,7 @@ test("uploadMedia classifies media by MIME type first and only falls back to the
   ];
   for (const { name, type, expected, uploadType } of classificationCases) {
     h.reset();
-    const blob = await uploadMedia(new File(["media-bytes"], name, { type }));
+    const blob = await uploadMedia(new File(["media-bytes"], name, { type }),"owner--member");
     assert.equal(blob.mediaType, expected, `${name} (${type}) must classify as ${expected}`);
     assert.equal(h.uploadCalls.length, 1, `${name} must reach blob storage exactly once`);
     assert.equal(h.uploadCalls[0].body.type, uploadType, `the original content type must reach blob storage for ${name}`);
@@ -378,12 +380,12 @@ test("uploadMedia classifies media by MIME type first and only falls back to the
   // Documents keep the "file" classification; a missing generic content type
   // is replaced by the canonical document type reaching storage.
   h.reset();
-  const pdf = await uploadMedia(new File(["pdf-bytes"], "spec.pdf", { type: "application/pdf" }));
+  const pdf = await uploadMedia(new File(["pdf-bytes"], "spec.pdf", { type: "application/pdf" }),"owner--member");
   assert.equal(pdf.mediaType, "file");
   assert.equal(h.uploadCalls[0].body.type, "application/pdf");
 
   h.reset();
-  const unlabeled = await uploadMedia(new File(["pdf-bytes"], "spec.pdf"));
+  const unlabeled = await uploadMedia(new File(["pdf-bytes"], "spec.pdf"),"owner--member");
   assert.equal(unlabeled.mediaType, "file", "no MIME and a document extension stays a file");
   assert.equal(h.uploadCalls[0].body.type, "application/pdf", "the canonical document type is substituted");
 });
@@ -397,7 +399,7 @@ test("uploadMedia keeps the allow-list and the 30 MB ceiling intact", async () =
   for (const [name, type] of [["evil.html", "text/html"], ["evil.svg", "image/svg+xml"]]) {
     h.reset();
     await assert.rejects(
-      () => uploadMedia(new File(["<script/>"], name, { type })),
+      () => uploadMedia(new File(["<script/>"], name, { type }),"owner--member"),
       /not supported/,
       `${name} (${type}) must remain rejected`
     );
@@ -406,7 +408,7 @@ test("uploadMedia keeps the allow-list and the 30 MB ceiling intact", async () =
 
   h.reset();
   await assert.rejects(
-    () => uploadMedia(new File(["x"], "voice.webm")),
+    () => uploadMedia(new File(["x"], "voice.webm"),"owner--member"),
     /not supported/,
     "an extension without a usable MIME type must not admit a media upload"
   );
@@ -414,7 +416,7 @@ test("uploadMedia keeps the allow-list and the 30 MB ceiling intact", async () =
 
   h.reset();
   await assert.rejects(
-    () => uploadMedia(new File([new ArrayBuffer(30 * 1024 * 1024 + 1)], "huge.mp4", { type: "video/mp4" })),
+    () => uploadMedia(new File([new ArrayBuffer(30 * 1024 * 1024 + 1)], "huge.mp4", { type: "video/mp4" }),"owner--member"),
     /30MB/,
     "the 30 MB ceiling must hold"
   );
@@ -470,4 +472,39 @@ test("experimental ciphertext wakeup channel is exact-account scoped, flag gated
     process.env.E2EE_EXPERIMENTAL_MESSAGES_ENABLED="false";
     assert.equal((await channel("private-e2ee-wakeup__owner")).status,403);
   }finally{for(const [k,v] of Object.entries(old)){if(v===undefined)delete process.env[k];else process.env[k]=v;}}
+});
+
+
+test("chat upload tokens require a valid legacy destination and reject reserved aliases independently of flags",async()=>{
+  h.reset();
+  h.seedSet("user:owner:friends",["member"]);
+  h.seedSet("user:member:friends",["owner"]);
+  const {conversationPolicyKey}=h.loadRoute("src/lib/e2ee/conversation-policy.ts");
+  const token=(clientPayload)=>upload.POST(h.request({type:"blob.generate-client-token",payload:{pathname:"attachment.png",clientPayload}}));
+  const scope=chatId=>JSON.stringify({version:1,chatId});
+  for(const payload of [undefined,"{}",scope("owner--owner"),scope("owner--member--other"),JSON.stringify({version:1,chatId:"owner--member",extra:true})])assert.equal((await token(payload)).status,400);
+  assert.equal((await token(scope("owner--other"))).status,403);
+  assert.equal((await token(scope("member--other"))).status,403);
+  assert.equal((await token(scope("group--g1"))).status,403);
+  h.setSession("owner","Owner",{mfaPending:true});
+  assert.equal((await token(scope("owner--member"))).status,401);
+  h.setSession("owner");
+  h.seedKv(conversationPolicyKey("owner--member"),"reserved");
+  assert.equal((await token(scope("owner--member"))).status,409);
+  assert.equal((await token(scope("member--owner"))).status,409);
+  assert.equal(h.uploadConfigs.length,0);
+  h.seedSet("group:g1:members",["owner"]);
+  assert.equal((await token(scope("group--g1"))).status,200);
+  const metadata=JSON.parse(h.uploadConfigs[0].tokenPayload);
+  assert.deepEqual(metadata,{userId:"owner",chatId:"group--g1",purpose:"legacy-chat-attachment-v1"});
+});
+
+test("chat media client forwards explicit destination and rejects missing scope before upload",async()=>{
+  h.reset();
+  const {uploadMedia}=h.loadRoute("src/lib/mediaUpload.ts");
+  const file=new File(["fixture"],"test.png",{type:"image/png"});
+  await assert.rejects(()=>uploadMedia(file));
+  assert.equal(h.uploadCalls.length,0);
+  await uploadMedia(file,"owner--member");
+  assert.deepEqual(JSON.parse(h.uploadCalls[0].options.clientPayload),{version:1,chatId:"owner--member"});
 });

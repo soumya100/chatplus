@@ -86,7 +86,7 @@ const ChatInput: FC<ChatInputProps> = ({
       setIsLoading(true)
       try {
         if (beforePlaintextSend) await beforePlaintextSend()
-        const uploadRes = await uploadMedia(file)
+        const uploadRes = await uploadMedia(file, chatId)
         const mediaPayload = {
           mediaUrl: uploadRes.url,
           mediaType: 'audio' as const,
@@ -120,7 +120,7 @@ const ChatInput: FC<ChatInputProps> = ({
       setIsLoading(true)
       try {
         if (beforePlaintextSend) await beforePlaintextSend()
-        const uploadRes = await uploadMedia(file)
+        const uploadRes = await uploadMedia(file, chatId)
         const mediaPayload = {
           mediaUrl: uploadRes.url,
           mediaType: 'video-note' as const,
@@ -233,7 +233,7 @@ const ChatInput: FC<ChatInputProps> = ({
 
       // Upload attachment if present via decoupled upload helper
       if (attachment) {
-        const uploadRes = attachment.uploaded || await uploadMedia(attachment.file)
+        const uploadRes = attachment.uploaded || await uploadMedia(attachment.file, chatId)
         if (!attachment.uploaded) {
           setAttachment(previous => previous ? { ...previous, uploaded: uploadRes } : previous)
         }

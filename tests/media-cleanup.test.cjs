@@ -62,11 +62,12 @@ test("media cleanup: scheduled endpoint rejects unauthenticated callers", async 
 
 test("upload: completed but unclaimed Blob uploads enter the orphan index", async () => {
   h.reset();
+  h.seedSet("user:owner:friends",["member"]);
   const url = "https://bucket.public.blob.vercel-storage.com/abandoned.png";
   const request = new Request("http://localhost/api/upload", {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ type: "blob.upload-completed", payload: { files: [{ url, contentType: "image/png" }] } }),
+    body: JSON.stringify({ type: "blob.upload-completed", payload: { clientPayload:JSON.stringify({version:1,chatId:"owner--member"}),files: [{ url, contentType: "image/png" }] } }),
   });
   const result = await upload.POST(request);
   assert.equal(result.status, 200);
@@ -75,6 +76,7 @@ test("upload: completed but unclaimed Blob uploads enter the orphan index", asyn
 
 test("upload: rejects URLs that only contain the trusted Blob domain as a substring", async () => {
   h.reset();
+  h.seedSet("user:owner:friends",["member"]);
   const forgedUrls = [
     "https://evil.example/.public.blob.vercel-storage.com/file.png",
     "https://evil.public.blob.vercel-storage.com.attacker.example/file.png",
@@ -86,7 +88,7 @@ test("upload: rejects URLs that only contain the trusted Blob domain as a substr
   const request = new Request("http://localhost/api/upload", {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ type: "blob.upload-completed", payload: { files: forgedUrls.map(url => ({ url, contentType: "image/png" })) } }),
+    body: JSON.stringify({ type: "blob.upload-completed", payload: { clientPayload:JSON.stringify({version:1,chatId:"owner--member"}),files: forgedUrls.map(url => ({ url, contentType: "image/png" })) } }),
   });
   const result = await upload.POST(request);
   assert.equal(result.status, 200);

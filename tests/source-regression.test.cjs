@@ -1137,3 +1137,17 @@ test("experimental ciphertext delivery uses only an account-scoped wakeup and bo
   assert.match(ui,/inFlight\.current/);
   assert.match(ui,/ActiveExperimentalConversation key=\{JSON\.stringify\(\[identity,props\.peerId\]\)\}/);
 });
+
+
+test("legacy media tokens require conversation scope and policy rechecks before issuance",()=>{
+  const route=read("src/app/api/upload/route.ts");
+  const helper=read("src/lib/mediaUpload.ts");
+  const input=read("src/components/Chat/ChatInput.tsx");
+  assert.match(route,/parseLegacyUploadScope\(clientPayload\)/);
+  assert.equal((route.match(/await db\.exists\(conversationPolicyKey\(chatId\)\)/g)||[]).length,2);
+  assert.match(route,/hasCurrentChatAccess\(db, chatId, session\.user\.id\)/);
+  assert.match(route,/session\.user\.mfaPending/);
+  assert.match(helper,/clientPayload: JSON\.stringify\(scope\)/);
+  assert.equal((input.match(/uploadMedia\(file, chatId\)/g)||[]).length,2);
+  assert.match(input,/uploadMedia\(attachment\.file, chatId\)/);
+});

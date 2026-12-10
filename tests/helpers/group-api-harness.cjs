@@ -766,7 +766,7 @@ const blobClient = {
     if (!body || typeof body !== "object" || !body.type) {
       throw new Error("Invalid upload payload");
     }
-    const config = await onBeforeGenerateToken();
+    const config = await onBeforeGenerateToken(body.payload?.pathname, body.payload?.clientPayload);
     uploadConfigs.push(config);
     return { type: body.type, token: "test-upload-token", ...config };
   },
