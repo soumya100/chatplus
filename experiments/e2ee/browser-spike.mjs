@@ -179,6 +179,141 @@ async function decrypt(page, event, roomId = room) {
   }, { event, roomId });
 }
 
+// Native Matrix SAS interoperability, using only disposable local browsers.
+// No application trust is granted by this fixture. The test driver stands in
+// for two human decisions; never automatically compare/confirm in production.
+async function exerciseNativeSas(a,b,{cancel}){
+  const prefix="m.key.verification.";
+  const expectedTypes=new Set(["request","ready","start","accept","key","mac","done","cancel"].map(s=>prefix+s));
+  let flow;
+  async function relay(from,to,sender,recipient,packet,expected,mark=false){
+    assert.ok(packet,"Expected native SDK verification request");
+    assert.equal(packet.event_type,prefix+expected);
+    assert.ok(expectedTypes.has(packet.event_type));
+    const body=JSON.parse(packet.body);
+    assert.deepEqual(Object.keys(body.messages),[recipient.user]);
+    assert.deepEqual(Object.keys(body.messages[recipient.user]),[recipient.device]);
+    const content=body.messages[recipient.user][recipient.device];
+    assert.equal(content.transaction_id,flow,"Native SAS transaction must remain bound to this flow");
+    await to.evaluate(async ({sender,type,content})=>{
+      const {sdk,machine}=globalThis.fixture;
+      await machine.receiveSyncChanges(JSON.stringify([{sender:sender.user,type,content}]),new sdk.DeviceLists(),new Map());
+    },{sender,type:packet.event_type,content});
+    if(mark)await from.evaluate(async id=>{const {sdk,machine}=globalThis.fixture;await machine.markRequestAsSent(id,sdk.RequestType.ToDevice,"{}");},packet.id);
+  }
+  const initial=await a.evaluate(async recipient=>{
+    const {sdk,machine}=globalThis.fixture;
+    const device=await machine.getDevice(new sdk.UserId(recipient.user),new sdk.DeviceId(recipient.device));
+    if(!device||device.isLocallyTrusted())throw Error("SAS must start with a known but untrusted device");
+    const [request,packet]=await device.requestVerification([sdk.VerificationMethod.SasV1]);
+    return {flow:request.flowId,packet:{id:packet.id,event_type:packet.event_type,body:packet.body}};
+  },bob);
+  flow=initial.flow;
+  assert.match(flow,/^[a-f0-9]+$/);
+  await relay(a,b,alice,bob,initial.packet,"request");
+  const ready=await b.evaluate(({flow,sender})=>{
+    const {sdk,machine}=globalThis.fixture;
+    const request=machine.getVerificationRequest(new sdk.UserId(sender.user),flow);
+    if(!request||request.otherDeviceId?.toString()!==sender.device||request.isDone()||request.isCancelled())throw Error("Invalid incoming SAS request");
+    const packet=request.acceptWithMethods([sdk.VerificationMethod.SasV1]);
+    return {id:packet.id,event_type:packet.event_type,body:packet.body};
+  },{flow,sender:alice});
+  await relay(b,a,bob,alice,ready,"ready");
+  const start=await b.evaluate(async ({flow,sender})=>{
+    const {sdk,machine}=globalThis.fixture;
+    const request=machine.getVerificationRequest(new sdk.UserId(sender.user),flow);
+    const result=await request.startSas();
+    if(!result)throw Error("SAS start failed");
+    const [sas,packet]=result;
+    if(sas.otherDeviceId.toString()!==sender.device)throw Error("Unexpected SAS peer");
+    return {id:packet.id,event_type:packet.event_type,body:packet.body};
+  },{flow,sender:alice});
+  await relay(b,a,bob,alice,start,"start");
+  const accept=await a.evaluate(({flow,sender})=>{
+    const {sdk,machine}=globalThis.fixture;
+    const sas=machine.getVerification(new sdk.UserId(sender.user),flow);
+    if(!(sas instanceof sdk.Sas)||sas.otherDeviceId.toString()!==sender.device)throw Error("Unexpected SAS flow");
+    const packet=sas.accept();
+    return {id:packet.id,event_type:packet.event_type,body:packet.body};
+  },{flow,sender:bob});
+  await relay(a,b,alice,bob,accept,"accept");
+  async function outgoing(page,recipient,event){
+    return page.evaluate(async ({flow,recipient,event})=>{
+      const {sdk,machine}=globalThis.fixture;
+      const rows=(await machine.outgoingRequests()).filter(r=>r instanceof sdk.ToDeviceRequest&&r.event_type===event&&JSON.parse(r.body).messages[recipient.user]?.[recipient.device]?.transaction_id===flow);
+      if(rows.length!==1)throw Error("Expected exactly one current-flow outgoing verification event");
+      const packet=rows[0];
+      return {id:packet.id,event_type:packet.event_type,body:packet.body};
+    },{flow,recipient,event:prefix+event});
+  }
+  await relay(b,a,bob,alice,await outgoing(b,alice,"key"),"key",true);
+  await relay(a,b,alice,bob,await outgoing(a,bob,"key"),"key",true);
+  async function state(page,peer){
+    return page.evaluate(async ({flow,peer})=>{
+      const {sdk,machine}=globalThis.fixture;
+      const sas=machine.getVerification(new sdk.UserId(peer.user),flow);
+      const request=machine.getVerificationRequest(new sdk.UserId(peer.user),flow);
+      const device=await machine.getDevice(new sdk.UserId(peer.user),new sdk.DeviceId(peer.device));
+      if(!(sas instanceof sdk.Sas)||!request||!device||sas.otherDeviceId.toString()!==peer.device)throw Error("Unexpected SAS state");
+      return {emoji:Array.from(sas.emojiIndex()||[]),decimals:Array.from(sas.decimals()||[]),present:sas.canBePresented(),confirmed:sas.haveWeConfirmed(),done:sas.isDone()&&request.isDone(),cancelled:sas.isCancelled()&&request.isCancelled(),trusted:device.isLocallyTrusted()};
+    },{flow,peer});
+  }
+  const beforeA=await state(a,bob),beforeB=await state(b,alice);
+  assert.equal(beforeA.present,true);
+  assert.equal(beforeB.present,true);
+  assert.equal(beforeA.emoji.length,7);
+  assert.equal(beforeA.decimals.length,3);
+  assert.deepEqual(beforeA.emoji,beforeB.emoji);
+  assert.deepEqual(beforeA.decimals,beforeB.decimals);
+  for(const before of [beforeA,beforeB]){
+    assert.equal(before.confirmed,false);
+    assert.equal(before.done,false);
+    assert.equal(before.trusted,false,"Presentation is not verification");
+  }
+  if(cancel){
+    const packet=await a.evaluate(({flow,peer})=>{
+      const {sdk,machine}=globalThis.fixture;
+      const sas=machine.getVerification(new sdk.UserId(peer.user),flow);
+      const packet=sas.cancelWithCode("m.mismatched_sas");
+      return {id:packet.id,event_type:packet.event_type,body:packet.body};
+    },{flow,peer:bob});
+    await relay(a,b,alice,bob,packet,"cancel");
+    for(const after of [await state(a,bob),await state(b,alice)]){
+      assert.equal(after.cancelled,true);
+      assert.equal(after.done,false);
+      assert.equal(after.trusted,false,"Mismatch must not grant trust");
+    }
+    return;
+  }
+  async function confirm(page,peer){
+    return page.evaluate(async ({flow,peer})=>{
+      const {sdk,machine}=globalThis.fixture;
+      const sas=machine.getVerification(new sdk.UserId(peer.user),flow);
+      if(!sas.canBePresented()||sas.isCancelled()||sas.timedOut())throw Error("Cannot confirm current SAS");
+      const requests=await sas.confirm();
+      if(requests.some(r=>!(r instanceof sdk.ToDeviceRequest)))throw Error("Unexpected cross-signing or room upload");
+      return requests.map(r=>({id:r.id,event_type:r.event_type,body:r.body}));
+    },{flow,peer});
+  }
+  // In production this is two explicit independent human actions.
+  const aConfirmed=await confirm(a,bob);
+  assert.deepEqual(aConfirmed.map(r=>r.event_type),[prefix+"mac"]);
+  await relay(a,b,alice,bob,aConfirmed[0],"mac");
+  const one=await state(b,alice);
+  assert.equal(one.done,false,"One-sided confirmation must not finish SAS");
+  assert.equal(one.trusted,false);
+  const bConfirmed=await confirm(b,alice);
+  assert.deepEqual(bConfirmed.map(r=>r.event_type),[prefix+"mac",prefix+"done"]);
+  await relay(b,a,bob,alice,bConfirmed[0],"mac");
+  await relay(b,a,bob,alice,bConfirmed[1],"done");
+  await relay(a,b,alice,bob,await outgoing(a,bob,"done"),"done",true);
+  for(const after of [await state(a,bob),await state(b,alice)]){
+    assert.equal(after.done,true);
+    assert.equal(after.cancelled,false);
+    assert.equal(after.trusted,true,"Native SAS completion must establish local device trust");
+  }
+}
+
 async function scenario(name, engine, options = {}) {
   const browser = await engine.launch();
   try {
@@ -218,6 +353,9 @@ async function scenario(name, engine, options = {}) {
     assert.equal(prekeyPolicy.verifyRefillUpload(changedRefill,{...aIdentity,revokedAt:null},alice.user),false);
     await learn(a, bob, bBundle);
     await learn(b, alice, aBundle);
+    await exerciseNativeSas(a,b,{cancel:true});
+    await exerciseNativeSas(a,b,{cancel:false});
+    console.log(name+": native SAS mismatch cancellation, independent comparison and mutual verification PASS");
     assert.equal(await comparePeerIdentity(a, bob, { ...bIdentity, ed25519: aIdentity.ed25519 }), false, "mismatched independently obtained key must not be trusted");
     assert.equal(await comparePeerIdentity(a, bob, bIdentity), true);
     assert.equal(await comparePeerIdentity(b, alice, aIdentity), true);
