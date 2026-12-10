@@ -5,6 +5,7 @@ import {friendshipGenerationKey} from "./friendship-generation"
 import {conversationPolicyKey} from "./conversation-policy"
 import {CONSENT_TTL_MS,consentStatusSchema,type ConsentRequest} from "./consent-contract"
 import {verifyConsent} from "./consent-policy"
+import {matrixUserForAccount} from "./prekey-policy"
 
 const digest=(value:string)=>createHash("sha256").update(value).digest("hex")
 const registry=(id:string)=>"e2ee:devices:"+digest(id)
@@ -76,8 +77,38 @@ if current then
     current=nil
   end
 end
+-- Read only: KEYS[11..14] contain both legacy aliases and outboxes;
+-- KEYS[15..] are explicit bundle keys. Never construct Redis keys in Lua.
+local function allPublished()
+  if not current or current.state~="agreed" then return false end
+  local index=cjson.decode(ARGV[13])
+  local function published(account,roster)
+    for _,d in ipairs(roster) do
+      local match=nil
+      for i,entry in ipairs(index) do
+        if entry.accountId==account and entry.deviceId==d.deviceId then
+          if match then return false end
+          match={key=KEYS[14+i],user=entry.matrixUser}
+        end
+      end
+      if not match or not match.key then return false end
+      local raw=redis.call("GET",match.key)
+      if not raw then return false end
+      local ok,bundle=pcall(cjson.decode,raw)
+      if not ok or type(bundle)~="table" or type(bundle.device_keys)~="table" then return false end
+      local keys=bundle.device_keys
+      if keys.user_id~=match.user or keys.device_id~=d.deviceId or type(keys.keys)~="table" or
+        keys.keys["ed25519:"..d.deviceId]~=d.ed25519 or keys.keys["curve25519:"..d.deviceId]~=d.curve25519 then return false end
+    end
+    return true
+  end
+  return published(current.proposedBy,current.proposerRoster) and published(current.proposedTo,current.peerRoster)
+end
 local function view()
-  local result={state="none",activationAllowed=false,encryptionActive=false,plaintextBlocked=redis.call("EXISTS",KEYS[9])==1}
+  local result={state="none",activationAllowed=false,encryptionActive=false,plaintextBlocked=redis.call("EXISTS",KEYS[9])==1,
+    readiness={mutualConsent=current~=nil and current.state=="agreed",publishedDeviceKeys=allPublished(),
+      legacyHistoryEmpty=redis.call("ZCARD",KEYS[11])==0 and redis.call("ZCARD",KEYS[12])==0,
+      legacyOutboxEmpty=redis.call("ZCARD",KEYS[13])==0 and redis.call("ZCARD",KEYS[14])==0}}
   if current then
     result.state=current.state
     result.offerId=current.offerId
@@ -118,15 +149,22 @@ return view()
 `
 
 export async function processConsent(origin:string,actor:string,version:number,request:ConsentRequest){
-  const own=(await listRegisteredDevices(actor)).find(d=>d.deviceId===request.deviceId)
+  const ownDevices=await listRegisteredDevices(actor)
+  const own=ownDevices.find(d=>d.deviceId===request.deviceId)
   if(!own||!verifyConsent(origin,actor,version,request,own))return {status:0,body:{}}
   const peer=request.peerAccountId
+  const peerDevices=await listRegisteredDevices(peer)
+  const bundles=[...ownDevices.filter(d=>d.revokedAt===null).map(d=>({accountId:actor,deviceId:d.deviceId,matrixUser:matrixUserForAccount(origin,actor)})),...peerDevices.filter(d=>d.revokedAt===null).map(d=>({accountId:peer,deviceId:d.deviceId,matrixUser:matrixUserForAccount(origin,peer)}))]
+  const canonical=[actor,peer].sort().join("--")
+  const reverse=[actor,peer].sort().reverse().join("--")
   const keys=["user:"+actor,"user:"+peer,registry(actor),registry(peer),"user:"+actor+":friends","user:"+peer+":friends",
     "e2ee:consent-nonce:"+digest(JSON.stringify([actor,own.deviceId,request.nonce])),
-    "e2ee:conversation-consent:"+digest(JSON.stringify([origin,...[actor,peer].sort()])),conversationPolicyKey([actor,peer].sort().join("--")),friendshipGenerationKey(actor,peer)]
+    "e2ee:conversation-consent:"+digest(JSON.stringify([origin,...[actor,peer].sort()])),conversationPolicyKey([actor,peer].sort().join("--")),friendshipGenerationKey(actor,peer),
+    `chat:${canonical}:messages`,`chat:${reverse}:messages`,`chat:${canonical}:delivery:outbox`,`chat:${reverse}:delivery:outbox`,
+    ...bundles.map(d=>"e2ee:initial-keys:"+digest(JSON.stringify([d.accountId,d.deviceId])))]
   const [status,raw]=await db.eval(consentAtomic,keys,[actor,peer,String(version),own.deviceId,own.ed25519,own.curve25519,request.action,String(Date.now()),
     "offerId" in request?request.offerId:"","ownRoster" in request?JSON.stringify(request.ownRoster):"[]",
-    "peerRoster" in request?JSON.stringify(request.peerRoster):"[]",String(CONSENT_TTL_MS)]) as [number|string,unknown]
+    "peerRoster" in request?JSON.stringify(request.peerRoster):"[]",String(CONSENT_TTL_MS),JSON.stringify(bundles)]) as [number|string,unknown]
   if(Number(status)!==1)return {status:Number(status),body:{}}
   return {status:1,body:consentStatusSchema.parse(typeof raw==="string"?JSON.parse(raw):raw)}
 }

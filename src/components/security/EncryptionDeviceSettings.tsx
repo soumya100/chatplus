@@ -338,6 +338,18 @@ export default function EncryptionDeviceSettings() {
             <p className="text-xs text-slate-500 dark:text-zinc-400">Preparation only. Mutual consent does not activate encryption or change existing chats. Approval expires after 24 hours or when account sessions or registered device identities change.</p>
             <p role="status" className="text-sm font-medium">{!consent?"Check consent status":consent.plaintextBlocked?"Conversation reserved — activation unavailable":consent.state==="none"?"No active proposal":consent.state==="agreed"?"Both participants agreed — activation unavailable":consent.proposedByMe?"Waiting for peer approval":"Peer has proposed encryption"}</p>
             {consent && consent.state!=="none" && <p className="text-xs text-slate-500">Expires {new Date(consent.expiresAt).toLocaleString()}</p>}
+            {consent && <div className="space-y-2 rounded-lg border border-slate-200 p-3 dark:border-zinc-700" aria-label="Encryption preparation checks">
+              <p className="text-xs font-semibold">Server preparation checks</p>
+              {([
+                ["Mutual consent current",consent.readiness.mutualConsent],
+                ["Published keys for all agreed devices",consent.readiness.publishedDeviceKeys],
+                ["No legacy history in either chat ID",consent.readiness.legacyHistoryEmpty],
+                ["No pending legacy delivery",consent.readiness.legacyOutboxEmpty],
+              ] as const).map(([label,passed])=><div key={label} className="flex justify-between gap-2 text-xs">
+                <span>{label}</span><span className={passed?"font-medium text-emerald-700 dark:text-emerald-300":"font-medium text-amber-700 dark:text-amber-300"}>{passed?"Pass":"Pending"}</span>
+              </div>)}
+              <p className="text-xs text-slate-500 dark:text-zinc-400">Checks are a snapshot, not permission to activate encryption. Published keys do not prove session readiness or key receipt. Real chat activation is unavailable.</p>
+            </div>}
             <button type="button" disabled={busy} onClick={()=>void consentAction("status")} className="min-h-[44px] rounded-xl border px-3 text-sm font-medium disabled:opacity-50">Refresh consent status</button>
             {consent && !consent.plaintextBlocked && (consent.state==="none" || (consent.state==="offered" && !consent.proposedByMe)) && <>
               <label className="flex items-start gap-2 text-sm"><input type="checkbox" checked={consentConfirmed} disabled={busy} onChange={event=>setConsentConfirmed(event.target.checked)}/>I agree to prepare encrypted messaging with the compared devices. I understand this does not activate encryption.</label>

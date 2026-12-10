@@ -22,7 +22,8 @@ function roster(rows:ConsentOffer["ownRoster"]){
 export function consentStatement(origin:string,actor:string,version:number,request:ConsentProof){
   return JSON.stringify(["chatplus-e2ee-consent-v1",origin,actor,version,request.action,request.deviceId,request.peerAccountId,request.timestamp,request.nonce,request.offerId||"",request.ownRoster?roster(request.ownRoster):null,request.peerRoster?roster(request.peerRoster):null])
 }
-const common={activationAllowed:z.literal(false),encryptionActive:z.literal(false),plaintextBlocked:z.boolean()}
+export const readinessSchema=z.object({mutualConsent:z.boolean(),publishedDeviceKeys:z.boolean(),legacyHistoryEmpty:z.boolean(),legacyOutboxEmpty:z.boolean()}).strict()
+const common={activationAllowed:z.literal(false),encryptionActive:z.literal(false),plaintextBlocked:z.boolean(),readiness:readinessSchema}
 export const consentStatusSchema=z.discriminatedUnion("state",[
   z.object({...common,state:z.literal("none")}).strict(),
   z.object({...common,state:z.literal("offered"),offerId,expiresAt:timestamp,proposedByMe:z.boolean()}).strict(),

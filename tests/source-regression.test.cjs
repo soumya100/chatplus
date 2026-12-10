@@ -907,3 +907,14 @@ test("direct chat security mode gates legacy mounting, offline replay and upload
   assert.match(experimental,/readExperimentalMessages/);
   assert.doesNotMatch(experimental,/api\/message\/send|uploadMedia|enqueueOfflineMessage|pusherClient/);
 });
+
+
+test("consent readiness is read-only and direct plaintext broadcast rechecks the latch",()=>{
+  const store=read("src/lib/e2ee/consent-store.ts");
+  const send=read("src/app/api/message/send/route.ts");
+  assert.match(store,/legacyHistoryEmpty=redis\.call\("ZCARD",KEYS\[11\]\)==0 and redis\.call\("ZCARD",KEYS\[12\]\)==0/);
+  assert.match(store,/legacyOutboxEmpty=redis\.call\("ZCARD",KEYS\[13\]\)==0 and redis\.call\("ZCARD",KEYS\[14\]\)==0/);
+  assert.match(store,/publishedDeviceKeys=allPublished\(\)/);
+  assert.match(store,/activationAllowed=false,encryptionActive=false/);
+  assert.match(send,/operation = 'broadcast direct message'\s+if \(await db\.exists\(conversationPolicyKey\(chatId\)\)\) return new Response\(PLAINTEXT_POLICY_ERROR/);
+});

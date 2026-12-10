@@ -232,6 +232,7 @@ export async function POST(req: Request) {
         if (existingDirectSend) {
             const priorFingerprint = await db.get(`${directIdempotencyKey}:fingerprint`)
             if (priorFingerprint && priorFingerprint !== fingerprint) return new Response("Idempotency key was already used with a different message payload", { status: 409 })
+            if (await db.exists(conversationPolicyKey(chatId))) return new Response(PLAINTEXT_POLICY_ERROR, { status: 409 })
             return Response.json(typeof existingDirectSend === "string" ? JSON.parse(existingDirectSend) : existingDirectSend)
         }
         if (!(await isValidReplyTarget(chatId, payload.replyTo))) {
@@ -269,11 +270,18 @@ export async function POST(req: Request) {
         const persisted = await persistMessageOnce({ senderId: session.user.id, chatId, requestId, fingerprint, outboxRecord: deliveryRecord, message, recipientIds: [friendId] })
         if (persisted.blocked) return new Response(PLAINTEXT_POLICY_ERROR, { status: 409 })
         if (persisted.conflict) return new Response("Idempotency key was already used with a different message payload", { status: 409 })
-        if (!persisted.created) return Response.json(persisted.message)
+        if (!persisted.created) {
+            if (await db.exists(conversationPolicyKey(chatId))) return new Response(PLAINTEXT_POLICY_ERROR, { status: 409 })
+            return Response.json(persisted.message)
+        }
 
         // Realtime delivery is durable: the chat event is removed from the
         // outbox only after Pusher accepts it. History reconnect retries it.
+        // Recheck before publishing plaintext on chat and private notification channels.
+        // A future activation transaction must additionally drain in-flight sends;
+        // a Redis check cannot be atomic with an external provider request.
         operation = 'broadcast direct message'
+        if (await db.exists(conversationPolicyKey(chatId))) return new Response(PLAINTEXT_POLICY_ERROR, { status: 409 })
         const broadcastResults = await Promise.allSettled([
             pusherServer.trigger(toPusherKey(`private-chat:${chatId}`), 'incoming-message', pusherMessage),
             pusherServer.trigger(toPusherKey(`private-user:${friendId}:chats`), 'new_message', {

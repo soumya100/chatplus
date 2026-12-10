@@ -1039,8 +1039,8 @@ test("E2EE consent requires both distinct participants and exact rosters, expire
   const pub=d=>({deviceId:d.deviceId,ed25519:d.ed25519,curve25519:d.curve25519});
   async function call(action,nonce,actor="alice",id=offer,time=now){
     const peer=actor==="alice"?"bob":"alice",own=actor==="alice"?a:b,other=actor==="alice"?b:a;
-    const keys=["user:"+actor,"user:"+peer,"registry:"+actor,"registry:"+peer,"friends:"+actor,"friends:"+peer,"nonce:"+nonce,"consent:fixture","policy:fixture","friendship:fixture"];
-    const args=[actor,peer,actor==="alice"?"2":"3",own.deviceId,own.ed25519,own.curve25519,action,String(time),id,JSON.stringify([pub(own)]),JSON.stringify([pub(other)]),String(ttl)];
+    const keys=["user:"+actor,"user:"+peer,"registry:"+actor,"registry:"+peer,"friends:"+actor,"friends:"+peer,"nonce:"+nonce,"consent:fixture","policy:fixture","friendship:fixture","chat:a--b:messages","chat:b--a:messages","chat:a--b:outbox","chat:b--a:outbox","bundle:alice","bundle:bob"];
+    const args=[actor,peer,actor==="alice"?"2":"3",own.deviceId,own.ed25519,own.curve25519,action,String(time),id,JSON.stringify([pub(own)]),JSON.stringify([pub(other)]),String(ttl),JSON.stringify([{accountId:"alice",deviceId:a.deviceId,matrixUser:"@alice:test"},{accountId:"bob",deviceId:b.deviceId,matrixUser:"@bob:test"}])];
     const [status,body]=(await evalLua(script,keys,args)).split("\n");return [Number(status),JSON.parse(body)];
   }
   assert.equal((await call("status","initial"))[1].state,"none");
@@ -1049,7 +1049,25 @@ test("E2EE consent requires both distinct participants and exact rosters, expire
   assert.equal((await call("accept","wrong","bob","other-offer"))[0],-2);
   assert.equal((await call("accept","accept","bob"))[1].state,"agreed");
   assert.equal((await call("accept","accept","bob"))[0],-1);
-  assert.equal((await call("status","agreed"))[1].activationAllowed,false);
+  const pending=(await call("status","agreed"))[1];
+  assert.equal(pending.activationAllowed,false);
+  assert.deepEqual(pending.readiness,{mutualConsent:true,publishedDeviceKeys:false,legacyHistoryEmpty:true,legacyOutboxEmpty:true});
+  const bundle=(user,d)=>JSON.stringify({device_keys:{user_id:user,device_id:d.deviceId,keys:{["ed25519:"+d.deviceId]:d.ed25519,["curve25519:"+d.deviceId]:d.curve25519}}});
+  await redis(["SET","bundle:alice",bundle("@alice:test",a)]);
+  await redis(["SET","bundle:bob",bundle("@bob:test",{...b,curve25519:"wrong"})]);
+  assert.equal((await call("status","wrong-bundle"))[1].readiness.publishedDeviceKeys,false);
+  await redis(["SET","bundle:bob",bundle("@bob:test",b)]);
+  const ready=(await call("status","published"))[1];
+  assert.deepEqual(ready.readiness,{mutualConsent:true,publishedDeviceKeys:true,legacyHistoryEmpty:true,legacyOutboxEmpty:true});
+  assert.equal(ready.activationAllowed,false);
+  await redis(["ZADD","chat:b--a:messages","1","legacy fixture"]);
+  await redis(["ZADD","chat:a--b:outbox","1","pending fixture"]);
+  const blocked=(await call("status","legacy-data","bob"))[1];
+  assert.equal(blocked.readiness.legacyHistoryEmpty,false);
+  assert.equal(blocked.readiness.legacyOutboxEmpty,false);
+  assert.equal(blocked.activationAllowed,false);
+  assert.equal(await redis(["ZCARD","chat:b--a:messages"]),"1");
+  assert.equal(await redis(["ZCARD","chat:a--b:outbox"]),"1");
   assert.equal(await redis(["EXISTS","policy:fixture"]),"0");
   await redis(["SET","friendship:fixture","new-generation"]);
   assert.equal((await call("status","new-friendship"))[1].state,"none");
