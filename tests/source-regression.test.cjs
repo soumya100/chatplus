@@ -926,6 +926,8 @@ test("experimental session readiness requires native decryption and an encrypted
   assert.match(browser,/machine\.encryptRoomEvent\(new sdk\.RoomId\(roomId\),SESSION_CHALLENGE_TYPE/);
   assert.match(browser,/device\.encryptToDeviceEvent\(SESSION_CHALLENGE_TYPE,\{\.\.\.metadata,ciphertext\}\)/);
   assert.match(browser,/device\.encryptToDeviceEvent\(SESSION_RECEIPT_TYPE,secret\)/);
+  assert.match(browser,/origin_server_ts:event\.proof\.createdAt,content:challenge\.ciphertext/);
+  assert.doesNotMatch(browser,/origin_server_ts:event\.createdAt,content:challenge\.ciphertext/);
   assert.match(browser,/evidence\.commitment!==await sha256Text/);
   assert.match(browser,/await journalWrite\(key,receipt\)[\s\S]*?if\(receipt\.response\)/);
   assert.match(contract,/SESSION_CHALLENGE_TTL_MS=10\*60\*1000/);

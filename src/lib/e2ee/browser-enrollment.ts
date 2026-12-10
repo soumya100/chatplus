@@ -468,7 +468,7 @@ export async function receiveDeviceProbes(accountId: string, target: string, tar
           // contribute readiness evidence. Do not block the inbox forever.
           if(challenge.expiresAt>Date.now()){
             const eventHash=await sha256Text(JSON.stringify(["chatplus-session-challenge-event-v1",target,peer.deviceId,challenge.challengeId]))
-            const opened=await machine.decryptRoomEvent(JSON.stringify({type:"m.room.encrypted",sender:user,event_id:"$"+eventHash+":chatplus.invalid",origin_server_ts:event.createdAt,content:challenge.ciphertext}),new sdk.RoomId(expectedRoom),new sdk.DecryptionSettings(sdk.TrustRequirement.Untrusted))
+            const opened=await machine.decryptRoomEvent(JSON.stringify({type:"m.room.encrypted",sender:user,event_id:"$"+eventHash+":chatplus.invalid",origin_server_ts:event.proof.createdAt,content:challenge.ciphertext}),new sdk.RoomId(expectedRoom),new sdk.DecryptionSettings(sdk.TrustRequirement.Untrusted))
             if(opened.sender?.toString()!==user||opened.senderDevice?.toString()!==peer.deviceId||String(opened.senderCurve25519Key)!==peer.curve25519||
               String(opened.senderClaimedEd25519Key)!==peer.ed25519)throw new Error("Challenge sender identity mismatch.")
             const payload=JSON.parse(opened.event)
