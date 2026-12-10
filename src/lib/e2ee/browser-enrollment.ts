@@ -3,6 +3,7 @@
 import { validateEnrollmentStatement, type EnrollmentPublicIdentity, type EnrollmentChallenge } from "./enrollment-contract"
 import { comparePublicIdentity, publicIdentityCode, comparisonStatus, type IdentityPin } from "./identity-comparison"
 import { distributionStatement, validateDeviceQuery, validatePrekeyClaim, type DistributionProof } from "./distribution-contract"
+import {extractSasEvent,sasRequestSchema,sasStatement,sasEventIdentity,validateSasPull,reconstructSasSend,sasQueueReceipt,type SasProof,type SasEvent,type QueuedSas} from "./sas-contract"
 import { consentRequestSchema,consentStatement,consentStatusSchema,type ConsentProof,type ConsentStatus } from "./consent-contract"
 import { experimentalMessageRequestSchema, experimentalMessageStatement, experimentalMessageIdentity, experimentalRoomInput, megolmCiphertextSchema, testMessageContent, validateExperimentalHistory, reconstructExperimentalSend, EXPERIMENTAL_MESSAGE_RETENTION_MS, type ExperimentalMessageProof, type ExperimentalSend, type ExperimentalHistoryEvent } from "./message-contract"
 import { SESSION_CHALLENGE_TYPE,SESSION_RECEIPT_TYPE,SESSION_CHALLENGE_TTL_MS,sessionChallengeMetadata,sessionSecretSchema,sessionEvidenceSchema,sessionCommitmentInput,sameSession,validateSessionChallenge,sessionEvidenceCurrent,type SessionEvidence,type SessionSecret } from "./session-readiness"
@@ -133,9 +134,10 @@ async function writePins(scope: string, deviceId: string, pins: IdentityPin[], p
 // Read only existing browser identities. Never create a new device or send
 // private keys when inspecting/comparing the directory. Require the current
 // browser's actual SDK keys to match its active registry entry.
-async function withRegisteredBrowser<T>(accountId: string, fn: (scope: string, identity: EnrollmentPublicIdentity, devices: RemoteDevice[], machine: import("@matrix-org/matrix-sdk-crypto-wasm").OlmMachine, authVersion: number) => Promise<T>): Promise<T | null> {
+async function withRegisteredBrowser<T>(accountId: string, fn: (scope: string, identity: EnrollmentPublicIdentity, devices: RemoteDevice[], machine: import("@matrix-org/matrix-sdk-crypto-wasm").OlmMachine, authVersion: number) => Promise<T>, exclusiveNow=false): Promise<T | null> {
   const scope = await accountScope(accountId)
-  return navigator.locks.request("chatplus-e2ee:" + scope, async () => {
+  return navigator.locks.request("chatplus-e2ee:" + scope, {ifAvailable:exclusiveNow}, async lock => {
+    if(!lock)throw new Error("Another encryption operation or verification is active. Close it and retry.")
     const directory = await request()
     if (directory.enabled !== true || directory.accountId !== accountId || !Array.isArray(directory.devices)) throw new Error("Encryption registry is unavailable for this account.")
     const devices = directory.devices as RemoteDevice[]
@@ -794,4 +796,181 @@ export async function inspectExperimentalSessionReadiness(accountId:string,targe
   })
   if(result===null)throw new Error("Register this browser first.")
   return result
+}
+
+
+export type SasAction="refresh"|"request"|"accept-request"|"start"|"accept-sas"|"confirm"|"mismatch"|"cancel"
+export type SasView={phase:"idle"|"waiting"|"accept-request"|"start"|"accept-sas"|"compare"|"confirmed"|"done"|"cancelled";flowId:string;expiresAt:number;emoji:{symbol:string;description:string}[];decimals:number[]}
+export type SasController={act:(action:SasAction,comparedFlow?:string)=>Promise<SasView>;close:()=>void}
+
+// Keep a single native machine alive for a single interactive ceremony.
+// Never persist ephemeral SAS state or automatically confirm a comparison.
+// Existing manual pins are intentionally not modified by this experiment.
+export function openExperimentalSas(accountId:string,target:string,targetId:string):Promise<SasController>{
+  return new Promise((resolve,reject)=>{
+    let opened=false
+    void withRegisteredBrowser(accountId,async(scope,identity,_devices,machine,version)=>{
+      const sdk=await import("@matrix-org/matrix-sdk-crypto-wasm")
+      const initial=await queryPeer(machine,scope,identity,accountId,version,target)
+      const peer=initial.devices.find(d=>d.deviceId===targetId)
+      if(!peer||peer.comparison==="changed"||peer.comparison==="revoked")throw Error("Peer identity unavailable or changed.")
+      let flowId="",expiresAt=0,closed=false,running=false,finishRequested=false
+      let release!:()=>void
+      const lifetime=new Promise<void>(done=>{release=done})
+      const close=()=>{closed=true;finishRequested=true;if(!running)release()}
+      const timer=window.setTimeout(close,600_000)
+      const currentDevice=async()=>{
+        const account=await request()
+        if(closed||account.enabled!==true||account.sasEnabled!==true||account.accountId!==accountId||account.authVersion!==version||
+          !Array.isArray(account.devices)||!account.devices.some((d:RemoteDevice)=>d.deviceId===identity.deviceId&&d.ed25519===identity.ed25519&&d.curve25519===identity.curve25519&&d.revokedAt===null))throw Error("Verification account or device changed.")
+        const directory=await queryPeer(machine,scope,identity,accountId,version,target)
+        const found=directory.devices.find(d=>d.deviceId===targetId)
+        if(!found||found.ed25519!==peer.ed25519||found.curve25519!==peer.curve25519||found.comparison==="changed"||found.comparison==="revoked")throw Error("Verification peer keys changed.")
+        const device=await machine.getDevice(new sdk.UserId(initial.user),new sdk.DeviceId(targetId))
+        if(!device||device.ed25519Key?.toBase64()!==peer.ed25519||device.curve25519Key?.toBase64()!==peer.curve25519)throw Error("Native verification device unavailable.")
+        return device
+      }
+      async function transport(action:"send"|"pull"|"ack",fields:{flowId?:string;eventId?:string;event?:SasEvent}={}){
+        if(closed)throw Error("Verification session closed.")
+        const proof:SasProof={action,deviceId:identity.deviceId,peerAccountId:target,peerDeviceId:targetId,timestamp:Date.now(),nonce:hex(crypto.getRandomValues(new Uint8Array(32))),...fields}
+        const signature=(await machine.sign(sasStatement(location.origin,accountId,version,proof))).getSignature(new sdk.UserId("@u_"+scope+":chatplus.invalid"),new sdk.DeviceKeyId("ed25519:"+identity.deviceId))
+        if(!signature)throw Error("Cannot sign verification request.")
+        const payload=sasRequestSchema.parse({...proof,signature:signature.toBase64()})
+        const response=await fetch("/api/e2ee/sas",{method:"POST",credentials:"same-origin",cache:"no-store",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload),signal:AbortSignal.timeout(15_000)})
+        if(!response.ok)throw Error("Verification transport rejected the request. Start a new session after expiry.")
+        return response.json()
+      }
+      async function verifyIncoming(item:QueuedSas){
+        const signed=reconstructSasSend(item)
+        const key=await crypto.subtle.importKey("raw",decodeB64(peer!.ed25519),{name:"Ed25519"},false,["verify"])
+        if(!await crypto.subtle.verify("Ed25519",key,decodeB64(item.proof.signature),new TextEncoder().encode(sasStatement(location.origin,target,item.proof.authVersion,signed))))throw Error("Invalid peer verification signature.")
+        if(await sha256Text(sasEventIdentity(location.origin,target,signed))!==item.fingerprint)throw Error("Invalid verification event fingerprint.")
+      }
+      const req=()=>flowId?machine.getVerificationRequest(new sdk.UserId(initial.user),flowId):undefined
+      const sas=()=>{
+        const value=flowId?machine.getVerification(new sdk.UserId(initial.user),flowId):undefined
+        if(value===undefined)return undefined
+        if(!(value instanceof sdk.Sas)||value.otherUserId.toString()!==initial.user||value.otherDeviceId.toString()!==targetId||value.flowId!==flowId)throw Error("Unexpected native verification flow.")
+        return value
+      }
+      async function send(packet:unknown,mark=false){
+        if(!(packet instanceof sdk.ToDeviceRequest))throw Error("Unsupported verification SDK request.")
+        const event=extractSasEvent(packet,initial.user,targetId,flowId,identity.deviceId)
+        const eventId=hex(crypto.getRandomValues(new Uint8Array(16)))
+        const receipt=sasQueueReceipt.parse(await transport("send",{flowId,eventId,event}))
+        if(receipt.flowId!==flowId||receipt.eventId!==eventId)throw Error("Unexpected verification receipt.")
+        if(mark){
+          if(!packet.id)throw Error("Missing native request ID.")
+          await machine.markRequestAsSent(packet.id,packet.type,"{}")
+        }
+      }
+      async function flush(){
+        // Only explicitly supported automatic key/done/cancel requests for
+        // this exact flow. Never forward unrelated SDK or signature uploads.
+        for(const packet of await machine.outgoingRequests()){
+          if(!(packet instanceof sdk.ToDeviceRequest)||!["m.key.verification.key","m.key.verification.done","m.key.verification.cancel"].includes(packet.event_type))continue
+          const body=JSON.parse(packet.body)
+          if(body.messages?.[initial.user]?.[targetId]?.transaction_id!==flowId)continue
+          await send(packet,true)
+        }
+      }
+      async function pull(){
+        const page=validateSasPull(await transport("pull"),accountId,identity.deviceId,target,targetId)
+        if(!page.active){
+          if(flowId)throw Error("Verification transaction expired or invalidated.")
+          return
+        }
+        if(flowId&&flowId!==page.flowId)throw Error("Verification transaction changed.")
+        if(!flowId){
+          if(page.events[0]?.event.type!=="m.key.verification.request")throw Error("Previous verification cannot be resumed. Wait for expiry.")
+          flowId=page.flowId
+        }
+        expiresAt=page.expiresAt
+        for(const item of page.events){
+          await verifyIncoming(item)
+          await machine.receiveSyncChanges(JSON.stringify([{sender:initial.user,type:item.event.type,content:item.event.content}]),new sdk.DeviceLists(),new Map())
+          const request=req()
+          if(!request||request.otherUserId.toString()!==initial.user||request.otherDeviceId?.toString()!==targetId||request.flowId!==flowId)throw Error("Native verification rejected the transaction.")
+          const receipt=sasQueueReceipt.parse(await transport("ack",{flowId,eventId:item.eventId}))
+          if(receipt.state!=="acknowledged"||receipt.flowId!==flowId||receipt.eventId!==item.eventId)throw Error("Invalid verification acknowledgement.")
+        }
+        await flush()
+      }
+      function view():SasView{
+        const request=req(),session=sas()
+        const base={flowId,expiresAt,emoji:[] as SasView["emoji"],decimals:[] as number[]}
+        if(!flowId)return {...base,phase:"idle"}
+        if(!request||request.timedOut()||request.isCancelled()||session?.isCancelled())return {...base,phase:"cancelled"}
+        if(request.isDone()&&session?.isDone())return {...base,phase:"done"}
+        if(session?.haveWeConfirmed())return {...base,phase:"confirmed"}
+        if(session?.canBePresented()){
+          const emoji=(session.emoji()||[]).map(e=>({symbol:e.symbol,description:e.description}))
+          const decimals=Array.from(session.decimals()||[])
+          if(emoji.length!==7&&decimals.length!==3)throw Error("Native SAS comparison is unavailable.")
+          return {...base,phase:"compare",emoji,decimals}
+        }
+        if(session&&!session.hasBeenAccepted()&&request.weStarted())return {...base,phase:"accept-sas"}
+        if(!session&&request.isReady()&&!request.weStarted())return {...base,phase:"start"}
+        if(!session&&!request.weStarted()&&!request.isReady())return {...base,phase:"accept-request"}
+        return {...base,phase:"waiting"}
+      }
+      const act=async(action:SasAction,comparedFlow?:string)=>{
+        if(closed||running)throw Error("Verification session unavailable or busy.")
+        running=true
+        try{
+          const device=await currentDevice()
+          await pull()
+          const state=view()
+          const request=req(),session=sas()
+          if(action==="request"){
+            if(state.phase!=="idle")throw Error("A verification transaction already exists.")
+            const [created,packet]=await device.requestVerification([sdk.VerificationMethod.SasV1])
+            flowId=created.flowId
+            await send(packet)
+            await pull()
+          }else if(action==="accept-request"){
+            if(state.phase!=="accept-request"||!request)throw Error("No incoming verification request.")
+            await send(request.acceptWithMethods([sdk.VerificationMethod.SasV1]))
+          }else if(action==="start"){
+            if(state.phase!=="start"||!request)throw Error("Verification not ready.")
+            const result=await request.startSas()
+            if(!result)throw Error("Cannot start native SAS.")
+            await send(result[1])
+          }else if(action==="accept-sas"){
+            if(state.phase!=="accept-sas"||!session)throw Error("No native SAS to accept.")
+            await send(session.accept())
+          }else if(action==="confirm"){
+            if(state.phase!=="compare"||comparedFlow!==flowId||!session||expiresAt<=Date.now())throw Error("Compare the current symbols before confirming.")
+            const requests=await session.confirm()
+            if(requests.some(packet=>!(packet instanceof sdk.ToDeviceRequest)))throw Error("Unexpected native verification upload.")
+            for(const packet of requests)await send(packet)
+          }else if(action==="mismatch"||action==="cancel"){
+            if(!request||state.phase==="done"||state.phase==="cancelled")throw Error("No cancellable verification.")
+            if(action==="mismatch"&&(state.phase!=="compare"||comparedFlow!==flowId||!session))throw Error("No current comparison.")
+            const packet=action==="mismatch"?session!.cancelWithCode("m.mismatched_sas"):request.cancel()
+            if(packet)await send(packet)
+          }
+          await flush()
+          const result=view()
+          if(result.phase==="done"&&!device.isLocallyTrusted()){
+            const verified=await currentDevice()
+            if(!verified.isLocallyTrusted())throw Error("Native verification did not establish local device trust.")
+          }
+          return result
+        }catch(cause){
+          // An ambiguous SDK/HTTP transition must never be replayed under a
+          // new event ID. End this ceremony, rather than guessing its state.
+          close()
+          throw cause
+        }finally{running=false;if(finishRequested)release()}
+      }
+      try{
+        await currentDevice()
+        opened=true
+        resolve({act,close})
+        await lifetime
+      }finally{window.clearTimeout(timer)}
+      return true
+    },true).then(result=>{if(!result&&!opened)reject(Error("Register this browser first."))}).catch(cause=>{if(!opened)reject(cause)})
+  })
 }

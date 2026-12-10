@@ -1,0 +1,64 @@
+"use client"
+
+import {useEffect,useRef,useState} from "react"
+import {openExperimentalSas,type SasController,type SasAction,type SasView} from "@/lib/e2ee/browser-enrollment"
+
+export default function ExperimentalSasDialog({accountId,peer,deviceId,onClose}:{accountId:string;peer:string;deviceId:string;onClose:()=>void}){
+  const controller=useRef<SasController|null>(null)
+  const [view,setView]=useState<SasView|null>(null)
+  const [busy,setBusy]=useState(true)
+  const [error,setError]=useState("")
+  const [compared,setCompared]=useState(false)
+  const [now,setNow]=useState(Date.now())
+  const mounted=useRef(false)
+  useEffect(()=>{
+    let active=true
+    mounted.current=true
+    let local:SasController|null=null
+    void openExperimentalSas(accountId,peer,deviceId).then(async session=>{
+      if(!active){session.close();return}
+      local=session
+      controller.current=session
+      const next=await session.act("refresh")
+      if(active)setView(next)
+    }).catch(cause=>{if(active)setError(cause instanceof Error?cause.message:"Unable to open verification.")}).finally(()=>{if(active)setBusy(false)})
+    const tick=window.setInterval(()=>setNow(Date.now()),1000)
+    return ()=>{active=false;mounted.current=false;window.clearInterval(tick);local?.close();if(controller.current===local)controller.current=null}
+  },[accountId,peer,deviceId])
+  async function act(action:SasAction){
+    if(busy||error||!controller.current)return
+    setBusy(true)
+    setError("")
+    try{
+      const next=await controller.current.act(action,action==="confirm"||action==="mismatch"?view?.flowId:undefined)
+      if(mounted.current){setView(next);setCompared(false)}
+    }catch(cause){if(mounted.current){setError(cause instanceof Error?cause.message:"Verification failed.");setView(null);setCompared(false)}}
+    finally{if(mounted.current)setBusy(false)}
+  }
+  const expired=Boolean(view?.expiresAt&&view.expiresAt<=now)
+  const active=Boolean(view&&!expired&&!error&&!["done","cancelled"].includes(view.phase))
+  const control="min-h-[44px] rounded-lg border px-3 py-2 text-sm font-semibold disabled:opacity-50"
+  return <section aria-label="Experimental native device verification" className="space-y-3 rounded-xl border border-indigo-200 bg-white p-4 dark:border-indigo-900 dark:bg-zinc-900">
+    <div className="flex flex-wrap items-start justify-between gap-2"><div><h3 className="text-sm font-semibold">Verify peer device (experimental)</h3><p className="break-all font-mono text-xs">{deviceId}</p></div><button type="button" className={control} onClick={onClose}>Close verification</button></div>
+    <p className="text-xs text-slate-500 dark:text-zinc-400">Use an independent trusted channel to compare the symbols on both devices. This tests native SDK verification only; it does not replace manual comparison or activate chat encryption. Leaving or reloading ends the local ceremony.</p>
+    {error&&<p role="alert" className="text-sm text-rose-600 dark:text-rose-300">{error}</p>}
+    {expired&&<p role="alert" className="text-sm">Verification expired. Close and start a fresh session.</p>}
+    {busy&&<p role="status" className="text-xs">Processing verification…</p>}
+    {view&&<p role="status" className="text-sm font-medium">{({idle:"No active request",waiting:"Waiting for peer; refresh after their action", "accept-request":"Incoming verification request",start:"Both devices ready", "accept-sas":"Accept native SAS exchange",compare:"Compare the values independently",confirmed:"Waiting for the peer to confirm",done:"Native SDK verification completed",cancelled:"Verification cancelled"})[view.phase]}</p>}
+    {active&&view?.expiresAt>0&&<p className="text-xs">Expires in {Math.max(0,Math.ceil((view.expiresAt-now)/1000))} seconds</p>}
+    {active&&view?.phase==="compare"&&<>
+      <div className="grid grid-cols-3 gap-2 sm:grid-cols-4">{view.emoji.map((item,index)=><div key={index} className="rounded-lg bg-slate-100 p-2 text-center dark:bg-zinc-800"><span className="block text-2xl">{item.symbol}</span><span className="text-xs">{item.description}</span></div>)}</div>
+      <p className="text-sm font-mono">{view.decimals.join(" · ")}</p>
+      <label className="flex gap-2 text-sm"><input type="checkbox" checked={compared} disabled={busy} onChange={e=>setCompared(e.target.checked)}/>I independently compared these values with the other person.</label>
+      <div className="flex flex-wrap gap-2"><button type="button" className={control+" bg-indigo-600 text-white"} disabled={busy||!compared} onClick={()=>void act("confirm")}>Values match</button><button type="button" className={control+" text-rose-600"} disabled={busy} onClick={()=>void act("mismatch")}>Values do not match</button></div>
+    </>}
+    {active&&<div className="flex flex-wrap gap-2">
+      {view?.phase==="idle"&&<button type="button" className={control} disabled={busy} onClick={()=>void act("request")}>Request verification</button>}
+      {view?.phase==="accept-request"&&<button type="button" className={control} disabled={busy} onClick={()=>void act("accept-request")}>Accept request</button>}
+      {view?.phase==="start"&&<button type="button" className={control} disabled={busy} onClick={()=>void act("start")}>Start SAS</button>}
+      {view?.phase==="accept-sas"&&<button type="button" className={control} disabled={busy} onClick={()=>void act("accept-sas")}>Accept SAS exchange</button>}
+      <button type="button" className={control} disabled={busy} onClick={()=>void act("refresh")}>Refresh verification</button>
+      {view?.phase!=="idle"&&<button type="button" className={control} disabled={busy} onClick={()=>void act("cancel")}>Cancel verification</button>}
+    </div>}
+  </section>
+}

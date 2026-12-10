@@ -58,3 +58,14 @@ test("native SAS accept omits the start-only method field and keeps all negotiat
   const {method,...withoutMethod}=start.content;
   assert.equal(c.sasEventSchema.safeParse({...start,content:withoutMethod}).success,false);
 });
+
+
+test("SAS client validates exact inbound device identities and transaction lifetime",()=>{
+  const item={flowId,eventId:"c".repeat(32),event,senderAccountId:"alice",senderDeviceId:"alice-device",recipientAccountId:"bob",recipientDeviceId:"bob-device",queuedAt:now,fingerprint:"d".repeat(64),proof:{authVersion:2,timestamp:now,nonce:"e".repeat(64),signature:"A".repeat(86)}};
+  const page={active:true,flowId,expiresAt:now+600000,events:[item]};
+  assert.deepEqual(c.validateSasPull(page,"bob","bob-device","alice","alice-device",now),page);
+  for(const changed of [{...page,expiresAt:now},{...page,events:[item,item]},{...page,events:[{...item,recipientDeviceId:"other-device"}]},{...page,events:[{...item,flowId:"b".repeat(32)}]},{...page,events:[{...item,queuedAt:now+120000}]}])assert.throws(()=>c.validateSasPull(changed,"bob","bob-device","alice","alice-device",now));
+  const reconstructed=c.reconstructSasSend(item);
+  assert.equal(reconstructed.deviceId,item.senderDeviceId);
+  assert.equal(reconstructed.peerDeviceId,item.recipientDeviceId);
+});

@@ -63,3 +63,28 @@ export function extractSasEvent(request:{event_type:string;body:string},user:str
   if(!validateSasEvent(event,flowId,sender))throw Error("Unexpected SAS transaction or sender.")
   return event
 }
+
+
+const queuedSas=z.object({flowId:flow,eventId,event:sasEventSchema,senderAccountId:account,senderDeviceId:device,recipientAccountId:account,recipientDeviceId:device,queuedAt:ms,fingerprint:z.string().regex(/^[a-f0-9]{64}$/),proof:z.object({authVersion:z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),timestamp:ms,nonce:proof.nonce,signature:proof.signature}).strict()}).strict()
+export type QueuedSas=z.infer<typeof queuedSas>
+const pullSchema=z.discriminatedUnion("active",[
+  z.object({active:z.literal(false),events:z.tuple([])}).strict(),
+  z.object({active:z.literal(true),flowId:flow,expiresAt:ms,events:z.array(queuedSas).max(32)}).strict(),
+])
+export function validateSasPull(raw:unknown,actor:string,ownId:string,peer:string,peerId:string,now=Date.now()){
+  const result=pullSchema.parse(raw)
+  if(!result.active)return result
+  if(result.expiresAt<=now||result.expiresAt>now+SAS_TTL_MS+60_000)throw Error("Invalid SAS expiry.")
+  const ids=new Set<string>()
+  for(const item of result.events){
+    if(ids.has(item.eventId)||item.flowId!==result.flowId||item.senderAccountId!==peer||item.senderDeviceId!==peerId||item.recipientAccountId!==actor||item.recipientDeviceId!==ownId||
+      !validateSasEvent(item.event,item.flowId,peerId)||item.queuedAt>now+60_000||Math.abs(item.queuedAt-item.proof.timestamp)>60_000||
+      item.queuedAt>=result.expiresAt)throw Error("Unexpected SAS inbox record.")
+    ids.add(item.eventId)
+  }
+  return result
+}
+export function reconstructSasSend(item:QueuedSas):SasSend{
+  return {action:"send",deviceId:item.senderDeviceId,peerAccountId:item.recipientAccountId,peerDeviceId:item.recipientDeviceId,flowId:item.flowId,eventId:item.eventId,event:item.event,timestamp:item.proof.timestamp,nonce:item.proof.nonce,signature:item.proof.signature}
+}
+export const sasQueueReceipt=z.object({state:z.enum(["pending","acknowledged"]),flowId:flow,eventId}).strict()

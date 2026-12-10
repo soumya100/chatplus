@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useState } from "react"
 import { ShieldCheck, Smartphone, Loader2, RefreshCw } from "lucide-react"
 import { QRCodeSVG } from "qrcode.react"
+import ExperimentalSasDialog from "./ExperimentalSasDialog"
 import { enrollCurrentBrowser, inspectBrowserIdentity, saveIdentityComparison, forgetIdentityComparison, publishBrowserInitialKeys, replenishBrowserKeys, inspectPeerDevices, comparePeerDevice, preparePeerSessions, sendDeviceProbe, receiveDeviceProbes, shareExperimentalRoomKey, sendExperimentalMessage, readExperimentalMessages, experimentalConsent, challengeExperimentalSession, inspectExperimentalSessionReadiness, type TestMessageView, type PeerDevice } from "@/lib/e2ee/browser-enrollment"
 import type { ConsentStatus } from "@/lib/e2ee/consent-contract"
 import type { ComparisonStatus } from "@/lib/e2ee/identity-comparison"
@@ -16,6 +17,8 @@ export default function EncryptionDeviceSettings() {
   const [deviceEventsEnabled, setDeviceEventsEnabled] = useState(false)
   const [experimentalMessagesEnabled,setExperimentalMessagesEnabled]=useState(false)
   const [consentEnabled,setConsentEnabled]=useState(false)
+  const [sasEnabled,setSasEnabled]=useState(false)
+  const [sasDevice,setSasDevice]=useState("")
   const [consent,setConsent]=useState<ConsentStatus|null>(null)
   const [consentConfirmed,setConsentConfirmed]=useState(false)
   const [testText,setTestText]=useState("")
@@ -51,6 +54,8 @@ export default function EncryptionDeviceSettings() {
     setDeviceEventsEnabled(data.deviceEventsEnabled === true)
     setExperimentalMessagesEnabled(data.experimentalMessagesEnabled === true)
     setConsentEnabled(data.consentEnabled === true)
+    setSasEnabled(data.sasEnabled === true)
+    setSasDevice("")
     setConsent(null)
     setConsentConfirmed(false)
     setTestText("")
@@ -328,6 +333,7 @@ export default function EncryptionDeviceSettings() {
           <ul className="space-y-2">{peerDevices.map(device => <li key={device.deviceId} className="rounded-xl border p-3">
             <p className="break-all font-mono text-xs">{device.deviceId}</p>
             <p className="text-xs">{device.comparison === "matched" ? "Keys compared on this browser" : device.comparison === "changed" ? "Key change detected — do not trust" : "Unverified"}</p>
+            {sasEnabled&&device.comparison!=="changed"&&device.comparison!=="revoked"&&<button type="button" disabled={busy} onClick={()=>{setBusy(true);setSasDevice(device.deviceId)}} className="min-h-[44px] rounded-lg border px-3 text-xs font-semibold disabled:opacity-50">Interactive device verification</button>}
             {deviceEventsEnabled && device.comparison === "matched" && <div className="mt-2 flex flex-wrap gap-2">
               <button type="button" disabled={busy} onClick={() => void deviceDiagnostic(device.deviceId, "send")} className="min-h-[44px] rounded-xl border px-3 text-xs font-semibold disabled:opacity-50">Send encrypted diagnostic</button>
               <button type="button" disabled={busy} onClick={() => void deviceDiagnostic(device.deviceId, "receive")} className="min-h-[44px] rounded-xl border px-3 text-xs font-semibold disabled:opacity-50">Retrieve test events</button>
@@ -335,6 +341,7 @@ export default function EncryptionDeviceSettings() {
             </div>}
             {device.comparison === "uncompared" && <button type="button" disabled={busy} onClick={() => { setPeerDevice(device.deviceId); setRemoteCode(""); setRemoteConfirmed(false) }} className="min-h-[44px] text-sm font-semibold text-indigo-600 dark:text-indigo-300">Compare peer identity</button>}
           </li>)}</ul>
+          {sasEnabled&&sasDevice&&<ExperimentalSasDialog key={JSON.stringify([accountId,peer,sasDevice])} accountId={accountId} peer={peer} deviceId={sasDevice} onClose={()=>{setSasDevice("");setBusy(false)}}/>}
           {peerDevice && <form onSubmit={event => { event.preventDefault(); void peerOperation("compare") }} className="space-y-2">
             <label htmlFor="remote-code" className="block text-sm">Public identity code from that device</label>
             <textarea id="remote-code" required maxLength={512} rows={3} value={remoteCode} disabled={busy} onChange={event => { setRemoteCode(event.target.value); setRemoteConfirmed(false) }} className="w-full rounded-xl border bg-transparent p-2 font-mono text-xs"/>
