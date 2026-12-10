@@ -698,3 +698,22 @@ test("conversation status remains reserved independently of feature flags and ch
   h.setSession("owner","Owner",{mfaPending:true});
   assert.equal((await status(await get(DIRECT))).status,401);
 });
+
+
+test("reserved legacy history and search reject even a stale client and never replay the outbox",async()=>{
+  h.reset();
+  seedDirectFriendship();
+  const {conversationPolicyKey}=h.loadRoute("src/lib/e2ee/conversation-policy.ts");
+  h.setPusherFailure(true);
+  assert.equal((await status(await send.POST(h.request({chatId:DIRECT,text:"legacy fixture"})))).status,200);
+  h.setPusherFailure(false);
+  h.seedKv(conversationPolicyKey(DIRECT),"reserved");
+  for(const id of [DIRECT,"member--owner"]){
+    assert.equal((await status(await history.GET(h.request(undefined,"GET","http://localhost/api/message/history?chatId="+id)))).status,409);
+    assert.equal((await status(await search.GET(h.request(undefined,"GET","http://localhost/api/message/search?chatId="+id+"&query=fixture")))).status,409);
+  }
+  assert.equal(h.getZset("chat:"+DIRECT+":delivery:outbox").length,1);
+  assert.equal(h.pusherEvents.length,0);
+  h.setSession("other");
+  assert.equal((await status(await history.GET(h.request(undefined,"GET","http://localhost/api/message/history?chatId="+DIRECT)))).status,403);
+});

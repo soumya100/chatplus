@@ -1039,7 +1039,7 @@ test("E2EE consent requires both distinct participants and exact rosters, expire
   const pub=d=>({deviceId:d.deviceId,ed25519:d.ed25519,curve25519:d.curve25519});
   async function call(action,nonce,actor="alice",id=offer,time=now){
     const peer=actor==="alice"?"bob":"alice",own=actor==="alice"?a:b,other=actor==="alice"?b:a;
-    const keys=["user:"+actor,"user:"+peer,"registry:"+actor,"registry:"+peer,"friends:"+actor,"friends:"+peer,"nonce:"+nonce,"consent:fixture","policy:fixture"];
+    const keys=["user:"+actor,"user:"+peer,"registry:"+actor,"registry:"+peer,"friends:"+actor,"friends:"+peer,"nonce:"+nonce,"consent:fixture","policy:fixture","friendship:fixture"];
     const args=[actor,peer,actor==="alice"?"2":"3",own.deviceId,own.ed25519,own.curve25519,action,String(time),id,JSON.stringify([pub(own)]),JSON.stringify([pub(other)]),String(ttl)];
     const [status,body]=(await evalLua(script,keys,args)).split("\n");return [Number(status),JSON.parse(body)];
   }
@@ -1051,6 +1051,10 @@ test("E2EE consent requires both distinct participants and exact rosters, expire
   assert.equal((await call("accept","accept","bob"))[0],-1);
   assert.equal((await call("status","agreed"))[1].activationAllowed,false);
   assert.equal(await redis(["EXISTS","policy:fixture"]),"0");
+  await redis(["SET","friendship:fixture","new-generation"]);
+  assert.equal((await call("status","new-friendship"))[1].state,"none");
+  assert.equal((await call("accept","old-offer","bob"))[0],-2);
+  assert.equal((await call("propose","renewed"))[1].state,"offered");
   assert.equal((await call("cancel","withdraw","bob"))[1].state,"none");
   assert.equal((await call("propose","p2"))[1].state,"offered");
   await redis(["HSET","registry:bob","new-device",JSON.stringify({deviceId:"new-device",ed25519:"new-sign",curve25519:"new-curve",revokedAt:null})]);
@@ -1065,4 +1069,27 @@ test("E2EE consent requires both distinct participants and exact rosters, expire
   assert.equal(await redis(["GET","policy:fixture"]),"reserved");
   await redis(["SREM","friends:alice","bob"]);
   assert.equal((await call("status","removed"))[0],0);
+});
+
+
+test("friend acceptance consumes a request and rotates the friendship generation exactly once",{skip:!enabled},async()=>{
+  await redis(["FLUSHDB"]);
+  const script=lua("src/app/api/friends/accept/route.ts","atomicAcceptFriendship");
+  const keys=["friends:alice","friends:bob","incoming:alice","generation","user:alice","user:bob"];
+  await redis(["SET","user:alice",JSON.stringify({id:"alice"})]);
+  await redis(["SET","user:bob",JSON.stringify({id:"bob"})]);
+  await redis(["SADD","incoming:alice","bob"]);
+  const attempts=await Promise.all([evalLua(script,keys,["alice","bob","first"]),evalLua(script,keys,["alice","bob","second"])]);
+  assert.deepEqual(attempts.sort(),["0","1"]);
+  const first=await redis(["GET","generation"]);
+  assert.ok(["first","second"].includes(first));
+  assert.equal(await redis(["SISMEMBER","friends:alice","bob"]),"1");
+  assert.equal(await redis(["SISMEMBER","friends:bob","alice"]),"1");
+  assert.equal(await redis(["SISMEMBER","incoming:alice","bob"]),"0");
+  await redis(["SREM","friends:alice","bob"]);
+  await redis(["SREM","friends:bob","alice"]);
+  await redis(["SADD","incoming:alice","bob"]);
+  assert.equal(await evalLua(script,keys,["alice","bob","third"]),"1");
+  assert.equal(await redis(["GET","generation"]),"third");
+  assert.equal(await redis(["TTL","generation"]),"-1");
 });

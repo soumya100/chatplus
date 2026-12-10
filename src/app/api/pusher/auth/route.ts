@@ -1,12 +1,14 @@
 import { authOptions } from '@/lib/auth'
 import { db } from '@/lib/db'
+import { hasCurrentChatAccess } from '@/lib/chat-access'
+import { conversationPolicyKey } from '@/lib/e2ee/conversation-policy'
 import { pusherServer } from '@/lib/pusher'
 import { getServerSession } from 'next-auth'
 
 export async function POST(req: Request) {
     try {
         const session = await getServerSession(authOptions)
-        if (!session?.user?.id) {
+        if (!session?.user?.id || session.user.mfaPending) {
             return new Response('Unauthorized', { status: 401 })
         }
 
@@ -49,7 +51,7 @@ export async function POST(req: Request) {
                 if (isPresence) presenceGroupId = groupId
             } else {
                 const ids = chatId.split('--')
-                if (ids.length !== 2 || !ids.includes(session.user.id)) {
+                if (ids.length !== 2 || !ids.includes(session.user.id) || !(await hasCurrentChatAccess(db,chatId,session.user.id)) || await db.exists(conversationPolicyKey(chatId))) {
                     return new Response('Forbidden', { status: 403 })
                 }
             }

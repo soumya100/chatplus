@@ -1,6 +1,7 @@
 import {createHash} from "node:crypto"
 import {db} from "../db"
 import {listRegisteredDevices} from "./device-store"
+import {friendshipGenerationKey} from "./friendship-generation"
 import {conversationPolicyKey} from "./conversation-policy"
 import {CONSENT_TTL_MS,consentStatusSchema,type ConsentRequest} from "./consent-contract"
 import {verifyConsent} from "./consent-policy"
@@ -35,6 +36,7 @@ if not active(KEYS[3],ARGV[4],ARGV[5],ARGV[6]) then return {0,"{}"} end
 local action=ARGV[7]
 if action~="status" and action~="propose" and action~="accept" and action~="cancel" then return {0,"{}"} end
 if not redis.call("SET",KEYS[7],"1","EX",180,"NX") then return {-1,"{}"} end
+local generation=redis.call("GET",KEYS[10]) or "legacy"
 local now=tonumber(ARGV[8])
 local offer=ARGV[9]
 local function rosterMatches(key,expected)
@@ -67,7 +69,7 @@ if current then
   local qKey=registryFor(current.proposedTo)
   local pVersion=current.proposedBy==actor and version or peerVersion
   local qVersion=current.proposedTo==actor and version or peerVersion
-  if not pKey or not qKey or pKey==qKey or tonumber(current.expiresAt)<=now or
+  if current.friendshipGeneration~=generation or not pKey or not qKey or pKey==qKey or tonumber(current.expiresAt)<=now or
     tonumber(current.proposerVersion)~=pVersion or tonumber(current.peerVersion)~=qVersion or
     not rosterMatches(pKey,current.proposerRoster) or not rosterMatches(qKey,current.peerRoster) then
     redis.call("DEL",KEYS[8])
@@ -100,7 +102,7 @@ if action=="propose" then
     if current.offerId==offer and current.proposedBy==actor then return view() end
     return {-2,"{}"}
   end
-  current={state="offered",offerId=offer,proposedBy=actor,proposedTo=peer,proposerVersion=version,peerVersion=peerVersion,
+  current={state="offered",friendshipGeneration=generation,offerId=offer,proposedBy=actor,proposedTo=peer,proposerVersion=version,peerVersion=peerVersion,
     proposerRoster=ownRoster,peerRoster=peerRoster,proposedAt=now,expiresAt=now+tonumber(ARGV[12]),proposerDevice=ARGV[4]}
   redis.call("SET",KEYS[8],cjson.encode(current),"PX",tonumber(ARGV[12]))
   return view()
@@ -121,7 +123,7 @@ export async function processConsent(origin:string,actor:string,version:number,r
   const peer=request.peerAccountId
   const keys=["user:"+actor,"user:"+peer,registry(actor),registry(peer),"user:"+actor+":friends","user:"+peer+":friends",
     "e2ee:consent-nonce:"+digest(JSON.stringify([actor,own.deviceId,request.nonce])),
-    "e2ee:conversation-consent:"+digest(JSON.stringify([origin,...[actor,peer].sort()])),conversationPolicyKey([actor,peer].sort().join("--"))]
+    "e2ee:conversation-consent:"+digest(JSON.stringify([origin,...[actor,peer].sort()])),conversationPolicyKey([actor,peer].sort().join("--")),friendshipGenerationKey(actor,peer)]
   const [status,raw]=await db.eval(consentAtomic,keys,[actor,peer,String(version),own.deviceId,own.ed25519,own.curve25519,request.action,String(Date.now()),
     "offerId" in request?request.offerId:"","ownRoster" in request?JSON.stringify(request.ownRoster):"[]",
     "peerRoster" in request?JSON.stringify(request.peerRoster):"[]",String(CONSENT_TTL_MS)]) as [number|string,unknown]

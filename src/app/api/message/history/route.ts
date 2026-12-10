@@ -1,3 +1,4 @@
+import { conversationPolicyKey, PLAINTEXT_POLICY_ERROR } from "@/lib/e2ee/conversation-policy"
 import { authOptions } from "@/lib/auth"
 import { hasCurrentChatAccess } from "@/lib/chat-access"
 import { db } from "@/lib/db"
@@ -17,7 +18,7 @@ const historyQueryValidator = z.object({
 export async function GET(req: Request) {
     try {
         const session = await getServerSession(authOptions)
-        if (!session?.user?.id) {
+        if (!session?.user?.id || session.user.mfaPending) {
             return new Response('Unauthorized', { status: 401 })
         }
 
@@ -26,6 +27,8 @@ export async function GET(req: Request) {
         const { chatId, cursor, limit } = historyQueryValidator.parse(params)
 
         if (!(await hasCurrentChatAccess(db, chatId, session.user.id))) return new Response("Forbidden", { status: 403 })
+        const policyKey = conversationPolicyKey(chatId)
+        if (await db.exists(policyKey)) return new Response(PLAINTEXT_POLICY_ERROR, { status: 409 })
 
         // A message and its outbox event are persisted atomically. If the
         // original Pusher publish failed, any authorized history reconnect
@@ -37,6 +40,7 @@ export async function GET(req: Request) {
             try {
                 const delivery = JSON.parse(serialized) as { event: string; payload: unknown }
                 if (delivery.event !== "incoming-message" || !delivery.payload) continue
+                if (await db.exists(policyKey)) return new Response(PLAINTEXT_POLICY_ERROR, { status: 409 })
                 await pusherServer.trigger(toPusherKey(`private-chat:${chatId}`), delivery.event, delivery.payload)
                 await db.zrem(deliveryKey, serialized)
             } catch (deliveryError) {
@@ -109,11 +113,12 @@ export async function GET(req: Request) {
             }
         }
 
+        if (await db.exists(policyKey)) return new Response(PLAINTEXT_POLICY_ERROR, { status: 409 })
         return Response.json({
             messages,
             hasMore: rawMessages.length === limit,
             nextCursor
-        })
+        }, { headers: { "Cache-Control": "private, no-store" } })
 
     } catch (error) {
         if (error instanceof z.ZodError) {

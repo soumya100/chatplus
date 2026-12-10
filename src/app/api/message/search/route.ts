@@ -1,3 +1,4 @@
+import { conversationPolicyKey, PLAINTEXT_POLICY_ERROR } from "@/lib/e2ee/conversation-policy"
 import { authOptions } from "@/lib/auth"
 import { hasCurrentChatAccess } from "@/lib/chat-access"
 import { db } from "@/lib/db"
@@ -14,7 +15,7 @@ const searchQueryValidator = z.object({
 export async function GET(req: Request) {
     try {
         const session = await getServerSession(authOptions)
-        if (!session?.user?.id) {
+        if (!session?.user?.id || session.user.mfaPending) {
             return new Response('Unauthorized', { status: 401 })
         }
 
@@ -23,6 +24,8 @@ export async function GET(req: Request) {
         const { chatId, query } = searchQueryValidator.parse(params)
 
         if (!(await hasCurrentChatAccess(db, chatId, session.user.id))) return new Response("Forbidden", { status: 403 })
+        const policyKey = conversationPolicyKey(chatId)
+        if (await db.exists(policyKey)) return new Response(PLAINTEXT_POLICY_ERROR, { status: 409 })
         const quota = await rateLimit(session.user.id, "message_search", { limit: 30, windowSeconds: 60 })
         if (!quota.success) return new Response("Too many searches. Please slow down.", { status: 429, headers: { "Retry-After": "60" } })
 
@@ -45,7 +48,8 @@ export async function GET(req: Request) {
         }
 
         const hasMore = results.length > 50
-        return Response.json({ results: results.slice(0, 50), hasMore, scanned: rawMembers.length })
+        if (await db.exists(policyKey)) return new Response(PLAINTEXT_POLICY_ERROR, { status: 409 })
+        return Response.json({ results: results.slice(0, 50), hasMore, scanned: rawMembers.length }, { headers: { "Cache-Control": "private, no-store" } })
     } catch (error) {
         if (error instanceof z.ZodError) {
             return new Response('Invalid search query', { status: 422 })

@@ -383,6 +383,16 @@ const db = {
   async exists(key) { const value = readRaw(key); return value === undefined || value === null ? 0 : 1; },
   async eval(script, keys, args) {
     if (scriptRaceHook) scriptRaceHook(script, keys, args);
+    if (script.includes("chatplus-friendship-accept-v2")) {
+      const [actor,peer,generation]=args;
+      const a=parse(readRaw(keys[4])),b=parse(readRaw(keys[5]));
+      if(actor===peer||sismember(keys[0],peer)||!sismember(keys[2],peer)||!a||!b||a.id!==actor||b.id!==peer||a.suspendedAt||b.suspendedAt)return 0;
+      sadd(keys[0],peer);
+      sadd(keys[1],actor);
+      srem(keys[2],peer);
+      writeRaw(keys[3],generation);
+      return 1;
+    }
     if (script.includes("community-attachment-lease-release-v1")) {
       if (readRaw(keys[0]) !== args[0]) return 0;
       deleteRaw(keys[0]);
