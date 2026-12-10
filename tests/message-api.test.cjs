@@ -654,3 +654,24 @@ test("message read: realtime provider failure does not undo the durable read", a
   assert.equal(result.status, 200);
   assert.deepEqual(h.getHash("user:owner:unread"), {});
 });
+
+
+test("durable direct encryption latch blocks sends, retries, reversed chat aliases and edits without broadcast",async()=>{
+  h.reset();
+  seedDirectFriendship();
+  const {conversationPolicyKey}=h.loadRoute("src/lib/e2ee/conversation-policy.ts");
+  const payload={chatId:DIRECT,text:"legacy before reservation",requestId:"policy-retry-0001"};
+  const original=await status(await send.POST(h.request(payload)));
+  assert.equal(original.status,200);
+  const policy=conversationPolicyKey(DIRECT);
+  assert.equal(policy,conversationPolicyKey("member--owner"));
+  h.seedKv(policy,{version:1,mode:"ciphertext-required"});
+  const before=h.pusherEvents.length;
+  assert.equal((await status(await send.POST(h.request(payload)))).status,409);
+  assert.equal((await status(await send.POST(h.request({chatId:"member--owner",text:"downgrade attempt"})))).status,409);
+  assert.equal((await status(await send.POST(h.request({chatId:DIRECT,text:"",mediaUrl:"https://x.public.blob.vercel-storage.com/test.png",mediaType:"image"})))).status,409);
+  assert.equal((await status(await edit.POST(h.request({chatId:DIRECT,messageId:original.data.id,newText:"downgrade edit"})))).status,409);
+  assert.equal(h.getDirectMessages().length,1);
+  assert.equal(h.getDirectMessages()[0].text,payload.text);
+  assert.equal(h.pusherEvents.length,before);
+});

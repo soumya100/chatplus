@@ -62,7 +62,7 @@ test("Redis Lua integration: message send is idempotent and increments unread on
   const fingerprint = "payload-fingerprint-v1";
   const outboxRecord = JSON.stringify({ event: "incoming-message", payload: JSON.parse(message) });
   const args = ["1000", message, "", "", "owner--member", fingerprint, outboxRecord, ""];
-  const keys = [idempotencyKey, fingerprintKey, CHAT, "chat:expiring", deliveryKey, orphanKey, unreadKey];
+  const keys = [idempotencyKey, fingerprintKey, CHAT, "chat:expiring", deliveryKey, orphanKey, unreadKey, "policy:fixture"];
 
   const first = (await evalLua(script, keys, args)).split("\n");
   const retry = (await evalLua(script, keys, args)).split("\n");
@@ -88,13 +88,13 @@ test("Redis Lua integration: message edit rejects stale senders and applies only
 
   const decode = value => JSON.parse(value);
 
-  assert.deepEqual(decode(await evalLua(script, [CHAT], ["missing", "owner", "x"])), { error: "Message not found" });
-  assert.deepEqual(decode(await evalLua(script, [CHAT], ["m1", "attacker", "hacked"])), { error: "Forbidden" }, "non-senders must not edit");
-  assert.deepEqual(decode(await evalLua(script, [CHAT], ["sys", "owner", "hacked"])), { error: "Message cannot be edited" });
-  assert.deepEqual(decode(await evalLua(script, [CHAT], ["gone", "owner", "hacked"])), { error: "Message cannot be edited" });
-  assert.deepEqual(decode(await evalLua(script, [CHAT], ["m1", "owner", "   "])), { error: "Message text cannot be empty" });
+  assert.deepEqual(decode(await evalLua(script, [CHAT,"policy:fixture"], ["missing", "owner", "x"])), { error: "Message not found" });
+  assert.deepEqual(decode(await evalLua(script, [CHAT,"policy:fixture"], ["m1", "attacker", "hacked"])), { error: "Forbidden" }, "non-senders must not edit");
+  assert.deepEqual(decode(await evalLua(script, [CHAT,"policy:fixture"], ["sys", "owner", "hacked"])), { error: "Message cannot be edited" });
+  assert.deepEqual(decode(await evalLua(script, [CHAT,"policy:fixture"], ["gone", "owner", "hacked"])), { error: "Message cannot be edited" });
+  assert.deepEqual(decode(await evalLua(script, [CHAT,"policy:fixture"], ["m1", "owner", "   "])), { error: "Message text cannot be empty" });
 
-  const edited = decode(await evalLua(script, [CHAT], ["m1", "owner", "hello edited"]));
+  const edited = decode(await evalLua(script, [CHAT,"policy:fixture"], ["m1", "owner", "hello edited"]));
   assert.equal(edited.message.text, "hello edited");
   assert.equal(edited.message.isEdited, true);
 
@@ -138,4 +138,25 @@ test("Redis Lua integration: message react toggles per-user without losing other
 
   const removed = JSON.parse(await evalLua(script, [CHAT], ["m1", "👍", "owner"]));
   assert.deepEqual(removed.reactions, { "👍": ["member"] });
+});
+
+
+test("Redis Lua encryption latch atomically blocks plaintext persistence and edit, including existing retries", {skip:!enabled},async()=>{
+  await redis(["FLUSHDB"]);
+  const send=lua("src/app/api/message/send/route.ts","atomicPersistMessage");
+  const edit=lua("src/app/api/message/edit/route.ts","atomicEdit");
+  const policy="policy:fixture";
+  const keys=["idempotency:fixture","fingerprint:fixture",CHAT,"chat:expiring","outbox:fixture","orphans:fixture","unread:fixture",policy];
+  const msg=seedMessage("legacy");
+  const args=["1000",msg,"","","owner--member","fingerprint",JSON.stringify({payload:msg}),""];
+  assert.equal((await evalLua(send,keys,args)).split("\n")[0],"1");
+  await redis(["SET",policy,"reserved"]);
+  assert.equal(await redis(["TTL",policy]),"-1");
+  assert.equal((await evalLua(send,keys,args)).split("\n")[0],"-2");
+  assert.equal((await evalLua(send,["new-id","new-fingerprint",...keys.slice(2)],args)).split("\n")[0],"-2");
+  assert.deepEqual(JSON.parse(await evalLua(edit,[CHAT,policy],["legacy","owner","plaintext downgrade"])),{error:"PLAINTEXT_POLICY_BLOCKED"});
+  assert.equal((await rows(CHAT)).length,1);
+  assert.equal((await rows(CHAT))[0].text,"hello legacy");
+  assert.equal((await rows("outbox:fixture")).length,1);
+  assert.equal(await redis(["HGET","unread:fixture","owner--member"]),"1");
 });

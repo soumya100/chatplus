@@ -1,3 +1,4 @@
+import { conversationPolicyKey, PLAINTEXT_POLICY_ERROR } from "@/lib/e2ee/conversation-policy"
 import { authOptions } from "@/lib/auth"
 import { hasCurrentChatAccess } from "@/lib/chat-access"
 import { db } from "@/lib/db"
@@ -13,6 +14,7 @@ const editValidator = z.object({
 })
 
 const atomicEdit = `
+if redis.call("EXISTS", KEYS[2]) == 1 then return cjson.encode({error = "PLAINTEXT_POLICY_BLOCKED"}) end
 local rows = redis.call("ZRANGE", KEYS[1], 0, -1)
 for _, raw in ipairs(rows) do
   local ok, message = pcall(cjson.decode, raw)
@@ -53,9 +55,10 @@ export async function POST(req: Request) {
 
         if (!(await hasCurrentChatAccess(db, chatId, userId))) return new Response("Forbidden", { status: 403 })
 
-        const rawResult = await db.eval(atomicEdit, [`chat:${chatId}:messages`], [messageId, userId, newText])
+        const rawResult = await db.eval(atomicEdit, [`chat:${chatId}:messages`, conversationPolicyKey(chatId)], [messageId, userId, newText])
         const result = decodeResult(rawResult)
         if (result?.error) {
+            if (result.error === "PLAINTEXT_POLICY_BLOCKED") return new Response(PLAINTEXT_POLICY_ERROR, { status: 409 })
             const status = result.error === "Message not found" ? 404 : result.error === "Forbidden" ? 403 : 400
             return new Response(result.error, { status })
         }

@@ -380,6 +380,7 @@ const db = {
   async zcard(key) { return zcard(key); },
   async zscore(key, member) { return zscore(key, member); },
   async zrange(key, start, end, options) { return zrange(key, start, end, options); },
+  async exists(key) { const value = readRaw(key); return value === undefined || value === null ? 0 : 1; },
   async eval(script, keys, args) {
     if (scriptRaceHook) scriptRaceHook(script, keys, args);
     if (script.includes("community-attachment-lease-release-v1")) {
@@ -473,6 +474,7 @@ if (script.includes("issue-password-reset-token-v1")) {
       return [count, count <= limit ? 1 : 0];
     }
     if (script.includes("chat-message-idempotency-v1")) {
+      if (readRaw(keys.at(-1)) !== null && readRaw(keys.at(-1)) !== undefined) return [-2, ""];
       const existing = readRaw(keys[0]);
       if (existing) {
         const previousFingerprint = readRaw(keys[1]);
@@ -483,7 +485,7 @@ if (script.includes("issue-password-reset-token-v1")) {
       if (args[2]) zadd(keys[3], { score: Number(args[3]), member: args[2] });
       zadd(keys[4], { score: Number(args[0]), member: args[6] });
       if (args[7]) zrem(keys[5], args[7]);
-      for (let index = 6; index < keys.length; index += 1) {
+      for (let index = 6; index < keys.length - 1; index += 1) {
         const fields = hashFields(keys[index]);
         fields[args[4]] = Number(fields[args[4]] || 0) + 1;
         hashes.set(keys[index], fields);
@@ -587,6 +589,7 @@ if (script.includes("issue-password-reset-token-v1")) {
     }
 
     if (script.includes("Message text cannot be empty")) {
+      if (readRaw(keys[1]) !== null && readRaw(keys[1]) !== undefined) return JSON.stringify({error:"PLAINTEXT_POLICY_BLOCKED"});
       const rows = zsets.get(keys[0]) || [];
       const index = findMessageRowIndex(rows, args[0]);
       if (index < 0) return JSON.stringify({ error: "Message not found" });
