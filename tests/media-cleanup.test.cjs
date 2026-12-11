@@ -312,9 +312,11 @@ test("unverified attachment index blocks immediate and scheduled legacy deletion
   assert.equal((await responseData(await run())).data.deferred,2);
   assert.deepEqual(h.blobCalls,[]);
   assert.equal(h.getZset("media:cleanup").length,1);
-  assert.equal(h.getZset("media:orphans").length,1);
+  assert.deepEqual(await h.db.zrange("media:orphans",0,-1),[orphan],"unverified index must retain the exact orphan URL");
   h.seedKv("media:legacy-reference-index:v1","unexpected");
   await h.db.zadd("media:cleanup",{score:Date.now()-1,member:pending.value});
   assert.equal((await responseData(await run())).data.deferred,2);
   assert.deepEqual(h.blobCalls,[]);
+  assert.deepEqual(await h.db.zrange("media:orphans",0,-1),[orphan]);
+  assert.equal(h.getZset("media:cleanup").length,1);
 });

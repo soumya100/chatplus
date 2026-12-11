@@ -275,3 +275,23 @@ test("Redis shared attachment references serialize with cleanup claims",{skip:!e
   assert.equal((await persist("d",a)).split("\n")[0],"-3");
   assert.equal(Number(await evalLua(claim,keys,[first,"4000","1","5000"])),0);
 });
+
+
+test("Redis legacy orphan claim fails closed on missing or invalid migration marker",{skip:!enabled},async()=>{
+  await redis(["FLUSHDB"]);
+  const claim=lua("src/app/api/maintenance/media-cleanup/route.ts","atomicClaimOrphan");
+  const queue="media:orphans",state="media:state:fixture",marker="media:index:fixture";
+  const url="https://bucket.public.blob.vercel-storage.com/orphan.png";
+  await redis(["ZADD",queue,"1000",url]);
+  const attempt=()=>evalLua(claim,[queue,state,marker],[url,"2000"]);
+  assert.equal(Number(await attempt()),-1);
+  assert.equal(Number(await redis(["EXISTS",state])),0);
+  assert.equal(Number(await redis(["ZSCORE",queue,url])),1000);
+  await redis(["SET",marker,"unexpected"]);
+  assert.equal(Number(await attempt()),-1);
+  assert.equal(Number(await redis(["EXISTS",state])),0);
+  assert.equal(Number(await redis(["ZCARD",queue])),1);
+  await redis(["SET",marker,"verified-v1"]);
+  assert.equal(Number(await attempt()),1);
+  assert.equal(await redis(["GET",state]),"deleting");
+});
