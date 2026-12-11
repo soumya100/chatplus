@@ -733,3 +733,22 @@ test("reserved group blocks membership events, features, pins and their reads, i
   assert.equal((await get(features)).status,409);
   assert.equal((await get(pins)).status,409);
 });
+
+
+test("group membership generation increases with removal, re-addition and settings changes",async()=>{
+  h.reset({group:{memberIds:["owner","member"],adminIds:["owner"],creatorId:"owner"}});
+  h.seedSet("group:g1:members",["owner","member"]);
+  const remove=await post(manage,{action:"remove",memberId:"member"});
+  assert.equal(remove.status,200);
+  assert.equal(h.getGroup().membershipGeneration,1);
+  const restored=await addMembers.POST(h.request({groupId:"g1",memberIds:["member"]}));
+  assert.equal(restored.status,200);
+  assert.equal(h.getGroup().membershipGeneration,2);
+  assert.deepEqual(h.getGroup().memberIds.sort(),["member","owner"]);
+  assert.equal((await post(manage,{action:"update",name:"Updated group"})).status,200);
+  assert.equal(h.getGroup().membershipGeneration,3);
+  h.setGroup({...h.getGroup(),membershipGeneration:Number.MAX_SAFE_INTEGER});
+  assert.equal((await post(manage,{action:"remove",memberId:"member"})).status,409);
+  assert.equal(h.getGroup().membershipGeneration,Number.MAX_SAFE_INTEGER);
+  assert.deepEqual(h.getGroup().memberIds.sort(),["member","owner"]);
+});

@@ -1,3 +1,4 @@
+import {nextGroupMembershipGeneration} from "@/lib/group"
 import { conversationPolicyKey, PLAINTEXT_POLICY_ERROR } from "@/lib/e2ee/conversation-policy"
 import { authOptions } from "@/lib/auth"
 import { db } from "@/lib/db"
@@ -136,8 +137,11 @@ export async function POST(req: Request) {
             }
             const addedNames = validMembers.map(member => member.name)
 
+            const generation=nextGroupMembershipGeneration(group)
+            if(generation===null)return Response.json({message:"Group generation unavailable"},{status:409})
             const updatedGroup: Group = {
                 ...group,
+                membershipGeneration:generation,
                 memberIds: [...existingMemberIds, ...validMemberIds],
                 updatedAt: Date.now()
             }

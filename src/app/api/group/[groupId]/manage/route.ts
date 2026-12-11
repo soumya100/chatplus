@@ -1,3 +1,4 @@
+import {nextGroupMembershipGeneration} from "@/lib/group"
 import { conversationPolicyKey, PLAINTEXT_POLICY_ERROR } from "@/lib/e2ee/conversation-policy"
 import { authOptions } from "@/lib/auth"
 import { db } from "@/lib/db"
@@ -203,6 +204,11 @@ export async function POST(req: Request, { params }: { params: Promise<{ groupId
                 updatedGroup.updatedAt = Date.now()
             }
 
+            // Every successful management mutation advances the document epoch,
+            // including admin/settings changes. CAS protects the increment.
+            const generation=nextGroupMembershipGeneration(group)
+            if(generation===null)return Response.json({message:"Group generation unavailable"},{status:409})
+            updatedGroup.membershipGeneration=generation
             const systemMessage: Message | null = action === "leave" || action === "remove" ? {
                 id: `group-event-${Date.now()}-${actorId}`,
                 senderId: "system",

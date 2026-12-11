@@ -5,7 +5,7 @@ import { conversationPolicyKey, PLAINTEXT_POLICY_ERROR } from "@/lib/e2ee/conver
 import { fetchRedis } from "@/helpers/redis"
 import { authOptions } from "@/lib/auth"
 import { db } from "@/lib/db"
-import { resolveAdminIds } from "@/lib/group"
+import { resolveAdminIds, groupMembershipGeneration } from "@/lib/group"
 import { groupPreferencesKey, groupPreferencesOrDefault } from "@/lib/group-preferences"
 import { getServerSession } from "next-auth"
 import { nanoid } from 'nanoid'
@@ -106,7 +106,12 @@ elseif ARGV[10]=="forward" then
     local okB,b=pcall(cjson.decode,redis.call("GET",KEYS[base+6]) or "")
     if not okA or not okB or type(a)~="table" or type(b)~="table" or a.id~=actor or b.id~=peer or (a.suspendedAt~=nil and a.suspendedAt~=cjson.null) or (b.suspendedAt~=nil and b.suspendedAt~=cjson.null) then return {-4,""} end
   else
-    if redis.call("SISMEMBER",KEYS[base+2],actor)~=1 or redis.call("EXISTS",KEYS[base+3])~=1 then return {-4,""} end
+    if redis.call("SISMEMBER",KEYS[base+2],actor)~=1 then return {-4,""} end
+    local okG,g=pcall(cjson.decode,redis.call("GET",KEYS[base+3]) or "")
+    if not okG or type(g)~="table" or "group--"..(g.id or "")~=ARGV[21] then return {-4,""} end
+    local epoch=g.membershipGeneration
+    if epoch==nil then epoch=0 end
+    if type(epoch)~="number" or epoch<0 or epoch>9007199254740991 or epoch%1~=0 or epoch~=tonumber(ARGV[20] or "0") then return {-4,""} end
     local okA,a=pcall(cjson.decode,redis.call("GET",KEYS[base+4]) or "")
     if not okA or type(a)~="table" or a.id~=actor or (a.suspendedAt~=nil and a.suspendedAt~=cjson.null) then return {-4,""} end
   end
@@ -162,7 +167,11 @@ async function authorizeLegacyMedia(senderId:string,chatId:string,message:Messag
     if(sourceChatId.startsWith("group--")){
         const groupKey="group:"+sourceChatId.slice(7)
         const membershipKey=groupKey+":members"
-        if(!(await db.exists(groupKey))||Number(await db.sismember(membershipKey,senderId))!==1)return {...base,mode:"reject"}
+        const raw=await db.get(groupKey)
+        const group=decodeRedisJson<Group|null>(raw)
+        const generation=groupMembershipGeneration(group)
+        if(group?.id!==sourceChatId.slice(7)||generation===null||Number(await db.sismember(membershipKey,senderId))!==1)return {...base,mode:"reject"}
+        sourceGeneration=String(generation)
         keys=[sourceKey,policy,membershipKey,groupKey,"user:"+senderId]
         member=senderId
         sourceKind="group"
@@ -272,6 +281,7 @@ export async function POST(req: Request) {
             const group = (typeof groupRaw === 'string' ? JSON.parse(groupRaw) : groupRaw) as Group
             const groupAccess=await getGroupMutationAuthorization(db,chatId,session.user.id,Boolean(session.user.isSuperAdmin))
             if(!groupAccess)return new Response("Forbidden",{status:403})
+            if(groupMembershipGeneration(group)!==groupAccess.generation)return new Response("Group changed. Refresh and retry.",{status:409})
             const allMembers=(await db.smembers(groupAccess.keys[1])) as string[]
             if(!Array.isArray(allMembers)||allMembers.some(id=>typeof id!=="string"||!/^[A-Za-z0-9_-]{1,128}$/.test(id)))return new Response("Group membership unavailable",{status:409})
             const groupSnapshot:GroupSendSnapshot={authorization:groupAccess,raw:typeof groupRaw==="string"?groupRaw:JSON.stringify(groupRaw),roster:[...allMembers].sort()}
@@ -327,7 +337,7 @@ export async function POST(req: Request) {
             const recipientMembers = groupSnapshot.roster.filter((memberId) => memberId !== session.user.id)
             const pusherMessage = { ...message, senderImg: senderPreferences.hideProfilePhoto || message.senderImg?.startsWith('data:') || (message.senderImg?.length || 0) > 2048 ? undefined : message.senderImg }
             const deliveryKey = `chat:${chatId}:delivery:outbox`
-            const deliveryRecord = JSON.stringify({ event: 'incoming-message', payload: pusherMessage, groupRoster:groupRosterFingerprint(groupSnapshot.roster) })
+            const deliveryRecord = JSON.stringify({ event: 'incoming-message', payload: pusherMessage, groupRoster:groupRosterFingerprint(groupSnapshot.roster),groupGeneration:groupAccess.generation })
             operation = 'persist group message atomically'
             const persisted = await persistMessageOnce({ senderId: session.user.id, chatId, requestId, fingerprint, outboxRecord: deliveryRecord, message, recipientIds: recipientMembers, forwardedFrom:payload.forwardedFrom, groupSnapshot })
             if (persisted.groupUnavailable) return new Response("Group is no longer available.", {status:409})

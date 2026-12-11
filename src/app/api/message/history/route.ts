@@ -1,3 +1,4 @@
+import {groupMembershipGeneration} from "@/lib/group"
 import { conversationPolicyKey, PLAINTEXT_POLICY_ERROR } from "@/lib/e2ee/conversation-policy"
 import { authOptions } from "@/lib/auth"
 import { hasCurrentChatAccess, getDirectChatAuthorization, directChatAuthorizationCurrent, groupRosterFingerprint } from "@/lib/chat-access"
@@ -41,7 +42,7 @@ export async function GET(req: Request) {
         for (const raw of pendingDeliveries) {
             const serialized = typeof raw === "string" ? raw : JSON.stringify(raw)
             try {
-                const delivery = JSON.parse(serialized) as { event: string; payload: unknown; friendshipGeneration?:string; groupRoster?:string }
+                const delivery = JSON.parse(serialized) as { event: string; payload: unknown; friendshipGeneration?:string; groupRoster?:string; groupGeneration?:number }
                 if (delivery.event !== "incoming-message" || !delivery.payload) continue
                 if (await db.exists(policyKey)) return new Response(PLAINTEXT_POLICY_ERROR, { status: 409 })
                 if(!(await accessCurrent()))return new Response("Forbidden",{status:403})
@@ -53,7 +54,11 @@ export async function GET(req: Request) {
                 if(chatId.startsWith("group--")){
                     const groupId=chatId.slice(7)
                     const members=await db.smembers(`group:${groupId}:members`) as string[]
-                    if(delivery.groupRoster!==groupRosterFingerprint(members)){
+                    const rawGroup=await db.get(`group:${groupId}`)
+                    const group=typeof rawGroup==="string"?JSON.parse(rawGroup):rawGroup
+                    const generation=groupMembershipGeneration(group)
+                    if(generation===null)return new Response("Group unavailable",{status:409})
+                    if(delivery.groupRoster!==groupRosterFingerprint(members)||delivery.groupGeneration!==generation){
                         // Old/unbound group events are not replayed to a changed audience.
                         await db.zrem(deliveryKey,serialized)
                         continue

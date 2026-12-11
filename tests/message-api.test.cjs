@@ -1009,3 +1009,34 @@ test("group reconnect discards obsolete roster outbox events while preserving hi
   assert.equal(h.getZset(key).length,0);
   assert.equal(h.pusherEvents.length,0);
 });
+
+
+test("group message mutations reject identical roster with changed generation during commit",async()=>{
+  const base={chatId:GROUP_CHAT,messageId:"m1"};
+  for(const [route,payload] of [[edit,{...base,newText:"changed"}],[remove,base],[react,{...base,emoji:"👍"}],[read,{chatId:GROUP_CHAT}]]){
+    h.reset();seedGroupChat();
+    h.setGroup({...h.getGroup(),membershipGeneration:1});
+    const original={id:"m1",senderId:"owner",receiverId:GROUP_CHAT,text:"fixture",timestamp:1000};
+    h.setMessages([original]);h.seedHash("user:owner:unread",{[GROUP_CHAT]:2});
+    h.setScriptRaceHook(script=>{if(script.includes("chatplus-group-mutation-access-v1"))h.setGroup({...h.getGroup(),membershipGeneration:3});});
+    assert.equal((await route.POST(h.request(payload))).status,403);
+    assert.deepEqual(h.getMessages(),[original]);
+    assert.deepEqual(h.getHash("user:owner:unread"),{[GROUP_CHAT]:2});
+    assert.equal(h.pusherEvents.length,0);
+  }
+});
+
+test("group reconnect discards delivery from an earlier generation even with identical roster",async()=>{
+  h.reset();seedGroupChat();h.setGroup({...h.getGroup(),membershipGeneration:1});
+  h.setPusherFailure(true);
+  assert.equal((await send.POST(h.request({chatId:GROUP_CHAT,text:"fixture",requestId:"group-epoch-outbox-01"}))).status,200);
+  const key="chat:"+GROUP_CHAT+":delivery:outbox";
+  assert.equal(h.getZset(key)[0].value.groupGeneration,1);
+  h.setGroup({...h.getGroup(),membershipGeneration:3});
+  h.setPusherFailure(false);
+  const page=await status(await history.GET(h.request(undefined,"GET","http://localhost/api/message/history?chatId="+GROUP_CHAT)));
+  assert.equal(page.status,200);
+  assert.equal(page.data.messages.length,1);
+  assert.equal(h.getZset(key).length,0);
+  assert.equal(h.pusherEvents.length,0);
+});

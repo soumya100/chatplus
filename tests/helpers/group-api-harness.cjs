@@ -387,9 +387,10 @@ const db = {
       const read=script.includes("chatplus-legacy-read-v1"),remove=script.includes("This message was deleted");
       const base=remove?4:2,argBase=read?1:remove?6:3,policyIndex=remove?2:1;
       if(readRaw(keys[policyIndex])==null&&keys.length===base+3&&script.includes("chatplus-group-mutation-access-v1")){
-        const [actor,groupId,mode,email]=args.slice(argBase);
+        const [actor,groupId,mode,email,expectedGeneration="0"]=args.slice(argBase);
         const group=parse(readRaw(keys[base])),account=parse(readRaw(keys[base+2]));
-        if(!actor||!groupId||!group||group.id!==groupId||!account||account.id!==actor||account.suspendedAt!=null||
+        const generation=group?.membershipGeneration===undefined?0:group.membershipGeneration;
+        if(!actor||!groupId||!group||group.id!==groupId||!Number.isSafeInteger(generation)||generation<0||generation!==Number(expectedGeneration)||!account||account.id!==actor||account.suspendedAt!=null||
           (mode==="member"?!sismember(keys[base+1],actor):mode==="moderator"?(!email||account.email!==email):true)){
           return read?-1:JSON.stringify({error:"Forbidden"});
         }
@@ -621,7 +622,11 @@ if (script.includes("issue-password-reset-token-v1")) {
         const active=(key,id)=>{const account=parse(readRaw(key));return account&&account.id===id&&account.suspendedAt==null;};
         if(args[18]==="direct"){
           if(actor===peer||!sismember(keys[base+2],peer)||!sismember(keys[base+3],actor)||(readRaw(keys[base+4])||"")!==args[19]||!active(keys[base+5],actor)||!active(keys[base+6],peer))return [-4,""];
-        }else if(!sismember(keys[base+2],actor)||readRaw(keys[base+3])==null||!active(keys[base+4],actor))return [-4,""];
+        }else{
+          const group=parse(readRaw(keys[base+3]));
+          const generation=group?.membershipGeneration===undefined?0:group.membershipGeneration;
+          if(!sismember(keys[base+2],actor)||!group||"group--"+group.id!==args[20]||!Number.isSafeInteger(generation)||generation<0||generation!==Number(args[19]||"0")||!active(keys[base+4],actor))return [-4,""];
+        }
         if(zscore(keys[base],args[10])==null)return [-4,""];
         const source=parse(args[10]);
         if(!source||source.isDeleted||source.senderId==="system"||source.id!==args[12]||source.mediaUrl!==args[7]||(source.expiresAt!=null&&(typeof source.expiresAt!=="number"||source.expiresAt<=Date.now())))return [-4,""];

@@ -24,7 +24,7 @@ const defaultGroupSettings: GroupSettings = {
 export async function POST(req: Request) {
     try {
         const session = await getServerSession(authOptions)
-        if (!session?.user?.id) {
+        if (!session?.user?.id || session.user.mfaPending) {
             return Response.json({ message: "Unauthorized" }, { status: 401 })
         }
 
@@ -48,6 +48,7 @@ export async function POST(req: Request) {
             creatorId: session.user.id,
             adminIds: [session.user.id],
             memberIds: allMemberIds,
+            membershipGeneration:1,
             image: groupAvatar,
             createdAt: Date.now(),
             updatedAt: Date.now(),

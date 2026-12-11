@@ -86,6 +86,7 @@ export async function POST(req: Request, { params }: { params: Promise<{ communi
       creatorId: userId,
       adminIds: [userId],
       memberIds,
+      membershipGeneration:1,
       image: generateInitialsAvatar(parsed.data.name, "#8b5cf6", "#ec4899"),
       communityId,
       createdAt: now,

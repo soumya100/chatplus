@@ -27,6 +27,9 @@ if #KEYS==7 then
   local okG,group=pcall(cjson.decode,redis.call("GET",KEYS[5]) or "")
   local okA,account=pcall(cjson.decode,redis.call("GET",KEYS[7]) or "")
   if not actor or actor=="" or not groupId or not okG or type(group)~="table" or group.id~=groupId or not okA or type(account)~="table" or account.id~=actor or (account.suspendedAt~=nil and account.suspendedAt~=cjson.null) then return cjson.encode({error = "Forbidden"}) end
+  local generation=group.membershipGeneration
+  if generation==nil then generation=0 end
+  if type(generation)~="number" or generation<0 or generation>9007199254740991 or generation%1~=0 or generation~=tonumber(ARGV[11] or "0") then return cjson.encode({error = "Forbidden"}) end
   if mode=="member" then
     if redis.call("SISMEMBER",KEYS[6],actor)~=1 then return cjson.encode({error = "Forbidden"}) end
   elseif mode=="moderator" then
@@ -108,7 +111,7 @@ export async function POST(req: Request) {
         if(isGroup?!group:!direct)return new Response("Forbidden",{status:403})
         const canModerateGroupMessages=group?.mode==="moderator"
         const authorizationKeys=direct?.keys||group?.keys||[]
-        const authorizationArgs=direct?[direct.actor,direct.peer,direct.generation]:group?[group.actor,group.groupId,group.mode,group.moderatorEmail]:[]
+        const authorizationArgs=direct?[direct.actor,direct.peer,direct.generation]:group?[group.actor,group.groupId,group.mode,group.moderatorEmail,String(group.generation)]:[]
 
         if (await db.exists(conversationPolicyKey(chatId))) return new Response(PLAINTEXT_POLICY_ERROR, { status: 409 })
 

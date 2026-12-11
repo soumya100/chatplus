@@ -1,3 +1,4 @@
+import {groupMembershipGeneration} from "@/lib/group"
 import {createHash} from "node:crypto"
 import { friendshipGenerationKey } from "@/lib/e2ee/friendship-generation"
 import { isSuperAdminEmail } from "@/lib/superadmin"
@@ -60,6 +61,7 @@ export type GroupMutationAuthorization={
     keys:string[]
     mode:"member"|"moderator"
     moderatorEmail:string
+    generation:number
 }
 
 // The authenticated server determines moderation eligibility. Never accept a
@@ -73,18 +75,19 @@ export async function getGroupMutationAuthorization(db:ChatAccessRedis,chatId:st
     try{
         const group=typeof groupRaw==="string"?JSON.parse(groupRaw):groupRaw as {id?:string}|null
         const account=typeof accountRaw==="string"?JSON.parse(accountRaw):accountRaw as {id?:string;email?:unknown;suspendedAt?:unknown}|null
-        if(group?.id!==groupId||!accountAvailable(account,actor))return null
+        const generation=groupMembershipGeneration(group)
+        if(group?.id!==groupId||generation===null||!accountAvailable(account,actor))return null
         if(allowModerator&&typeof account?.email==="string"&&isSuperAdminEmail(account.email)){
-            return {actor,groupId,keys,mode:"moderator",moderatorEmail:account.email}
+            return {actor,groupId,keys,mode:"moderator",moderatorEmail:account.email,generation}
         }
         if(Number(member)!==1)return null
-        return {actor,groupId,keys,mode:"member",moderatorEmail:""}
+        return {actor,groupId,keys,mode:"member",moderatorEmail:"",generation}
     }catch{return null}
 }
 
 export async function groupMutationAuthorizationCurrent(db:ChatAccessRedis,chatId:string,snapshot:GroupMutationAuthorization){
     const current=await getGroupMutationAuthorization(db,chatId,snapshot.actor,snapshot.mode==="moderator")
-    return current!==null&&current.groupId===snapshot.groupId&&current.mode===snapshot.mode&&current.moderatorEmail===snapshot.moderatorEmail
+    return current!==null&&current.groupId===snapshot.groupId&&current.mode===snapshot.mode&&current.moderatorEmail===snapshot.moderatorEmail&&current.generation===snapshot.generation
 }
 
 /** Delivery-only roster binding, not an encrypted membership generation. */

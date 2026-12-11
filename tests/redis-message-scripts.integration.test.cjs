@@ -428,7 +428,7 @@ test("Redis forwarding with direct destination validates group source before wri
   const source="chat:group--g1:messages",group="group:g1",membership="group:g1:members",state="media:state:fixture";
   const raw=seedMessage("source",{receiverId:"group--g1",mediaUrl:url});
   const keys=["id","fp",CHAT,"expiry","outbox","orphans","unread","friends:owner","friends:member","destination:generation","user:owner","user:member",source,"source:policy",membership,group,"user:owner",state,"policy"];
-  const args=["1000",seedMessage("forward",{mediaUrl:url}),"","","owner--member","fp","{}",url,"1","forward",raw,"owner","source","direct","owner","member","","commit","group","","group--g1"];
+  const args=["1000",seedMessage("forward",{mediaUrl:url}),"","","owner--member","fp","{}",url,"1","forward",raw,"owner","source","direct","owner","member","",commit","group","0","group--g1"];
   const call=async()=>(await evalLua(send,keys,args)).split("\n")[0];
   await redis(["SET","user:owner",'{"id":"owner"}']);await redis(["SET","user:member",'{"id":"member"}']);
   await redis(["SADD","friends:owner","member"]);await redis(["SADD","friends:member","owner"]);
@@ -515,4 +515,21 @@ test("Redis group sends and retry probes validate exact roster, settings and act
   assert.equal(await call(probeKeys,probe),"-6");
   assert.equal(await redis(["ZCARD",chat]),"1");
   assert.equal(await redis(["HGET","unread:member","group--g1"]),"1");
+});
+
+
+test("Redis group mutation rejects a changed epoch with identical member set and permits current generation",{skip:!enabled},async()=>{
+  await redis(["FLUSHDB"]);
+  const script=lua("src/app/api/message/edit/route.ts","atomicEdit");
+  const chat="chat:group--g1:messages",raw=seedMessage("m1",{receiverId:"group--g1"});
+  const keys=[chat,"policy","group:g1","group:g1:members","user:owner"];
+  const args=["m1","owner","changed","owner","g1","member","","1"];
+  await redis(["SET","group:g1",'{"id":"g1","membershipGeneration":3}']);
+  await redis(["SET","user:owner",'{"id":"owner"}']);
+  await redis(["SADD","group:g1:members","owner","member"]);
+  await redis(["ZADD",chat,"1000",raw]);
+  assert.deepEqual(JSON.parse(await evalLua(script,keys,args)),{error:"Forbidden"});
+  assert.equal(await redis(["ZRANGE",chat,"0","-1"]),raw);
+  const current=[...args.slice(0,-1),"3"];
+  assert.equal(JSON.parse(await evalLua(script,keys,current)).message.text,"changed");
 });
