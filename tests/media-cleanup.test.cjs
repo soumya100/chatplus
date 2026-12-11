@@ -320,3 +320,62 @@ test("unverified attachment index blocks immediate and scheduled legacy deletion
   assert.deepEqual(await h.db.zrange("media:orphans",0,-1),[orphan]);
   assert.equal(h.getZset("media:cleanup").length,1);
 });
+
+
+test("strict attachment ownership requires verified completion, binds the uploader and conversation, and preserves retry",async()=>{
+  const old=process.env.LEGACY_MEDIA_OWNERSHIP_ENFORCED;
+  process.env.LEGACY_MEDIA_OWNERSHIP_ENFORCED="true";
+  try{
+    h.reset();
+    h.seedSet("user:owner:friends",["member","other"]);
+    h.seedSet("user:member:friends",["owner"]);
+    const url="https://bucket.public.blob.vercel-storage.com/verified.png";
+    const payload={chatId:"owner--member",text:"",mediaUrl:url,mediaType:"image",requestId:"ownership-retry-1"};
+    const post=(overrides={})=>send.POST(h.request({...payload,...overrides}));
+    const pending=await post();
+    assert.equal(pending.status,409);
+    assert.equal(pending.headers.get("Retry-After"),"3");
+    assert.equal(h.getDirectMessages().length,0);
+    assert.equal((await completion(url,false)).status,400);
+    assert.equal((await post()).status,409);
+    assert.equal((await completion(url)).status,200);
+    assert.equal((await completion(url,true,{userId:"member",chatId:"owner--member",purpose:"legacy-chat-attachment-v1"})).status,400);
+    h.setSession("member");
+    assert.equal((await post()).status,403);
+    h.setSession("owner");
+    assert.equal((await post({chatId:"owner--other"})).status,403);
+    assert.equal((await post({mediaUrl:"https://evil.example/file.png"})).status,403);
+    const success=await post({chatId:"member--owner"});
+    assert.equal(success.status,200);
+    const message=await success.json();
+    assert.equal((await (await post({chatId:"member--owner"})).json()).id,message.id);
+    assert.equal(h.getDirectMessages("member","owner").length,1);
+  }finally{if(old===undefined)delete process.env.LEGACY_MEDIA_OWNERSHIP_ENFORCED;else process.env.LEGACY_MEDIA_OWNERSHIP_ENFORCED=old;}
+});
+
+test("strict forwarding requires accessible matching live source and atomically rechecks source membership and policy",async()=>{
+  const old=process.env.LEGACY_MEDIA_OWNERSHIP_ENFORCED;
+  process.env.LEGACY_MEDIA_OWNERSHIP_ENFORCED="true";
+  try{
+    const url="https://bucket.public.blob.vercel-storage.com/forwarded.png";
+    const {conversationPolicyKey}=h.loadRoute("src/lib/e2ee/conversation-policy.ts");
+    const source={id:"source",senderId:"member",receiverId:"owner",text:"fixture",timestamp:1000,mediaUrl:url,mediaType:"image"};
+    const payload={chatId:"owner--other",text:"fixture",mediaUrl:url,mediaType:"image",forwardedFrom:{chatId:"owner--member",messageId:"source"}};
+    for(const scenario of ["no-access","wrong-url","deleted","expired","reserved","membership-race","policy-race","row-race","allowed"]){
+      h.reset();
+      h.seedSet("user:owner:friends",scenario==="no-access"?["other"]:["member","other"]);
+      h.setDirectMessages([{...source,...(scenario==="wrong-url"?{mediaUrl:url+"x"}:scenario==="deleted"?{isDeleted:true}:scenario==="expired"?{expiresAt:1}:{})}]);
+      if(scenario==="reserved")h.seedKv(conversationPolicyKey("owner--member"),"reserved");
+      h.setScriptRaceHook(script=>{
+        if(!script.includes("chat-message-idempotency-v1"))return;
+        if(scenario==="membership-race")h.seedSet("user:owner:friends",["other"]);
+        if(scenario==="policy-race")h.seedKv(conversationPolicyKey("owner--member"),"reserved");
+        if(scenario==="row-race")h.setDirectMessages([{...source,isDeleted:true}]);
+      });
+      const response=await send.POST(h.request(payload));
+      assert.equal(response.status,scenario==="allowed"?200:403,scenario);
+      assert.equal(h.getDirectMessages("owner","other").length,scenario==="allowed"?1:0,scenario);
+      if(scenario!=="allowed")assert.equal(h.pusherEvents.length,0);
+    }
+  }finally{if(old===undefined)delete process.env.LEGACY_MEDIA_OWNERSHIP_ENFORCED;else process.env.LEGACY_MEDIA_OWNERSHIP_ENFORCED=old;}
+});

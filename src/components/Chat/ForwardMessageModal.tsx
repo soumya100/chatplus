@@ -147,6 +147,7 @@ export const ForwardMessageModal: FC<ForwardMessageModalProps> = ({
         chatId: target.chatId,
         text: message.text || '',
         mediaUrl: message.mediaUrl,
+        ...(message.mediaUrl ? { forwardedFrom: { chatId: currentChatId, messageId: message.id } } : {}),
         mediaType: message.mediaType,
         fileName: message.fileName,
         fileSize: message.fileSize,

@@ -27,3 +27,8 @@ export function legacyChatIdFromMessageKey(value:unknown):string|null{
 
 // Set only after an audited reference migration; no application writer.
 export const LEGACY_MEDIA_INDEX_MARKER="media:legacy-reference-index:v1"
+
+// Bind verified provider provenance to the uploader and canonical conversation.
+export function legacyMediaOwnerBinding(userId:string,policyKey:string){
+  return createHash("sha256").update(JSON.stringify(["legacy-media-owner-v1",userId,policyKey])).digest("hex")
+}

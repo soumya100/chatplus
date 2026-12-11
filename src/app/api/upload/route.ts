@@ -2,7 +2,7 @@ import { authOptions } from "@/lib/auth"
 import { hasCurrentChatAccess } from "@/lib/chat-access"
 import { conversationPolicyKey, PLAINTEXT_POLICY_ERROR } from "@/lib/e2ee/conversation-policy"
 import { parseLegacyUploadScope } from "@/lib/e2ee/legacy-upload-contract"
-import { isLegacyBlobUrl, legacyMediaStateKey } from "@/lib/legacy-media-state"
+import { isLegacyBlobUrl, legacyMediaStateKey, legacyMediaOwnerBinding } from "@/lib/legacy-media-state"
 import { db } from "@/lib/db"
 import { rateLimit } from "@/lib/ratelimit"
 import { handleUpload } from "@vercel/blob/client"
@@ -16,7 +16,12 @@ const MAX_UPLOAD_SIZE = 30 * 1024 * 1024
 // recreate an orphan marker for an attachment already claimed or deleting.
 const atomicRegisterOrphan = `
 -- chatplus-legacy-orphan-register-v1
-if redis.call("EXISTS",KEYS[2])==1 then return 0 end
+local state=redis.call("GET",KEYS[2])
+local owner=redis.call("GET",KEYS[2]..":owner")
+if ARGV[3] and owner and owner~=ARGV[3] then return -1 end
+if state and state~="attached" then return 0 end
+if ARGV[3] and not owner then redis.call("SET",KEYS[2]..":owner",ARGV[3]) end
+if state then return 0 end
 redis.call("ZADD",KEYS[1],"NX",ARGV[2],ARGV[1])
 return 1
 `
@@ -103,7 +108,8 @@ export async function POST(request: Request) {
                 if(metadata.purpose!=="legacy-chat-attachment-v1"||typeof metadata.userId!=="string"||!metadata.userId)throw Error("Invalid upload completion metadata")
                 parseLegacyUploadScope(JSON.stringify({version:1,chatId:metadata.chatId}))
                 if(!isLegacyBlobUrl(blob.url))throw Error("Invalid legacy upload URL")
-                await db.eval(atomicRegisterOrphan,["media:orphans",legacyMediaStateKey(blob.url)],[blob.url,String(Date.now())])
+                const result=Number(await db.eval(atomicRegisterOrphan,["media:orphans",legacyMediaStateKey(blob.url)],[blob.url,String(Date.now()),legacyMediaOwnerBinding(metadata.userId,conversationPolicyKey(metadata.chatId))]))
+                if(result===-1)throw Error("Conflicting upload completion metadata")
             }
         })
 

@@ -501,7 +501,11 @@ if (script.includes("issue-password-reset-token-v1")) {
       zrem(keys[0],raw);zrem(keys[1],index);return 1;
     }
     if (script.includes("chatplus-legacy-orphan-register-v1")) {
-      if(readRaw(keys[1])!=null)return 0;
+      const state=readRaw(keys[1]),owner=readRaw(keys[1]+":owner");
+      if(args[2]&&owner&&owner!==args[2])return -1;
+      if(state&&state!=="attached")return 0;
+      if(args[2]&&!owner)writeRaw(keys[1]+":owner",args[2]);
+      if(state)return 0;
       if(zscore(keys[0],args[0])==null)zadd(keys[0],{score:Number(args[1]),member:args[0]});
       return 1;
     }
@@ -539,6 +543,18 @@ if (script.includes("issue-password-reset-token-v1")) {
         if (previousFingerprint && previousFingerprint !== args[5]) return [-1, existing];
         return [0, existing];
       }
+      let extra=0;
+      if(args[9]==="reject")return [-4,""];
+      if(args[9]==="owner"){
+        const owner=readRaw(keys.at(-2)+":owner");
+        if(!owner)return [-5,""];
+        if(owner!==args[10])return [-4,""];
+      }else if(args[9]==="forward"){
+        extra=3;
+        if(readRaw(keys.at(-4))!=null||!sismember(keys.at(-3),args[11])||zscore(keys.at(-5),args[10])==null)return [-4,""];
+        const source=parse(args[10]);
+        if(!source||source.isDeleted||source.senderId==="system"||source.id!==args[12]||source.mediaUrl!==args[7]||(source.expiresAt&&(typeof source.expiresAt!=="number"||source.expiresAt<=Number(args[0]))))return [-4,""];
+      }
       if(args[8]==="1"){
         const state=readRaw(keys.at(-2));
         if(state&&state!=="attached")return [-3,""];
@@ -549,7 +565,7 @@ if (script.includes("issue-password-reset-token-v1")) {
       if (args[2]) zadd(keys[3], { score: Number(args[3]), member: args[2] });
       zadd(keys[4], { score: Number(args[0]), member: args[6] });
       if (args[7]) zrem(keys[5], args[7]);
-      for (let index = 6; index < keys.length - 2; index += 1) {
+      for (let index = 6; index < keys.length - 2 - extra; index += 1) {
         const fields = hashFields(keys[index]);
         fields[args[4]] = Number(fields[args[4]] || 0) + 1;
         hashes.set(keys[index], fields);

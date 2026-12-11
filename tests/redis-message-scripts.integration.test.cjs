@@ -295,3 +295,35 @@ test("Redis legacy orphan claim fails closed on missing or invalid migration mar
   assert.equal(Number(await attempt()),1);
   assert.equal(await redis(["GET",state]),"deleting");
 });
+
+
+test("Redis attachment ownership and source authorization serialize with persistence",{skip:!enabled},async()=>{
+  await redis(["FLUSHDB"]);
+  const send=lua("src/app/api/message/send/route.ts","atomicPersistMessage");
+  const register=lua("src/app/api/upload/route.ts","atomicRegisterOrphan");
+  const state="media:state:fixture",url="https://bucket.public.blob.vercel-storage.com/owned.png";
+  const keys=["id","fp",CHAT,"expiry","outbox","orphans","unread",state,"policy"];
+  const message=seedMessage("owned",{mediaUrl:url});
+  const args=["1000",message,"","","owner--member","fp","{}",url,"1"];
+  const code=async(k,a)=>(await evalLua(send,k,a)).split("\n")[0];
+  assert.equal(await code(keys,[...args,"owner","binding-a"]),"-5");
+  assert.equal(Number(await evalLua(register,["orphans",state],[url,"1000","binding-a"])),1);
+  assert.equal(Number(await evalLua(register,["orphans",state],[url,"1000","binding-b"])),-1);
+  assert.equal(await code(keys,[...args,"owner","binding-b"]),"-4");
+  assert.equal(await code(keys,[...args,"owner","binding-a"]),"1");
+  const source="chat:source:messages",sourcePolicy="source:policy",membership="user:owner:friends";
+  const raw=seedMessage("source",{mediaUrl:url});
+  const forwardKeys=["forward-id","forward-fp",...keys.slice(2,-2),source,sourcePolicy,membership,state,"policy"];
+  const forwardArgs=[...args.slice(0,1),seedMessage("forward",{mediaUrl:url}),...args.slice(2),"forward",raw,"member","source"];
+  await redis(["ZADD",source,"1000",raw]);
+  assert.equal(await code(forwardKeys,forwardArgs),"-4");
+  await redis(["SADD",membership,"member"]);
+  await redis(["SET",sourcePolicy,"reserved"]);
+  assert.equal(await code(forwardKeys,forwardArgs),"-4");
+  await redis(["DEL",sourcePolicy]);
+  await redis(["ZREM",source,raw]);
+  assert.equal(await code(forwardKeys,forwardArgs),"-4");
+  await redis(["ZADD",source,"1000",raw]);
+  assert.equal(await code(forwardKeys,forwardArgs),"1");
+  assert.equal(Number(await redis(["SCARD",state+":refs"])),2);
+});

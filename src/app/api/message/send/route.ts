@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto"
-import { isLegacyBlobUrl, legacyMediaStateKey } from "@/lib/legacy-media-state"
+import { isLegacyBlobUrl, legacyMediaStateKey, legacyMediaOwnerBinding } from "@/lib/legacy-media-state"
 import { conversationPolicyKey, PLAINTEXT_POLICY_ERROR } from "@/lib/e2ee/conversation-policy"
 import { fetchRedis } from "@/helpers/redis"
 import { authOptions } from "@/lib/auth"
@@ -13,12 +13,14 @@ import { toPusherKey } from "@/lib/utils"
 import { pusherServer } from "@/lib/pusher"
 import { rateLimit } from "@/lib/ratelimit"
 import { z } from "zod"
+import { legacyUploadScopeSchema } from "@/lib/e2ee/legacy-upload-contract"
 
 const sendMessagePayloadValidator = z.object({
     text: z.string().max(2000).default(''),
     chatId: z.string().min(1).max(256),
     requestId: z.string().min(8).max(128).optional(),
     mediaUrl: z.string().optional(),
+    forwardedFrom: z.object({chatId:z.string().min(1).max(256),messageId:z.string().min(1).max(128)}).strict().optional(),
     mediaType: z.enum(['image', 'file', 'video', 'audio', 'video-note']).optional(),
     fileName: z.string().optional(),
     fileSize: z.number().optional(),
@@ -44,6 +46,19 @@ if existing then
   if previousFingerprint and previousFingerprint ~= ARGV[6] then return { -1, existing } end
   return { 0, existing }
 end
+local extra=0
+if ARGV[10]=="reject" then return {-4,""} end
+if ARGV[10]=="owner" then
+  local owner=redis.call("GET",KEYS[#KEYS-1]..":owner")
+  if not owner then return {-5,""} end
+  if owner~=ARGV[11] then return {-4,""} end
+elseif ARGV[10]=="forward" then
+  extra=3
+  if redis.call("EXISTS",KEYS[#KEYS-3])==1 or redis.call("SISMEMBER",KEYS[#KEYS-2],ARGV[12])~=1 then return {-4,""} end
+  if not redis.call("ZSCORE",KEYS[#KEYS-4],ARGV[11]) then return {-4,""} end
+  local ok,source=pcall(cjson.decode,ARGV[11])
+  if not ok or type(source)~="table" or source.isDeleted or source.senderId=="system" or source.id~=ARGV[13] or source.mediaUrl~=ARGV[8] or (source.expiresAt and (type(source.expiresAt)~="number" or source.expiresAt<=tonumber(ARGV[1]))) then return {-4,""} end
+end
 if ARGV[9]=="1" then
   local mediaState=redis.call("GET",KEYS[#KEYS-1])
   if mediaState and mediaState~="attached" then return {-3,""} end
@@ -55,7 +70,7 @@ redis.call("ZADD", KEYS[3], ARGV[1], ARGV[2])
 if ARGV[3] ~= "" then redis.call("ZADD", KEYS[4], ARGV[4], ARGV[3]) end
 redis.call("ZADD", KEYS[5], ARGV[1], ARGV[7])
 if ARGV[8] ~= "" then redis.call("ZREM", KEYS[6], ARGV[8]) end
-for index = 7, #KEYS - 2 do redis.call("HINCRBY", KEYS[index], ARGV[5], 1) end
+for index = 7, #KEYS - 2 - extra do redis.call("HINCRBY", KEYS[index], ARGV[5], 1) end
 redis.call("SET", KEYS[1], ARGV[2], "EX", 86400)
 redis.call("SET", KEYS[2], ARGV[6], "EX", 86400)
 return { 1, ARGV[2] }
@@ -67,7 +82,46 @@ function decodeRedisJson<T>(value: unknown): T {
     return (typeof value === "string" ? JSON.parse(value) : value) as T
 }
 
-async function persistMessageOnce(options: { senderId: string; chatId: string; requestId: string; fingerprint: string; outboxRecord: string; message: Message; recipientIds: string[] }) {
+type ForwardSource={chatId:string;messageId:string}
+type MediaAuthorization={mode:"off"|"reject"|"owner"|"forward";keys:string[];value:string;member:string;sourceId:string}
+
+async function authorizeLegacyMedia(senderId:string,chatId:string,message:Message,forwardedFrom?:ForwardSource):Promise<MediaAuthorization>{
+    const base={keys:[],value:"",member:"",sourceId:""}
+    if(process.env.LEGACY_MEDIA_OWNERSHIP_ENFORCED!=="true"||!message.mediaUrl)return {...base,mode:"off"}
+    // Strict mode accepts only managed legacy Blob attachments. Arbitrary
+    // external URLs and encrypted namespaces cannot bypass the ownership gate.
+    if(!isLegacyBlobUrl(message.mediaUrl))return {...base,mode:"reject"}
+    if(!forwardedFrom)return {...base,mode:"owner",value:legacyMediaOwnerBinding(senderId,conversationPolicyKey(chatId))}
+    if(!legacyUploadScopeSchema.safeParse({version:1,chatId:forwardedFrom.chatId}).success)return {...base,mode:"reject"}
+    let membershipKey:string,member:string
+    if(forwardedFrom.chatId.startsWith("group--")){
+        membershipKey="group:"+forwardedFrom.chatId.slice(7)+":members"
+        member=senderId
+    }else{
+        const ids=forwardedFrom.chatId.split("--")
+        if(!ids.includes(senderId))return {...base,mode:"reject"}
+        membershipKey="user:"+senderId+":friends"
+        member=ids.find(id=>id!==senderId)!
+    }
+    const policy=conversationPolicyKey(forwardedFrom.chatId)
+    if(await db.exists(policy)||Number(await db.sismember(membershipKey,member))!==1)return {...base,mode:"reject"}
+    const sourceKey="chat:"+forwardedFrom.chatId+":messages"
+    // The exact row is checked again in the persistence script together with
+    // current membership and source policy, before adding the new reference.
+    const rows=await db.zrange(sourceKey,0,-1) as unknown[]
+    for(const row of rows){
+        try{
+            const raw=typeof row==="string"?row:JSON.stringify(row)
+            const source=JSON.parse(raw) as Message
+            if(source.id===forwardedFrom.messageId&&!source.isDeleted&&source.senderId!=="system"&&source.mediaUrl===message.mediaUrl&&(!source.expiresAt||source.expiresAt>message.timestamp)){
+                return {mode:"forward",keys:[sourceKey,policy,membershipKey],value:raw,member,sourceId:source.id}
+            }
+        }catch{continue}
+    }
+    return {...base,mode:"reject"}
+}
+
+async function persistMessageOnce(options: { senderId: string; chatId: string; requestId: string; fingerprint: string; outboxRecord: string; message: Message; recipientIds: string[]; forwardedFrom?: ForwardSource }) {
     const { senderId, chatId, requestId, fingerprint, outboxRecord, message, recipientIds } = options
     const messageKey = `chat:${chatId}:messages`
     const idempotencyKey = `message:idempotency:${senderId}:${chatId}:${requestId}`
@@ -76,9 +130,10 @@ async function persistMessageOnce(options: { senderId: string; chatId: string; r
     const expiryRaw = message.expiresAt ? JSON.stringify({ chatKey: messageKey, messageId: message.id, raw: serializedMessage }) : ""
     const deliveryKey = `chat:${chatId}:delivery:outbox`
     const trackedMedia = isLegacyBlobUrl(message.mediaUrl)
-    const keys = [idempotencyKey, fingerprintKey, messageKey, "chat:expiring", deliveryKey, "media:orphans", ...recipientIds.map(memberId => `user:${memberId}:unread`), legacyMediaStateKey(trackedMedia ? message.mediaUrl! : ""), conversationPolicyKey(chatId)]
-    const result = await db.eval(atomicPersistMessage, keys, [String(message.timestamp), serializedMessage, expiryRaw, String(message.expiresAt || ""), chatId, fingerprint, outboxRecord, message.mediaUrl || "", trackedMedia ? "1" : "0"]) as [number | string, string]
-    return { created: Number(result[0]) === 1, conflict: Number(result[0]) === -1, blocked: Number(result[0]) === -2, mediaUnavailable: Number(result[0]) === -3, message: Number(result[0]) < -1 ? null : decodeRedisJson<Message>(result[1]) }
+    const authorization=await authorizeLegacyMedia(senderId,chatId,message,options.forwardedFrom)
+    const keys = [idempotencyKey, fingerprintKey, messageKey, "chat:expiring", deliveryKey, "media:orphans", ...recipientIds.map(memberId => `user:${memberId}:unread`), ...authorization.keys, legacyMediaStateKey(trackedMedia ? message.mediaUrl! : ""), conversationPolicyKey(chatId)]
+    const result = await db.eval(atomicPersistMessage, keys, [String(message.timestamp), serializedMessage, expiryRaw, String(message.expiresAt || ""), chatId, fingerprint, outboxRecord, message.mediaUrl || "", trackedMedia ? "1" : "0",authorization.mode,authorization.value,authorization.member,authorization.sourceId]) as [number | string, string]
+    return { created: Number(result[0]) === 1, conflict: Number(result[0]) === -1, blocked: Number(result[0]) === -2, mediaUnavailable: Number(result[0]) === -3, mediaForbidden: Number(result[0]) === -4, mediaPending: Number(result[0]) === -5, message: Number(result[0]) < -1 ? null : decodeRedisJson<Message>(result[1]) }
 }
 
 async function isValidReplyTarget(chatId: string, replyTo?: { id: string }) {
@@ -117,7 +172,7 @@ export async function POST(req: Request) {
         }
 
         const requestId = payload.requestId || nanoid()
-        const fingerprint = createHash("sha256").update(JSON.stringify({ text, mediaUrl: payload.mediaUrl, mediaType: payload.mediaType, fileName: payload.fileName, fileSize: payload.fileSize, duration: payload.duration, replyTo: payload.replyTo })).digest("hex")
+        const fingerprint = createHash("sha256").update(JSON.stringify({ text, mediaUrl: payload.mediaUrl, mediaType: payload.mediaType, fileName: payload.fileName, fileSize: payload.fileSize, duration: payload.duration, replyTo: payload.replyTo, forwardedFrom: payload.forwardedFrom })).digest("hex")
         operation = 'load sender profile'
         const senderRaw = await fetchRedis('get', `user:${session.user.id}`) as string | User | null
         const parsedSender = (typeof senderRaw === 'string' ? JSON.parse(senderRaw) : senderRaw) as User
@@ -180,9 +235,11 @@ export async function POST(req: Request) {
             const deliveryKey = `chat:${chatId}:delivery:outbox`
             const deliveryRecord = JSON.stringify({ event: 'incoming-message', payload: pusherMessage })
             operation = 'persist group message atomically'
-            const persisted = await persistMessageOnce({ senderId: session.user.id, chatId, requestId, fingerprint, outboxRecord: deliveryRecord, message, recipientIds: recipientMembers })
+            const persisted = await persistMessageOnce({ senderId: session.user.id, chatId, requestId, fingerprint, outboxRecord: deliveryRecord, message, recipientIds: recipientMembers, forwardedFrom:payload.forwardedFrom })
             if (persisted.blocked) return new Response(PLAINTEXT_POLICY_ERROR, { status: 409 })
             if (persisted.mediaUnavailable) return new Response("Attachment is no longer available. Upload it again.", { status: 409 })
+            if (persisted.mediaForbidden) return new Response("Attachment is not authorized for this conversation.", { status: 403 })
+            if (persisted.mediaPending) return new Response("Attachment verification pending. Retry sending without uploading again.", { status: 409, headers: { "Retry-After": "3" } })
             if (persisted.conflict) return new Response("Idempotency key was already used with a different message payload", { status: 409 })
             if (!persisted.created) return Response.json(persisted.message)
 
@@ -277,9 +334,11 @@ export async function POST(req: Request) {
         const deliveryRecord = JSON.stringify({ event: 'incoming-message', payload: pusherMessage })
 
         operation = 'persist direct message atomically'
-        const persisted = await persistMessageOnce({ senderId: session.user.id, chatId, requestId, fingerprint, outboxRecord: deliveryRecord, message, recipientIds: [friendId] })
+        const persisted = await persistMessageOnce({ senderId: session.user.id, chatId, requestId, fingerprint, outboxRecord: deliveryRecord, message, recipientIds: [friendId], forwardedFrom:payload.forwardedFrom })
         if (persisted.blocked) return new Response(PLAINTEXT_POLICY_ERROR, { status: 409 })
             if (persisted.mediaUnavailable) return new Response("Attachment is no longer available. Upload it again.", { status: 409 })
+            if (persisted.mediaForbidden) return new Response("Attachment is not authorized for this conversation.", { status: 403 })
+            if (persisted.mediaPending) return new Response("Attachment verification pending. Retry sending without uploading again.", { status: 409, headers: { "Retry-After": "3" } })
         if (persisted.conflict) return new Response("Idempotency key was already used with a different message payload", { status: 409 })
         if (!persisted.created) {
             if (await db.exists(conversationPolicyKey(chatId))) return new Response(PLAINTEXT_POLICY_ERROR, { status: 409 })
