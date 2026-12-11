@@ -1,6 +1,6 @@
 import { conversationPolicyKey, PLAINTEXT_POLICY_ERROR } from "@/lib/e2ee/conversation-policy"
 import { authOptions } from "@/lib/auth"
-import { hasCurrentChatAccess } from "@/lib/chat-access"
+import { hasCurrentChatAccess, getDirectChatAuthorization, directChatAuthorizationCurrent } from "@/lib/chat-access"
 import { db } from "@/lib/db"
 import { messageValidator } from "@/lib/validations/message"
 import { getServerSession } from "next-auth"
@@ -24,6 +24,9 @@ export async function GET(req: Request) {
         const { chatId, query } = searchQueryValidator.parse(params)
 
         if (!(await hasCurrentChatAccess(db, chatId, session.user.id))) return new Response("Forbidden", { status: 403 })
+        const direct=chatId.startsWith("group--")?null:await getDirectChatAuthorization(db,chatId,session.user.id)
+        if(!chatId.startsWith("group--")&&!direct)return new Response("Forbidden",{status:403})
+        const accessCurrent=()=>direct?directChatAuthorizationCurrent(db,chatId,direct):hasCurrentChatAccess(db,chatId,session.user.id)
         const policyKey = conversationPolicyKey(chatId)
         if (await db.exists(policyKey)) return new Response(PLAINTEXT_POLICY_ERROR, { status: 409 })
         const quota = await rateLimit(session.user.id, "message_search", { limit: 30, windowSeconds: 60 })
@@ -39,7 +42,7 @@ export async function GET(req: Request) {
             const rawStr = typeof raw === 'string' ? raw : JSON.stringify(raw)
             try {
                 const message = messageValidator.parse(JSON.parse(rawStr))
-                if (!message.isDeleted && message.text.toLowerCase().includes(lowerQuery)) {
+                if (!message.isDeleted && (!message.expiresAt||message.expiresAt>Date.now()) && message.text.toLowerCase().includes(lowerQuery)) {
                     results.push(message)
                 }
             } catch {
@@ -49,6 +52,8 @@ export async function GET(req: Request) {
 
         const hasMore = results.length > 50
         if (await db.exists(policyKey)) return new Response(PLAINTEXT_POLICY_ERROR, { status: 409 })
+        if(!(await accessCurrent()))return new Response("Forbidden",{status:403})
+        if(await db.exists(policyKey))return new Response(PLAINTEXT_POLICY_ERROR,{status:409})
         return Response.json({ results: results.slice(0, 50), hasMore, scanned: rawMembers.length }, { headers: { "Cache-Control": "private, no-store" } })
     } catch (error) {
         if (error instanceof z.ZodError) {

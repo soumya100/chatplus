@@ -314,6 +314,7 @@ test("upload: issues client tokens only for authenticated sessions with a bounde
   assert.equal(invalid.status, 400, "payload without a type is rejected");
   h.reset();
   h.seedSet("user:owner:friends",["member"]);
+  h.seedSet("user:member:friends",["owner"]);
   const ok = await status(await upload.POST(h.request(validPayload)));
   assert.equal(ok.status, 200);
   const config = h.uploadConfigs[0];
@@ -541,4 +542,18 @@ test("legacy upload rechecks the reservation and current access after quota eval
     assert.equal((await token()).status,expected);
     assert.equal(h.uploadConfigs.length,0);
   }
+});
+
+
+test("pusher denies reciprocal revocation and reserved group subscriptions",async()=>{
+  h.reset();h.seedSet("user:owner:friends",["member"]);
+  h.seedSet("group:g1:members",["owner","member"]);
+  assert.equal((await pusherCall({socket_id:"s1",channel_name:"private-chat__owner--member"})).status,403);
+  h.seedSet("user:member:friends",["owner"]);
+  h.setUser("member",{suspendedAt:123});
+  assert.equal((await pusherCall({socket_id:"s1",channel_name:"presence-chat__owner--member"})).status,403);
+  const {conversationPolicyKey}=h.loadRoute("src/lib/e2ee/conversation-policy.ts");
+  h.seedKv(conversationPolicyKey("group--g1"),"reserved");
+  for(const prefix of ["private-chat__","presence-chat__"])assert.equal((await pusherCall({socket_id:"s1",channel_name:prefix+"group--g1"})).status,403);
+  assert.equal(h.pusherAuthCalls.length,0);
 });

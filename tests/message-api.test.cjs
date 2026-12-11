@@ -826,3 +826,57 @@ test("direct idempotency rechecks both friendship indexes and binds replay to fr
   assert.equal(h.getDirectMessages().length,1);
   assert.deepEqual(h.getHash("user:member:unread"),{[DIRECT]:1});
 });
+
+
+test("history, search and typing deny one-sided friendship and unavailable peer",async()=>{
+  for(const scenario of ["one-sided","suspended","invalid-generation"]){
+    h.reset();seedDirectFriendship();
+    if(scenario==="one-sided")h.seedSet("user:member:friends",[]);
+    if(scenario==="suspended")h.setUser("member",{suspendedAt:123});
+    if(scenario==="invalid-generation")h.seedKv(h.loadRoute("src/lib/e2ee/friendship-generation.ts").friendshipGenerationKey("owner","member"),"invalid");
+    assert.equal((await history.GET(h.request(undefined,"GET","http://localhost/api/message/history?chatId="+DIRECT))).status,403,scenario);
+    assert.equal((await search.GET(h.request(undefined,"GET","http://localhost/api/message/search?chatId="+DIRECT+"&query=fixture"))).status,403,scenario);
+    assert.equal((await typing.POST(h.request({chatId:DIRECT}))).status,403,scenario);
+    assert.equal(h.pusherEvents.length,0);
+  }
+});
+
+test("history reconnect discards obsolete generation outbox without deleting stored history",async()=>{
+  h.reset();seedDirectFriendship();
+  const generation=h.loadRoute("src/lib/e2ee/friendship-generation.ts").friendshipGenerationKey("owner","member");
+  h.seedKv(generation,"a".repeat(64));h.setPusherFailure(true);
+  assert.equal((await send.POST(h.request({chatId:DIRECT,text:"old generation",requestId:"generation-outbox-01"}))).status,200);
+  const key="chat:"+DIRECT+":delivery:outbox";
+  assert.equal(h.getZset(key)[0].value.friendshipGeneration,"a".repeat(64));
+  h.seedKv(generation,"b".repeat(64));h.setPusherFailure(false);
+  const page=await status(await history.GET(h.request(undefined,"GET","http://localhost/api/message/history?chatId="+DIRECT)));
+  assert.equal(page.status,200);
+  assert.equal(page.data.messages.length,1);
+  assert.equal(h.getDirectMessages().length,1);
+  assert.equal(h.getZset(key).length,0);
+  assert.equal(h.pusherEvents.length,0);
+  h.setPusherFailure(true);
+  assert.equal((await send.POST(h.request({chatId:DIRECT,text:"current generation",requestId:"generation-outbox-02"}))).status,200);
+  h.setPusherFailure(false);
+  assert.equal((await history.GET(h.request(undefined,"GET","http://localhost/api/message/history?chatId="+DIRECT))).status,200);
+  assert.equal(h.pusherEvents.filter(e=>e.event==="incoming-message").length,1);
+  assert.equal(h.getZset(key).length,0);
+});
+
+test("history and search suppress response when reciprocal access changes during Redis history retrieval",async()=>{
+  for(const route of [history,search]){
+    h.reset();seedDirectFriendship();
+    h.setDirectMessages([{id:"m1",senderId:"member",receiverId:"owner",text:"fixture",timestamp:1000}]);
+    const original=h.db.zrange;
+    h.db.zrange=async function(key,...args){
+      const result=await original.call(this,key,...args);
+      if(key==="chat:"+DIRECT+":messages")h.seedSet("user:member:friends",[]);
+      return result;
+    };
+    try{
+      const response=await route.GET(h.request(undefined,"GET","http://localhost/api/message/history?chatId="+DIRECT+"&query=fixture"));
+      assert.equal(response.status,403);
+      assert.equal(h.pusherEvents.length,0);
+    }finally{h.db.zrange=original;}
+  }
+});

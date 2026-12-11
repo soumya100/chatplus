@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto"
-import { friendshipGenerationKey } from "@/lib/e2ee/friendship-generation"
+import { getDirectChatAuthorization, directChatAuthorizationCurrent, type DirectChatAuthorization } from "@/lib/chat-access"
 import { isLegacyBlobUrl, legacyMediaStateKey, legacyMediaOwnerBinding } from "@/lib/legacy-media-state"
 import { conversationPolicyKey, PLAINTEXT_POLICY_ERROR } from "@/lib/e2ee/conversation-policy"
 import { fetchRedis } from "@/helpers/redis"
@@ -101,29 +101,6 @@ function decodeRedisJson<T>(value: unknown): T {
     return (typeof value === "string" ? JSON.parse(value) : value) as T
 }
 
-type DirectAuthorization={actor:string;peer:string;generation:string;keys:string[]}
-
-function accountAvailable(raw:unknown,id:string){
-    try{
-        const account=decodeRedisJson<User & {suspendedAt?:number|null}>(raw)
-        return account?.id===id&&account.suspendedAt==null
-    }catch{return false}
-}
-
-async function directAuthorization(actor:string,peer:string):Promise<DirectAuthorization|null>{
-    if(actor===peer)return null
-    const keys=[`user:${actor}:friends`,`user:${peer}:friends`,friendshipGenerationKey(actor,peer),`user:${actor}`,`user:${peer}`]
-    const [a,b,generation,actorRaw,peerRaw]=await Promise.all([db.sismember(keys[0],peer),db.sismember(keys[1],actor),db.get(keys[2]),db.get(keys[3]),db.get(keys[4])])
-    if(Number(a)!==1||Number(b)!==1||!accountAvailable(actorRaw,actor)||!accountAvailable(peerRaw,peer))return null
-    if(generation!=null&&(typeof generation!=="string"||!/^[a-f0-9]{64}$/.test(generation)))return null
-    return {actor,peer,generation:typeof generation==="string"?generation:"",keys}
-}
-
-async function directAuthorizationCurrent(snapshot:DirectAuthorization){
-    const current=await directAuthorization(snapshot.actor,snapshot.peer)
-    return current!==null&&current.generation===snapshot.generation
-}
-
 type ForwardSource={chatId:string;messageId:string}
 type MediaAuthorization={mode:"off"|"reject"|"owner"|"forward";keys:string[];value:string;member:string;sourceId:string}
 
@@ -142,6 +119,7 @@ async function authorizeLegacyMedia(senderId:string,chatId:string,message:Messag
     }else{
         const ids=forwardedFrom.chatId.split("--")
         if(!ids.includes(senderId))return {...base,mode:"reject"}
+        if(!(await getDirectChatAuthorization(db,forwardedFrom.chatId,senderId)))return {...base,mode:"reject"}
         membershipKey="user:"+senderId+":friends"
         member=ids.find(id=>id!==senderId)!
     }
@@ -163,7 +141,7 @@ async function authorizeLegacyMedia(senderId:string,chatId:string,message:Messag
     return {...base,mode:"reject"}
 }
 
-async function persistMessageOnce(options: { senderId: string; chatId: string; requestId: string; fingerprint: string; outboxRecord: string; message: Message; recipientIds: string[]; forwardedFrom?: ForwardSource; groupAdminOverride?: boolean; direct?:DirectAuthorization }) {
+async function persistMessageOnce(options: { senderId: string; chatId: string; requestId: string; fingerprint: string; outboxRecord: string; message: Message; recipientIds: string[]; forwardedFrom?: ForwardSource; groupAdminOverride?: boolean; direct?:DirectChatAuthorization }) {
     const { senderId, chatId, requestId, fingerprint, outboxRecord, message, recipientIds } = options
     const messageKey = `chat:${chatId}:messages`
     const idempotencyKey = `message:idempotency:${senderId}:${chatId}:${requestId}`
@@ -333,7 +311,7 @@ export async function POST(req: Request) {
 
         const friendId = session.user.id === userId1 ? userId2 : userId1
 
-        const direct=await directAuthorization(session.user.id,friendId)
+        const direct=await getDirectChatAuthorization(db,chatId,session.user.id)
         if(!direct)return new Response("Unauthorized",{status:401})
         // Generation-bound retries cannot return a prior friendship's message.
         if(direct.generation)fingerprint=createHash("sha256").update(JSON.stringify([fingerprint,direct.generation])).digest("hex")
@@ -350,7 +328,7 @@ export async function POST(req: Request) {
             if(code===-7)return new Response("Unauthorized",{status:401})
             if(code===-1)return new Response("Idempotency key was already used with a different message payload",{status:409})
             if(code===0){
-                if(!(await directAuthorizationCurrent(direct)))return new Response("Unauthorized",{status:401})
+                if(!(await directChatAuthorizationCurrent(db,chatId,direct)))return new Response("Unauthorized",{status:401})
                 if(await db.exists(conversationPolicyKey(chatId)))return new Response(PLAINTEXT_POLICY_ERROR,{status:409})
                 return Response.json(decodeRedisJson<Message>(replay[1]))
             }
@@ -385,7 +363,7 @@ export async function POST(req: Request) {
             senderImg: parsedSender?.image?.startsWith('data:') || (parsedSender?.image?.length || 0) > 2048 ? undefined : parsedSender?.image
         }
         const deliveryKey = `chat:${chatId}:delivery:outbox`
-        const deliveryRecord = JSON.stringify({ event: 'incoming-message', payload: pusherMessage })
+        const deliveryRecord = JSON.stringify({ event: 'incoming-message', payload: pusherMessage, friendshipGeneration:direct.generation })
 
         operation = 'persist direct message atomically'
         const persisted = await persistMessageOnce({ senderId: session.user.id, chatId, requestId, fingerprint, outboxRecord: deliveryRecord, message, recipientIds: [friendId], forwardedFrom:payload.forwardedFrom,direct })
@@ -396,7 +374,7 @@ export async function POST(req: Request) {
             if (persisted.mediaPending) return new Response("Attachment verification pending. Retry sending without uploading again.", { status: 409, headers: { "Retry-After": "3" } })
         if (persisted.conflict) return new Response("Idempotency key was already used with a different message payload", { status: 409 })
         if (!persisted.created) {
-            if(!(await directAuthorizationCurrent(direct)))return new Response("Unauthorized",{status:401})
+            if(!(await directChatAuthorizationCurrent(db,chatId,direct)))return new Response("Unauthorized",{status:401})
             if (await db.exists(conversationPolicyKey(chatId))) return new Response(PLAINTEXT_POLICY_ERROR, { status: 409 })
             return Response.json(persisted.message)
         }
@@ -408,7 +386,7 @@ export async function POST(req: Request) {
         // a Redis check cannot be atomic with an external provider request.
         operation = 'broadcast direct message'
         if (await db.exists(conversationPolicyKey(chatId))) return new Response(PLAINTEXT_POLICY_ERROR, { status: 409 })
-        if(!(await directAuthorizationCurrent(direct)))return new Response("Unauthorized",{status:401})
+        if(!(await directChatAuthorizationCurrent(db,chatId,direct)))return new Response("Unauthorized",{status:401})
         const broadcastResults = await Promise.allSettled([
             pusherServer.trigger(toPusherKey(`private-chat:${chatId}`), 'incoming-message', pusherMessage),
             pusherServer.trigger(toPusherKey(`private-user:${friendId}:chats`), 'new_message', {
@@ -425,7 +403,7 @@ export async function POST(req: Request) {
         else console.error('Pusher direct chat delivery deferred to outbox retry:', broadcastResults[0].reason)
         if (broadcastResults[1].status === 'rejected') console.error('Pusher direct chat-list notification failed:', broadcastResults[1].reason)
 
-        if(!(await directAuthorizationCurrent(direct)))return new Response("Unauthorized",{status:401})
+        if(!(await directChatAuthorizationCurrent(db,chatId,direct)))return new Response("Unauthorized",{status:401})
         if (await db.exists(conversationPolicyKey(chatId))) return new Response(PLAINTEXT_POLICY_ERROR, { status: 409 })
         return Response.json(message)
     } catch (error) {

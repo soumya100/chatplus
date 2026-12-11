@@ -1,6 +1,6 @@
 import { conversationPolicyKey, PLAINTEXT_POLICY_ERROR } from "@/lib/e2ee/conversation-policy"
 import { authOptions } from "@/lib/auth"
-import { hasCurrentChatAccess } from "@/lib/chat-access"
+import { hasCurrentChatAccess, getDirectChatAuthorization, directChatAuthorizationCurrent } from "@/lib/chat-access"
 import { db } from "@/lib/db"
 import { groupPreferencesKey, parseStoredGroupPreferences } from "@/lib/group-preferences"
 import { messageValidator } from "@/lib/validations/message"
@@ -27,6 +27,9 @@ export async function GET(req: Request) {
         const { chatId, cursor, limit } = historyQueryValidator.parse(params)
 
         if (!(await hasCurrentChatAccess(db, chatId, session.user.id))) return new Response("Forbidden", { status: 403 })
+        const direct=chatId.startsWith("group--")?null:await getDirectChatAuthorization(db,chatId,session.user.id)
+        if(!chatId.startsWith("group--")&&!direct)return new Response("Forbidden",{status:403})
+        const accessCurrent=()=>direct?directChatAuthorizationCurrent(db,chatId,direct):hasCurrentChatAccess(db,chatId,session.user.id)
         const policyKey = conversationPolicyKey(chatId)
         if (await db.exists(policyKey)) return new Response(PLAINTEXT_POLICY_ERROR, { status: 409 })
 
@@ -38,9 +41,16 @@ export async function GET(req: Request) {
         for (const raw of pendingDeliveries) {
             const serialized = typeof raw === "string" ? raw : JSON.stringify(raw)
             try {
-                const delivery = JSON.parse(serialized) as { event: string; payload: unknown }
+                const delivery = JSON.parse(serialized) as { event: string; payload: unknown; friendshipGeneration?:string }
                 if (delivery.event !== "incoming-message" || !delivery.payload) continue
                 if (await db.exists(policyKey)) return new Response(PLAINTEXT_POLICY_ERROR, { status: 409 })
+                if(!(await accessCurrent()))return new Response("Forbidden",{status:403})
+                if(direct&&(delivery.friendshipGeneration??"")!==direct.generation){
+                    // Remove obsolete queued delivery, not the stored message.
+                    await db.zrem(deliveryKey,serialized)
+                    continue
+                }
+                if(await db.exists(policyKey))return new Response(PLAINTEXT_POLICY_ERROR,{status:409})
                 await pusherServer.trigger(toPusherKey(`private-chat:${chatId}`), delivery.event, delivery.payload)
                 await db.zrem(deliveryKey, serialized)
             } catch (deliveryError) {
@@ -114,6 +124,8 @@ export async function GET(req: Request) {
         }
 
         if (await db.exists(policyKey)) return new Response(PLAINTEXT_POLICY_ERROR, { status: 409 })
+        if(!(await accessCurrent()))return new Response("Forbidden",{status:403})
+        if(await db.exists(policyKey))return new Response(PLAINTEXT_POLICY_ERROR,{status:409})
         return Response.json({
             messages,
             hasMore: rawMessages.length === limit,
