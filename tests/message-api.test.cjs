@@ -916,3 +916,38 @@ test("direct mutations serialize authorization with both friendship indexes, gen
     }
   }
 });
+
+
+test("group message mutations recheck membership, live group and actor account inside Redis",async()=>{
+  const url="https://bucket.public.blob.vercel-storage.com/group-mutation-race.png";
+  const state=h.loadRoute("src/lib/legacy-media-state.ts").legacyMediaStateKey(url);
+  const base={chatId:GROUP_CHAT,messageId:"m1"};
+  const actions=[[edit,{...base,newText:"changed"}],[remove,base],[react,{...base,emoji:"👍"}],[read,{chatId:GROUP_CHAT}]];
+  for(const [route,payload] of actions){
+    for(const scenario of ["not-member","membership-race","retirement-race","suspension-race","wrong-account","allowed"]){
+      h.reset();seedGroupChat();
+      const original={id:"m1",senderId:"owner",receiverId:GROUP_CHAT,text:"original",timestamp:1000,mediaUrl:url,mediaType:"image"};
+      h.setMessages([original]);
+      h.seedSet(state+":refs",["chat:"+GROUP_CHAT+":messages|m1"]);
+      h.seedHash("user:owner:unread",{[GROUP_CHAT]:2});
+      if(scenario==="not-member")h.seedSet("group:g1:members",["member"]);
+      h.setScriptRaceHook(script=>{
+        if(!script.includes("chatplus-group-mutation-access-v1"))return;
+        if(scenario==="membership-race")h.seedSet("group:g1:members",["member"]);
+        if(scenario==="retirement-race")h.setGroup(null);
+        if(scenario==="suspension-race")h.setUser("owner",{suspendedAt:123});
+        if(scenario==="wrong-account")h.setUser("owner",{id:"wrong"});
+      });
+      const response=await route.POST(h.request(payload));
+      assert.equal(response.status,scenario==="allowed"?200:403,scenario+" "+Object.keys(payload).join(","));
+      if(scenario!=="allowed"){
+        assert.deepEqual(h.getMessages(),[original]);
+        assert.deepEqual(h.getHash("user:owner:unread"),{[GROUP_CHAT]:2});
+        assert.deepEqual(h.getSetMembers(state+":refs"),["chat:"+GROUP_CHAT+":messages|m1"]);
+        assert.equal(h.getZset("media:cleanup").length,0);
+        assert.equal(h.blobCalls.length,0);
+        assert.equal(h.pusherEvents.length,0);
+      }
+    }
+  }
+});

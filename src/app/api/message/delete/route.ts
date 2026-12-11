@@ -1,6 +1,6 @@
 import { conversationPolicyKey, PLAINTEXT_POLICY_ERROR } from "@/lib/e2ee/conversation-policy"
 import { authOptions } from "@/lib/auth"
-import { hasCurrentChatAccess, getDirectChatAuthorization, directChatAuthorizationCurrent } from "@/lib/chat-access"
+import { getDirectChatAuthorization, directChatAuthorizationCurrent, getGroupMutationAuthorization, groupMutationAuthorizationCurrent } from "@/lib/chat-access"
 import { db } from "@/lib/db"
 import { pusherServer } from "@/lib/pusher"
 import { toPusherKey } from "@/lib/utils"
@@ -19,7 +19,20 @@ if redis.call("EXISTS", KEYS[3]) == 1 then return cjson.encode({error = "PLAINTE
 -- chatplus-direct-mutation-access-v1
 -- For direct conversations the server appends exactly five explicit keys:
 -- reciprocal friendship sets, generation, and both account records.
-if #KEYS>4 then
+-- chatplus-group-mutation-access-v1
+-- Group authorization uses three explicit keys, distinct from the direct
+-- friendship contract below. The server supplies mode and verified email.
+if #KEYS==7 then
+  local actor,groupId,mode,email=ARGV[7],ARGV[8],ARGV[9],ARGV[10]
+  local okG,group=pcall(cjson.decode,redis.call("GET",KEYS[5]) or "")
+  local okA,account=pcall(cjson.decode,redis.call("GET",KEYS[7]) or "")
+  if not actor or actor=="" or not groupId or not okG or type(group)~="table" or group.id~=groupId or not okA or type(account)~="table" or account.id~=actor or (account.suspendedAt~=nil and account.suspendedAt~=cjson.null) then return cjson.encode({error = "Forbidden"}) end
+  if mode=="member" then
+    if redis.call("SISMEMBER",KEYS[6],actor)~=1 then return cjson.encode({error = "Forbidden"}) end
+  elseif mode=="moderator" then
+    if not email or email=="" or account.email~=email then return cjson.encode({error = "Forbidden"}) end
+  else return cjson.encode({error = "Forbidden"}) end
+elseif #KEYS>4 then
   if #KEYS~=9 then return cjson.encode({error = "Forbidden"}) end
   local actor,peer,generation=ARGV[7],ARGV[8],ARGV[9]
   if not actor or not peer or actor==peer or not generation then return cjson.encode({error = "Forbidden"}) end
@@ -89,13 +102,13 @@ export async function POST(req: Request) {
         const parsed = deleteValidator.safeParse(await req.json())
         if (!parsed.success) return new Response("Invalid request payload", { status: 422 })
         const { messageId, chatId } = parsed.data
-        const canModerateGroupMessages = Boolean(session.user.isSuperAdmin) && chatId.startsWith("group--")
-
         const isGroup=chatId.startsWith("group--")
         const direct=isGroup?null:await getDirectChatAuthorization(db,chatId,userId)
-        if(isGroup?(!canModerateGroupMessages&&!(await hasCurrentChatAccess(db,chatId,userId))):!direct)return new Response("Forbidden",{status:403})
-        const directKeys=direct?.keys||[]
-        const directArgs=direct?[direct.actor,direct.peer,direct.generation]:[]
+        const group=isGroup?await getGroupMutationAuthorization(db,chatId,userId,Boolean(session.user.isSuperAdmin)):null
+        if(isGroup?!group:!direct)return new Response("Forbidden",{status:403})
+        const canModerateGroupMessages=group?.mode==="moderator"
+        const authorizationKeys=direct?.keys||group?.keys||[]
+        const authorizationArgs=direct?[direct.actor,direct.peer,direct.generation]:group?[group.actor,group.groupId,group.mode,group.moderatorEmail]:[]
 
         if (await db.exists(conversationPolicyKey(chatId))) return new Response(PLAINTEXT_POLICY_ERROR, { status: 409 })
 
@@ -108,7 +121,7 @@ export async function POST(req: Request) {
         }
         if (existing.senderId !== userId && !canModerateGroupMessages) return new Response("Forbidden: You can only delete your own messages", { status: 403 })
 
-        const rawResult = await db.eval(atomicDelete, [`chat:${chatId}:messages`, "media:cleanup", conversationPolicyKey(chatId), legacyMediaStateKey(existing.mediaUrl || ""), ...directKeys], [messageId, userId, String(Date.now()), String(canModerateGroupMessages), existing.mediaUrl || "", `chat:${chatId}:messages`, ...directArgs])
+        const rawResult = await db.eval(atomicDelete, [`chat:${chatId}:messages`, "media:cleanup", conversationPolicyKey(chatId), legacyMediaStateKey(existing.mediaUrl || ""), ...authorizationKeys], [messageId, userId, String(Date.now()), String(canModerateGroupMessages), existing.mediaUrl || "", `chat:${chatId}:messages`, ...authorizationArgs])
         const result = decodeResult(rawResult)
         if (result?.error) {
             if (result.error === "PLAINTEXT_POLICY_BLOCKED") return new Response(PLAINTEXT_POLICY_ERROR, { status: 409 })
@@ -133,6 +146,7 @@ export async function POST(req: Request) {
 
         if (await db.exists(conversationPolicyKey(chatId))) return new Response(PLAINTEXT_POLICY_ERROR, { status: 409 })
         if(direct&&!(await directChatAuthorizationCurrent(db,chatId,direct)))return new Response("Forbidden",{status:403})
+        if(group&&!(await groupMutationAuthorizationCurrent(db,chatId,group)))return new Response("Forbidden",{status:403})
         if(await db.exists(conversationPolicyKey(chatId)))return new Response(PLAINTEXT_POLICY_ERROR,{status:409})
         await Promise.allSettled([
             pusherServer.trigger(

@@ -1,6 +1,6 @@
 import { conversationPolicyKey, PLAINTEXT_POLICY_ERROR } from "@/lib/e2ee/conversation-policy"
 import { authOptions } from "@/lib/auth"
-import { hasCurrentChatAccess, getDirectChatAuthorization, directChatAuthorizationCurrent } from "@/lib/chat-access"
+import { getDirectChatAuthorization, directChatAuthorizationCurrent, getGroupMutationAuthorization, groupMutationAuthorizationCurrent } from "@/lib/chat-access"
 import { db } from "@/lib/db"
 import { groupPreferencesKey, groupPreferencesOrDefault } from "@/lib/group-preferences"
 import { pusherServer } from "@/lib/pusher"
@@ -18,7 +18,20 @@ if redis.call("EXISTS", KEYS[2]) == 1 then return 0 end
 -- chatplus-direct-mutation-access-v1
 -- For direct conversations the server appends exactly five explicit keys:
 -- reciprocal friendship sets, generation, and both account records.
-if #KEYS>2 then
+-- chatplus-group-mutation-access-v1
+-- Group authorization uses three explicit keys, distinct from the direct
+-- friendship contract below. The server supplies mode and verified email.
+if #KEYS==5 then
+  local actor,groupId,mode,email=ARGV[2],ARGV[3],ARGV[4],ARGV[5]
+  local okG,group=pcall(cjson.decode,redis.call("GET",KEYS[3]) or "")
+  local okA,account=pcall(cjson.decode,redis.call("GET",KEYS[5]) or "")
+  if not actor or actor=="" or not groupId or not okG or type(group)~="table" or group.id~=groupId or not okA or type(account)~="table" or account.id~=actor or (account.suspendedAt~=nil and account.suspendedAt~=cjson.null) then return -1 end
+  if mode=="member" then
+    if redis.call("SISMEMBER",KEYS[4],actor)~=1 then return -1 end
+  elseif mode=="moderator" then
+    if not email or email=="" or account.email~=email then return -1 end
+  else return -1 end
+elseif #KEYS>2 then
   if #KEYS~=7 then return -1 end
   local actor,peer,generation=ARGV[2],ARGV[3],ARGV[4]
   if not actor or not peer or actor==peer or not generation then return -1 end
@@ -49,10 +62,11 @@ export async function POST(req: Request) {
 
         const isGroup=chatId.startsWith("group--")
         const direct=isGroup?null:await getDirectChatAuthorization(db,chatId,session.user.id)
-        if(isGroup?(!(await hasCurrentChatAccess(db,chatId,session.user.id))):!direct)return new Response("Forbidden",{status:403})
-        const directKeys=direct?.keys||[]
-        const directArgs=direct?[direct.actor,direct.peer,direct.generation]:[]
-        const cleared = await db.eval(atomicLegacyRead, [`user:${session.user.id}:unread`, conversationPolicyKey(chatId), ...directKeys], [chatId, ...directArgs])
+        const group=isGroup?await getGroupMutationAuthorization(db,chatId,session.user.id,true):null
+        if(isGroup?!group:!direct)return new Response("Forbidden",{status:403})
+        const authorizationKeys=direct?.keys||group?.keys||[]
+        const authorizationArgs=direct?[direct.actor,direct.peer,direct.generation]:group?[group.actor,group.groupId,group.mode,group.moderatorEmail]:[]
+        const cleared = await db.eval(atomicLegacyRead, [`user:${session.user.id}:unread`, conversationPolicyKey(chatId), ...authorizationKeys], [chatId, ...authorizationArgs])
         if(Number(cleared)===-1)return new Response("Forbidden",{status:403})
         if (Number(cleared) !== 1) return new Response(PLAINTEXT_POLICY_ERROR, { status: 409 })
 
@@ -69,6 +83,7 @@ export async function POST(req: Request) {
         // read appear to have failed and encourage unsafe client retries.
         if (await db.exists(conversationPolicyKey(chatId))) return new Response(PLAINTEXT_POLICY_ERROR, { status: 409 })
         if(direct&&!(await directChatAuthorizationCurrent(db,chatId,direct)))return new Response("Forbidden",{status:403})
+        if(group&&!(await groupMutationAuthorizationCurrent(db,chatId,group)))return new Response("Forbidden",{status:403})
         if(await db.exists(conversationPolicyKey(chatId)))return new Response(PLAINTEXT_POLICY_ERROR,{status:409})
         const broadcast = await Promise.allSettled([
             pusherServer.trigger(toPusherKey(`private-chat:${chatId}`), 'messages_seen', {

@@ -52,3 +52,36 @@ export async function hasCurrentChatAccess(db: ChatAccessRedis, chatId: string, 
     }
     return (await getDirectChatAuthorization(db,chatId,userId))!==null
 }
+
+export type GroupMutationAuthorization={
+    actor:string
+    groupId:string
+    keys:string[]
+    mode:"member"|"moderator"
+    moderatorEmail:string
+}
+
+// The authenticated server determines moderation eligibility. Never accept a
+// caller-provided role. A moderator must still have a live account and group.
+export async function getGroupMutationAuthorization(db:ChatAccessRedis,chatId:string,actor:string,allowModerator:boolean):Promise<GroupMutationAuthorization|null>{
+    if(!db.get||!chatId.startsWith("group--")||chatId.length>256||!/^[A-Za-z0-9_-]{1,128}$/.test(actor))return null
+    const groupId=chatId.slice(7)
+    if(!/^[A-Za-z0-9_-]{1,128}$/.test(groupId))return null
+    const keys=[`group:${groupId}`,`group:${groupId}:members`,`user:${actor}`]
+    const [groupRaw,member,accountRaw]=await Promise.all([db.get(keys[0]),db.sismember(keys[1],actor),db.get(keys[2])])
+    try{
+        const group=typeof groupRaw==="string"?JSON.parse(groupRaw):groupRaw as {id?:string}|null
+        const account=typeof accountRaw==="string"?JSON.parse(accountRaw):accountRaw as {id?:string;email?:unknown;suspendedAt?:unknown}|null
+        if(group?.id!==groupId||!accountAvailable(account,actor))return null
+        if(allowModerator&&typeof account?.email==="string"&&isSuperAdminEmail(account.email)){
+            return {actor,groupId,keys,mode:"moderator",moderatorEmail:account.email}
+        }
+        if(Number(member)!==1)return null
+        return {actor,groupId,keys,mode:"member",moderatorEmail:""}
+    }catch{return null}
+}
+
+export async function groupMutationAuthorizationCurrent(db:ChatAccessRedis,chatId:string,snapshot:GroupMutationAuthorization){
+    const current=await getGroupMutationAuthorization(db,chatId,snapshot.actor,snapshot.mode==="moderator")
+    return current!==null&&current.groupId===snapshot.groupId&&current.mode===snapshot.mode&&current.moderatorEmail===snapshot.moderatorEmail
+}

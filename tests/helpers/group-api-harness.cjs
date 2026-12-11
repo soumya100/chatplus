@@ -386,7 +386,14 @@ const db = {
     if(script.includes("chatplus-direct-mutation-access-v1")){
       const read=script.includes("chatplus-legacy-read-v1"),remove=script.includes("This message was deleted");
       const base=remove?4:2,argBase=read?1:remove?6:3,policyIndex=remove?2:1;
-      if(readRaw(keys[policyIndex])==null&&keys.length>base){
+      if(readRaw(keys[policyIndex])==null&&keys.length===base+3&&script.includes("chatplus-group-mutation-access-v1")){
+        const [actor,groupId,mode,email]=args.slice(argBase);
+        const group=parse(readRaw(keys[base])),account=parse(readRaw(keys[base+2]));
+        if(!actor||!groupId||!group||group.id!==groupId||!account||account.id!==actor||account.suspendedAt!=null||
+          (mode==="member"?!sismember(keys[base+1],actor):mode==="moderator"?(!email||account.email!==email):true)){
+          return read?-1:JSON.stringify({error:"Forbidden"});
+        }
+      }else if(readRaw(keys[policyIndex])==null&&keys.length>base){
         const [actor,peer,generation]=args.slice(argBase);
         const a=parse(readRaw(keys[base+3])),b=parse(readRaw(keys[base+4]));
         if(keys.length!==base+5||!actor||!peer||actor===peer||generation===undefined||

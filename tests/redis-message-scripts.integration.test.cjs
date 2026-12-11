@@ -445,3 +445,43 @@ test("Redis forwarding with direct destination validates group source before wri
   assert.equal(await redis(["SCARD",state+":refs"]),"1");
   assert.equal(await redis(["SISMEMBER",membership,"owner"]),"1");
 });
+
+
+test("Redis group edit/delete/react/read require current membership or verified moderator identity and active account",{skip:!enabled},async()=>{
+  const chat="chat:group--g1:messages",state="media:state:fixture",url="https://bucket.public.blob.vercel-storage.com/a.png";
+  const scripts=[
+    [lua("src/app/api/message/edit/route.ts","atomicEdit"),[chat,"policy"],["m1","owner","changed"],false],
+    [lua("src/app/api/message/delete/route.ts","atomicDelete"),[chat,"media:cleanup","policy",state],["m1","owner","2000","false",url,chat],false],
+    [lua("src/app/api/message/react/route.ts","atomicReact"),[chat,"policy"],["m1","👍","owner"],false],
+    [lua("src/app/api/message/read/route.ts","atomicLegacyRead"),["unread","policy"],["group--g1"],true]
+  ];
+  for(const [script,baseKeys,baseArgs,isRead] of scripts){
+    await redis(["FLUSHDB"]);
+    const raw=seedMessage("m1",{receiverId:"group--g1",mediaUrl:url});
+    const keys=[...baseKeys,"group:g1","group:g1:members","user:owner"];
+    const call=async(mode="member",email="")=>{
+      const result=await evalLua(script,keys,[...baseArgs,"owner","g1",mode,email]);
+      return isRead?Number(result):JSON.parse(result);
+    };
+    const rejected=async(mode,email)=>assert.deepEqual(await call(mode,email),isRead?-1:{error:"Forbidden"});
+    await redis(["ZADD",chat,"1000",raw]);await redis(["HSET","unread","group--g1","2"]);
+    await redis(["SADD",state+":refs",chat+"|m1"]);
+    await redis(["SET","user:owner",'{"id":"owner","email":"owner@example.test"}']);
+    await redis(["SADD","group:g1:members","owner"]);
+    await rejected();
+    await redis(["SET","group:g1",'{"id":"g1"}']);
+    await redis(["SREM","group:g1:members","owner"]);
+    await rejected();
+    await rejected("moderator","other@example.test");
+    await redis(["SADD","group:g1:members","owner"]);
+    await redis(["SET","user:owner",'{"id":"owner","email":"owner@example.test","suspendedAt":123}']);
+    await rejected();await rejected("moderator","owner@example.test");
+    assert.equal(await redis(["ZRANGE",chat,"0","-1"]),raw);
+    assert.equal(await redis(["HGET","unread","group--g1"]),"2");
+    assert.equal(await redis(["ZCARD","media:cleanup"]),"0");
+    assert.equal(await redis(["SISMEMBER",state+":refs",chat+"|m1"]),"1");
+    await redis(["SET","user:owner",'{"id":"owner","email":"owner@example.test"}']);
+    const result=await call();
+    if(isRead)assert.equal(result,1);else assert.ok(result.message);
+  }
+});
