@@ -783,3 +783,46 @@ test("MFA-pending session cannot send direct legacy messages",async()=>{
   assert.equal((await send.POST(h.request({chatId:DIRECT,text:"blocked"}))).status,401);
   assert.equal(h.pusherEvents.length,0);
 });
+
+
+test("direct send rejects unilateral friendship, suspended accounts and generation races without persistence or fanout",async()=>{
+  const {friendshipGenerationKey}=h.loadRoute("src/lib/e2ee/friendship-generation.ts");
+  const generation=friendshipGenerationKey("owner","member");
+  const url="https://bucket.public.blob.vercel-storage.com/direct-race.png";
+  const payload={chatId:DIRECT,text:"fixture",mediaUrl:url,mediaType:"image",requestId:"direct-race-request-01"};
+  for(const scenario of ["one-sided","sender-revoked","peer-revoked","rotated","suspended","missing-peer"]){
+    h.reset();seedDirectFriendship();h.seedKv(generation,"a".repeat(64));
+    if(scenario==="one-sided")h.seedSet("user:member:friends",[]);
+    h.setScriptRaceHook(script=>{
+      if(!script.includes("chat-message-idempotency-v1"))return;
+      if(scenario==="sender-revoked")h.seedSet("user:owner:friends",[]);
+      if(scenario==="peer-revoked")h.seedSet("user:member:friends",[]);
+      if(scenario==="rotated")h.seedKv(generation,"b".repeat(64));
+      if(scenario==="suspended")h.setUser("member",{suspendedAt:Date.now()});
+      if(scenario==="missing-peer")h.setUser("member",{id:"different-account"});
+    });
+    assert.equal((await send.POST(h.request(payload))).status,401,scenario);
+    assert.deepEqual(h.getDirectMessages(),[],scenario);
+    assert.deepEqual(h.getHash("user:member:unread"),{});
+    assert.equal(h.getZset("chat:"+DIRECT+":delivery:outbox").length,0);
+    assert.equal(h.pusherEvents.length,0);
+    const state=h.loadRoute("src/lib/legacy-media-state.ts").legacyMediaStateKey(url);
+    assert.deepEqual(h.getSetMembers(state+":refs"),[]);
+  }
+});
+
+test("direct idempotency rechecks both friendship indexes and binds replay to friendship generation",async()=>{
+  h.reset();seedDirectFriendship();
+  const generation=h.loadRoute("src/lib/e2ee/friendship-generation.ts").friendshipGenerationKey("owner","member");
+  h.seedKv(generation,"a".repeat(64));
+  const payload={chatId:DIRECT,text:"fixture",requestId:"direct-generation-retry-01"};
+  const original=await status(await send.POST(h.request(payload)));
+  assert.equal(original.status,200);
+  assert.equal((await status(await send.POST(h.request(payload)))).data.id,original.data.id);
+  h.setScriptRaceHook(script=>{if(script.includes("chat-message-idempotency-v1"))h.seedSet("user:member:friends",[]);});
+  assert.equal((await send.POST(h.request(payload))).status,401);
+  h.setScriptRaceHook(null);seedDirectFriendship();h.seedKv(generation,"b".repeat(64));
+  assert.equal((await send.POST(h.request(payload))).status,409);
+  assert.equal(h.getDirectMessages().length,1);
+  assert.deepEqual(h.getHash("user:member:unread"),{[DIRECT]:1});
+});

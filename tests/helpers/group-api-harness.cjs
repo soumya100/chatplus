@@ -558,12 +558,21 @@ if (script.includes("issue-password-reset-token-v1")) {
     }
     if (script.includes("chat-message-idempotency-v1")) {
       if (readRaw(keys.at(-1)) !== null && readRaw(keys.at(-1)) !== undefined) return [-2, ""];
+      let directExtra=0;
+      if(args[13]==="direct"){
+        const offset=args[9]==="forward"?3:0,base=keys.length-7-offset;
+        if(!sismember(keys[base],args[15])||!sismember(keys[base+1],args[14])||(readRaw(keys[base+2])||"")!==args[16])return [-7,""];
+        const a=parse(readRaw(keys[base+3])),b=parse(readRaw(keys[base+4]));
+        if(!a||!b||a.id!==args[14]||b.id!==args[15]||a.suspendedAt!=null||b.suspendedAt!=null)return [-7,""];
+        directExtra=5;
+      }
       const existing = readRaw(keys[0]);
       if (existing) {
         const previousFingerprint = readRaw(keys[1]);
         if (previousFingerprint && previousFingerprint !== args[5]) return [-1, existing];
         return [0, existing];
       }
+      if(args[17]==="probe")return [-8,""];
       let extra=0;
       if(args[9]==="reject")return [-4,""];
       if(args[9]==="owner"){
@@ -590,7 +599,7 @@ if (script.includes("issue-password-reset-token-v1")) {
       if (args[2]) zadd(keys[3], { score: Number(args[3]), member: args[2] });
       zadd(keys[4], { score: Number(args[0]), member: args[6] });
       if (args[7]) zrem(keys[5], args[7]);
-      for (let index = 6; index < keys.length - 2 - extra; index += 1) {
+      for (let index = 6; index < keys.length - 2 - extra - directExtra; index += 1) {
         const fields = hashFields(keys[index]);
         fields[args[4]] = Number(fields[args[4]] || 0) + 1;
         hashes.set(keys[index], fields);

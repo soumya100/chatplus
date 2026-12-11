@@ -327,3 +327,41 @@ test("Redis attachment ownership and source authorization serialize with persist
   assert.equal(await code(forwardKeys,forwardArgs),"1");
   assert.equal(Number(await redis(["SCARD",state+":refs"])),2);
 });
+
+
+test("Redis direct send and replay atomically require reciprocal friendship, current generation and active accounts",{skip:!enabled},async()=>{
+  await redis(["FLUSHDB"]);
+  const script=lua("src/app/api/message/send/route.ts","atomicPersistMessage");
+  const state="media:state:fixture",policy="policy:fixture",url="https://bucket.public.blob.vercel-storage.com/race.png",generation="generation:fixture";
+  const keys=["id","fp",CHAT,"expiry","outbox","orphans","unread","friends:owner","friends:member",generation,"user:owner","user:member",state,policy];
+  const msg=seedMessage("m1",{mediaUrl:url});
+  const args=["1000",msg,"","","owner--member","fp","{}",url,"1","off","","","","direct","owner","member","a".repeat(64),"commit"];
+  const code=async(a=args)=>(await evalLua(script,keys,a)).split("\n")[0];
+  await redis(["SET","user:owner",'{"id":"owner"}']);
+  await redis(["SET","user:member",'{"id":"member"}']);
+  await redis(["SET",generation,"a".repeat(64)]);
+  await redis(["SADD","friends:owner","member"]);
+  assert.equal(await code(),"-7");
+  await redis(["SADD","friends:member","owner"]);
+  await redis(["SET",generation,"b".repeat(64)]);
+  assert.equal(await code(),"-7");
+  await redis(["SET",generation,"a".repeat(64)]);
+  await redis(["SET","user:member",'{"id":"member","suspendedAt":123}']);
+  assert.equal(await code(),"-7");
+  assert.equal(await redis(["ZCARD",CHAT]),"0");
+  assert.equal(await redis(["ZCARD","outbox"]),"0");
+  assert.equal(await redis(["EXISTS","id"]),"0");
+  assert.equal(await redis(["SCARD",state+":refs"]),"0");
+  await redis(["SET","user:member",'{"id":"member"}']);
+  assert.equal(await code([...args.slice(0,-1),"probe"]),"-8");
+  assert.equal(await code(),"1");
+  assert.equal(await code([...args.slice(0,-1),"probe"]),"0");
+  await redis(["SREM","friends:member","owner"]);
+  assert.equal(await code([...args.slice(0,-1),"probe"]),"-7");
+  await redis(["SADD","friends:member","owner"]);
+  await redis(["SET",generation,"b".repeat(64)]);
+  assert.equal(await code(),"-7");
+  assert.equal(await redis(["ZCARD",CHAT]),"1");
+  assert.equal(await redis(["HGET","unread","owner--member"]),"1");
+  assert.equal(await redis(["SCARD",state+":refs"]),"1");
+});

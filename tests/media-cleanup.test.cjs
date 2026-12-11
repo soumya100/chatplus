@@ -168,6 +168,7 @@ test("community attachment expiry cleanup: retry storage failures, skip future o
 test("late provider callback cannot reindex a previously attached legacy upload",async()=>{
   h.reset();
   h.seedSet("user:owner:friends",["member"]);
+  h.seedSet("user:member:friends",["owner"]);
   const url="https://bucket.public.blob.vercel-storage.com/late.png";
   assert.equal((await send.POST(h.request({chatId:"owner--member",text:"",mediaUrl:url,mediaType:"image"}))).status,200);
   assert.equal((await completion(url)).status,200);
@@ -177,6 +178,7 @@ test("late provider callback cannot reindex a previously attached legacy upload"
 test("orphan cleanup claim excludes concurrent message attachment and survives storage outage",async()=>{
   h.reset();
   h.seedSet("user:owner:friends",["member"]);
+  h.seedSet("user:member:friends",["owner"]);
   const url="https://bucket.public.blob.vercel-storage.com/old.png";
   await h.db.zadd("media:orphans",{score:Date.now()-8*24*60*60*1000,member:url});
   h.setBlobFailure(true);
@@ -282,6 +284,7 @@ test("shared tracked attachments survive deletion until the final reference is r
 test("deferred media deletion claim serializes with a new attachment",async()=>{
   h.reset();
   h.seedSet("user:owner:friends",["member"]);
+  h.seedSet("user:member:friends",["owner"]);
   const url="https://bucket.public.blob.vercel-storage.com/cleanup-race.png";
   const job=JSON.stringify({url,queuedAt:Date.now()-1});
   await h.db.zadd("media:cleanup",{score:Date.now()-1,member:job});
@@ -298,6 +301,7 @@ test("deferred media deletion claim serializes with a new attachment",async()=>{
 test("unverified attachment index blocks immediate and scheduled legacy deletion without blocking message tombstones",async()=>{
   h.reset({mediaIndexVerified:false});
   h.seedSet("user:owner:friends",["member"]);
+  h.seedSet("user:member:friends",["owner"]);
   const remove=h.loadRoute("src/app/api/message/delete/route.ts");
   const url="https://bucket.public.blob.vercel-storage.com/historical.png";
   const orphan="https://bucket.public.blob.vercel-storage.com/orphan-unverified.png";
@@ -329,6 +333,7 @@ test("strict attachment ownership requires verified completion, binds the upload
     h.reset();
     h.seedSet("user:owner:friends",["member","other"]);
     h.seedSet("user:member:friends",["owner"]);
+    h.seedSet("user:other:friends",["owner"]);
     const url="https://bucket.public.blob.vercel-storage.com/verified.png";
     const payload={chatId:"owner--member",text:"",mediaUrl:url,mediaType:"image",requestId:"ownership-retry-1"};
     const post=(overrides={})=>send.POST(h.request({...payload,...overrides}));
@@ -364,6 +369,8 @@ test("strict forwarding requires accessible matching live source and atomically 
     for(const scenario of ["no-access","wrong-url","deleted","expired","reserved","membership-race","policy-race","row-race","allowed"]){
       h.reset();
       h.seedSet("user:owner:friends",scenario==="no-access"?["other"]:["member","other"]);
+      h.seedSet("user:other:friends",["owner"]);
+      h.seedSet("user:member:friends",["owner"]);
       h.setDirectMessages([{...source,...(scenario==="wrong-url"?{mediaUrl:url+"x"}:scenario==="deleted"?{isDeleted:true}:scenario==="expired"?{expiresAt:1}:{})}]);
       if(scenario==="reserved")h.seedKv(conversationPolicyKey("owner--member"),"reserved");
       h.setScriptRaceHook(script=>{
@@ -385,6 +392,7 @@ test("retired group cleanup releases only archived references and preserves shar
   h.reset({group:{creatorId:"owner",memberIds:["owner"],adminIds:["owner"]}});
   h.seedSet("group:g1:members",["owner"]);
   h.seedSet("user:owner:friends",["member"]);
+  h.seedSet("user:member:friends",["owner"]);
   const url="https://bucket.public.blob.vercel-storage.com/retired-shared.png";
   const manage=h.loadRoute("src/app/api/group/[groupId]/manage/route.ts");
   const {legacyMediaStateKey}=h.loadRoute("src/lib/legacy-media-state.ts");
