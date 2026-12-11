@@ -113,3 +113,33 @@ test("community overview retains announcements and linked chats and exposes six 
   assert.ok(panel.includes('section !== "polls"'));
   assert.match(panel, /featureFeeds\.subscribe/);
 });
+
+
+test("community legacy broadcasts and feature routes reject reserved destinations including reservation races",async()=>{
+  const features=h.loadRoute("src/app/api/community/[communityId]/features/route.ts");
+  const {conversationPolicyKey}=h.loadRoute("src/lib/e2ee/conversation-policy.ts");
+  const policy=conversationPolicyKey("group--g2");
+  const ctx={params:Promise.resolve({communityId:"c1"})};
+  for(const scenario of ["reserved","race","mfa"]){
+    for(const kind of ["announcement","feature"]){
+      h.reset({group:{communityId:"c1",memberIds:["owner","member"]}});
+      h.setGroup({id:"g2",communityId:"c1",creatorId:"owner",memberIds:["owner","member"],adminIds:["owner"]},"g2");
+      const community={id:"c1",ownerId:"owner",adminIds:["owner"],memberIds:["owner","member"],groupIds:["g1","g2"],announcements:[]};
+      h.seedKv("community:c1",community);
+      if(scenario==="reserved")h.seedKv(policy,"reserved");
+      if(scenario==="mfa")h.setSession("owner","Owner",{mfaPending:true});
+      if(scenario==="race")h.setScriptRaceHook(script=>{if(script.includes("community-announcement-cas-v1")||script.includes("local dedupeIndex"))h.seedKv(policy,"reserved");});
+      const route=kind==="announcement"?announcements:features;
+      const payload=kind==="announcement"?{text:"Release"}:{action:"createPoll",question:"Choose roadmap?",options:["A","B"]};
+      const result=await route.POST(h.request(payload),ctx);
+      assert.equal(result.status,scenario==="mfa"?401:409,scenario+" "+kind);
+      assert.deepEqual(JSON.parse(JSON.stringify(community)),JSON.parse(typeof (await h.db.get("community:c1"))==="string"?await h.db.get("community:c1"):JSON.stringify(await h.db.get("community:c1"))));
+      assert.equal(h.getMessages().length,0);
+      assert.equal(h.getMessages("g2").length,0);
+      assert.equal(h.pusherEvents.length,0);
+    }
+  }
+  h.reset();h.seedKv("community:c1",{id:"c1",ownerId:"owner",memberIds:["owner"],groupIds:["g2"],announcements:[]});h.seedKv(policy,"reserved");
+  assert.equal((await announcements.GET(new Request("http://localhost"),ctx)).status,409);
+  assert.equal((await features.GET(new Request("http://localhost"),ctx)).status,409);
+});

@@ -440,6 +440,8 @@ const db = {
     if (script.includes("community-announcement-cas-v1")) {
       const current = readRaw(keys[0]);
       if (!current || current !== args[0]) return 0;
+      const count=new Set(parse(current).groupIds||[]).size;
+      if(count&&keys.slice(-count).some(key=>keyExists(key)))return -2;
       writeRaw(keys[0], args[1]);
       return 1;
     }
@@ -592,6 +594,10 @@ if (script.includes("issue-password-reset-token-v1")) {
       applyExpire(keys[0], 86400);
       applyExpire(keys[1], 86400);
       return [1, args[1]];
+    }
+    if(script.includes("local dedupeIndex")&&script.includes("PLAINTEXT_POLICY_BLOCKED")){
+      const count=new Set(parse(args[4]).groupIds||[]).size;
+      if(count&&keys.slice(-count).some(key=>keyExists(key)))return JSON.stringify({error:"PLAINTEXT_POLICY_BLOCKED"});
     }
     if (script.includes(LUA_FEATURES_SCRIPT_MARKER)) {
       if(readRaw(keys[3])!=null)return JSON.stringify({error:"PLAINTEXT_POLICY_BLOCKED"});

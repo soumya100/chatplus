@@ -1,3 +1,5 @@
+import { communityLegacyBlocked, communityLegacyPolicyKeys } from "@/lib/community-legacy-policy"
+import { conversationPolicyKey, PLAINTEXT_POLICY_ERROR } from "@/lib/e2ee/conversation-policy"
 import { authOptions } from "@/lib/auth"
 import { db } from "@/lib/db"
 import { rateLimit } from "@/lib/ratelimit"
@@ -24,6 +26,16 @@ const schema = z.discriminatedUnion("action", [
 // RSVPs, polls, events, or announcements.
 const atomicFeatureUpdate = `
 if redis.call("GET", KEYS[2]) ~= ARGV[5] then return cjson.encode({error = "Community changed"}) end
+local linkedIds=cjson.decode(ARGV[5]).groupIds or {}
+local seen={}
+local count=0
+for _,id in ipairs(linkedIds) do
+  if not seen[id] then seen[id]=true;count=count+1 end
+end
+if #KEYS<2+count then return cjson.encode({error="PLAINTEXT_POLICY_BLOCKED"}) end
+for index=#KEYS-count+1,#KEYS do
+  if redis.call("EXISTS",KEYS[index])==1 then return cjson.encode({error="PLAINTEXT_POLICY_BLOCKED"}) end
+end
 local raw = redis.call("GET", KEYS[1])
 local features = raw and cjson.decode(raw) or cjson.decode('{"polls":[],"events":[],"announcements":[]}')
 features.polls = features.polls or cjson.decode("[]")
@@ -169,7 +181,7 @@ export async function POST(req: Request, { params }: { params: Promise<{ communi
     const session = await getServerSession(authOptions)
     const userId = session?.user?.id
     const isSuperAdmin = Boolean(session?.user?.isSuperAdmin)
-    if (!userId) return Response.json({ message: "Unauthorized" }, { status: 401 })
+    if (!userId || session?.user?.mfaPending) return Response.json({ message: "Unauthorized" }, { status: 401 })
 
     let body: unknown
     try {
@@ -185,6 +197,8 @@ export async function POST(req: Request, { params }: { params: Promise<{ communi
     const group = (typeof rawCommunity === "string" ? JSON.parse(rawCommunity) : rawCommunity) as { memberIds?: string[]; adminIds?: string[]; ownerId: string; groupIds?: string[] }
     if (!(group.memberIds || []).includes(userId) && !isSuperAdmin) return Response.json({ message: "Not a community member" }, { status: 403 })
 
+    const policyKeys=communityLegacyPolicyKeys(group.groupIds)
+    if(!policyKeys||await communityLegacyBlocked(group.groupIds))return Response.json({message:PLAINTEXT_POLICY_ERROR},{status:409})
     const action = parsed.data.action
     const isAdmin = (group.adminIds || [group.ownerId]).includes(userId) || isSuperAdmin
     if (["createPoll", "createEvent"].includes(action) && !isAdmin) return Response.json({ message: "Only community admins can publish" }, { status: 403 })
@@ -200,6 +214,7 @@ export async function POST(req: Request, { params }: { params: Promise<{ communi
       if (previous) {
         const record = typeof previous === "string" ? JSON.parse(previous) : previous as { fingerprint: string; result: unknown }
         if (record.fingerprint !== fingerprint) return Response.json({ message: "Request ID already used" }, { status: 409 })
+        if(await communityLegacyBlocked(group.groupIds))return Response.json({message:PLAINTEXT_POLICY_ERROR},{status:409})
         return Response.json({ success: true, result: record.result, replayed: true })
       }
     }
@@ -256,20 +271,24 @@ export async function POST(req: Request, { params }: { params: Promise<{ communi
       dedupeIndex = keys.length
       fingerprint = createHash("sha256").update(JSON.stringify(input)).digest("hex")
     }
+    keys.push(...policyKeys)
     const rawResult = await db.eval(atomicFeatureUpdate, keys, [userId, action, JSON.stringify(payload), JSON.stringify(deliveries), typeof rawCommunity === "string" ? rawCommunity : JSON.stringify(rawCommunity), String(dedupeIndex), fingerprint])
     const updated = typeof rawResult === "string" ? JSON.parse(rawResult) : rawResult as any
     if (updated?.error) {
+      if(updated.error==="PLAINTEXT_POLICY_BLOCKED")return Response.json({message:PLAINTEXT_POLICY_ERROR},{status:409})
       const status = updated.error === "Delivery storage unavailable" ? 503 : updated.error === "Community changed" || updated.error === "Request ID already used" ? 409 : updated.error === "Poll is unavailable" || updated.error === "Event not found" ? 404 : 400
       return Response.json({ message: updated.error }, { status })
     }
 
+    if(await communityLegacyBlocked(group.groupIds))return Response.json({message:PLAINTEXT_POLICY_ERROR},{status:409})
     if (updated.replayed) return Response.json({ success: true, result: updated.result, replayed: true })
     await Promise.allSettled(deliveries.map(async delivery => {
+      if(await db.exists(conversationPolicyKey(delivery.chatId)))return
       await pusherServer.trigger(toPusherKey(`private-chat:${delivery.chatId}`), "incoming-message", JSON.parse(delivery.message))
       await db.zrem(`chat:${delivery.chatId}:delivery:outbox`, delivery.outbox)
     }))
     const channels = groupIds.map(id => toPusherKey(`private-chat:group--${id}`))
-    if (channels.length) {
+    if (channels.length && !(await communityLegacyBlocked(group.groupIds))) {
       try { await pusherServer.trigger(channels, "community_feature_updated", { communityId, action, featureId: updated.result.id }) }
       catch { console.warn("[community-features] realtime refresh failed") }
     }
@@ -278,6 +297,7 @@ export async function POST(req: Request, { params }: { params: Promise<{ communi
       try { await pusherServer.trigger(personalChannels.slice(offset, offset + 20), "community_notification_pending", {}) }
       catch { console.warn("[community-features] notification wake-up failed") }
     }
+    if(await communityLegacyBlocked(group.groupIds))return Response.json({message:PLAINTEXT_POLICY_ERROR},{status:409})
     return Response.json({ success: true, result: updated.result, features: updated.features })
   } catch (error) {
     console.error("Community feature action failed:", error)
@@ -291,11 +311,12 @@ export async function GET(_req: Request, { params }: { params: Promise<{ communi
     const session = await getServerSession(authOptions)
     const userId = session?.user?.id
     const isSuperAdmin = Boolean(session?.user?.isSuperAdmin)
-    if (!userId) return Response.json({ message: "Unauthorized" }, { status: 401 })
+    if (!userId || session?.user?.mfaPending) return Response.json({ message: "Unauthorized" }, { status: 401 })
     const rawCommunity = await db.get(`community:${communityId}`)
     if (!rawCommunity) return Response.json({ message: "Community not found" }, { status: 404 })
     const group = (typeof rawCommunity === "string" ? JSON.parse(rawCommunity) : rawCommunity) as { memberIds?: string[]; adminIds?: string[]; ownerId: string; groupIds?: string[] }
     if (!(group.memberIds || []).includes(userId) && !isSuperAdmin) return Response.json({ message: "Not a community member" }, { status: 403 })
+    if(await communityLegacyBlocked(group.groupIds))return Response.json({message:PLAINTEXT_POLICY_ERROR},{status:409})
     const raw = await db.get(`community:${communityId}:features`)
     const features = (typeof raw === "string" ? JSON.parse(raw) : raw) || { polls: [], events: [], announcements: [] }
     features.polls = (features.polls || []).map((poll: any) => ({
@@ -307,6 +328,7 @@ export async function GET(_req: Request, { params }: { params: Promise<{ communi
       myOptionIds: (event.timeOptions || []).filter((option: any) => (option.votes || []).includes(userId)).map((option: any) => option.id),
       myResponse: ["going", "maybe", "not-going"].find(status => (event.responses?.[status] || []).includes(userId)) || null
     }))
+    if(await communityLegacyBlocked(group.groupIds))return Response.json({message:PLAINTEXT_POLICY_ERROR},{status:409})
     return Response.json({ features })
   } catch (error) {
     console.error("Community feature read failed:", error)

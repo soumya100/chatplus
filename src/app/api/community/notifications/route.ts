@@ -1,3 +1,4 @@
+import {conversationPolicyKey} from "@/lib/e2ee/conversation-policy"
 import { authOptions } from "@/lib/auth"
 import { db } from "@/lib/db"
 import { groupPreferencesKey, parseStoredGroupPreferences } from "@/lib/group-preferences"
@@ -17,7 +18,7 @@ export async function GET() {
   try {
     const session = await getServerSession(authOptions)
     const userId = session?.user?.id
-    if (!userId) return response({ message: "Unauthorized" }, 401)
+    if (!userId || session?.user?.mfaPending) return response({ message: "Unauthorized" }, 401)
     const quota = await rateLimit(userId, "community-notification-read", { limit: 60, windowSeconds: 60 })
     if (!quota.success) return response({ message: "Too many requests" }, 429)
     const key = `user:${userId}:community-notifications`
@@ -43,17 +44,20 @@ export async function GET() {
     const groupRows = new Map<string, Group | null>()
     const preferences = new Map<string, ReturnType<typeof parseStoredGroupPreferences>>()
     const membership = new Map<string, boolean>()
+    const reserved=new Set<string>()
     if (candidates.length) {
       const pipeline = db.pipeline()
       for (const id of groupIds) pipeline.get(`group:${id}`)
       for (const id of groupIds) pipeline.get(groupPreferencesKey(userId, id))
       for (const id of communityIds) pipeline.get(`community:${id}`)
+      for (const id of groupIds) pipeline.get(conversationPolicyKey("group--"+id))
       const values = await pipeline.exec() as unknown[]
-      if (values.length !== groupIds.length * 2 + communityIds.length) throw new Error("Incomplete notification authorization lookup")
+      if (values.length !== groupIds.length * 3 + communityIds.length) throw new Error("Incomplete notification authorization lookup")
       for (let i = 0; i < groupIds.length; i++) {
         const raw = values[i]
         groupRows.set(groupIds[i], raw ? (typeof raw === "string" ? JSON.parse(raw) : raw) as Group : null)
         preferences.set(groupIds[i], parseStoredGroupPreferences(values[groupIds.length + i]))
+        if(values[groupIds.length*2+communityIds.length+i]!=null)reserved.add(groupIds[i])
       }
       for (let i = 0; i < communityIds.length; i++) {
         const raw = values[groupIds.length * 2 + i]
@@ -64,16 +68,20 @@ export async function GET() {
     for (const { receipt, message, groupId } of candidates) {
       const group = groupRows.get(groupId)
       const preference = preferences.get(groupId)
-      if (!group || group.communityId !== message.communityId || !group.memberIds.includes(userId) ||
+      if (reserved.has(groupId)||!group || group.communityId !== message.communityId || !group.memberIds.includes(userId) ||
           !membership.get(message.communityId) || !preference || preference.status === "corrupt" || preference.preferences.notifications === "muted") {
         invalidReceipts.push(receipt)
         continue
       }
       notifications.push({ message, receipt })
     }
+    // Recheck once per group before exposing queued plaintext.
+    for(const id of groupIds)if(!reserved.has(id)&&await db.exists(conversationPolicyKey("group--"+id)))reserved.add(id)
+    const visible=notifications.filter(item=>!reserved.has(item.message.receiverId.slice(7)))
+    for(const item of notifications)if(reserved.has(item.message.receiverId.slice(7)))invalidReceipts.push(item.receipt)
     if (invalidReceipts.length) await db.zrem(key, ...invalidReceipts)
     const unreadCounts = await db.hgetall<Record<string, number>>(`user:${userId}:unread`) || {}
-    return response({ notifications, unreadCounts, hasMore: rows.length === 50 })
+    return response({ notifications:visible, unreadCounts, hasMore: rows.length === 50 })
   } catch {
     console.warn("[community-notifications] read failed")
     return response({ message: "Notification inbox unavailable" }, 503)
@@ -84,7 +92,7 @@ export async function POST(req: Request) {
   try {
     const session = await getServerSession(authOptions)
     const userId = session?.user?.id
-    if (!userId) return response({ message: "Unauthorized" }, 401)
+    if (!userId || session?.user?.mfaPending) return response({ message: "Unauthorized" }, 401)
     const quota = await rateLimit(userId, "community-notification-ack", { limit: 60, windowSeconds: 60 })
     if (!quota.success) return response({ message: "Too many requests" }, 429)
     const parsed = receiptSchema.safeParse(await req.json().catch(() => null))

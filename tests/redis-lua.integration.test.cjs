@@ -298,7 +298,7 @@ test("Redis Lua integration: community broadcast checks linkage, deduplicates an
     const message = JSON.stringify({ id: "a1-"+id, text: "Release", timestamp: 100 });
     return { chatId: "group--"+id, unreadKeys: [9], notificationKeys: [10], notification: message, expected: JSON.stringify({ id, communityId: "c1" }), timestamp: 100, message, outbox: JSON.stringify({event:"incoming-message",payload:JSON.parse(message)}) };
   });
-  keys.push("user:member:unread", "user:member:community-notifications");
+  keys.push("user:member:unread", "user:member:community-notifications","policy:g1","policy:g2");
   await redis(["SET", key, before]);
   await redis(["SET", keys[2], deliveries[0].expected]);
   await redis(["SET", keys[5], JSON.stringify({id:"g2",communityId:"other"})]);
@@ -307,6 +307,12 @@ test("Redis Lua integration: community broadcast checks linkage, deduplicates an
   assert.equal(await redis(["GET", key]), before);
   assert.equal(await redis(["ZCARD", keys[3]]), "0");
   await redis(["SET", keys[5], deliveries[1].expected]);
+  await redis(["SET","policy:g2","reserved"]);
+  assert.equal(await evalLua(script,keys,args),"-2");
+  assert.equal(await redis(["GET",key]),before);
+  assert.equal(await redis(["ZCARD",keys[3]]),"0");
+  assert.equal(await redis(["EXISTS",dedupe]),"0");
+  await redis(["DEL","policy:g2"]);
   await redis(["SET", keys[6], "wrong-type"]);
   assert.equal(await evalLua(script, keys, args), "-1");
   assert.equal(await redis(["GET", key]), before);
@@ -366,6 +372,7 @@ test("Redis Lua integration: maximum community broadcast preserves 5100 recipien
     const [unread,notification] = indexes.get(id);
     delivery.unreadKeys.push(unread); delivery.notificationKeys.push(notification);
   }
+  keys.push(...ids.map(id=>"policy:"+id));
   await redis(["SET",key,before]);
   await Promise.all(deliveries.map((delivery,i)=>redis(["SET",keys[2+i*3],delivery.expected])));
   const args = [before,after,JSON.stringify(deliveries),announcement];
@@ -672,6 +679,7 @@ test("Redis Lua integration: community poll and event fanout share votes and fai
     keys.push("group:"+id,"chat:group--"+id+":messages","chat:group--"+id+":delivery:outbox");
     return {expected,timestamp:100,message,outbox:JSON.stringify({event:"incoming-message",payload:JSON.parse(message)})};
   });
+  keys.push("policy:g1","policy:g2");
   await redis(["SET",keys[2],deliveries[0].expected]);
   await redis(["SET",keys[5],JSON.stringify({id:"g2",communityId:"other"})]);
   const poll = {id:"poll1",question:"Choose?",multiple:false,options:[{id:"a",label:"A",votes:[]},{id:"b",label:"B",votes:[]}]};
@@ -679,9 +687,17 @@ test("Redis Lua integration: community poll and event fanout share votes and fai
   assert.equal((await create()).error,"Community changed");
   assert.equal(await redis(["EXISTS",keys[0]]),"0");
   await redis(["SET",keys[5],deliveries[1].expected]);
+  await redis(["SET","policy:g2","reserved"]);
+  assert.equal((await create()).error,"PLAINTEXT_POLICY_BLOCKED");
+  assert.equal(await redis(["EXISTS",keys[0]]),"0");
+  assert.equal(await redis(["ZCARD",keys[3]]),"0");
+  await redis(["DEL","policy:g2"]);
   assert.equal((await create()).result.id,"poll1");
   for (const i of [3,4,6,7]) assert.equal(await redis(["ZCARD",keys[i]]),"1");
-  const update = (user,action,payload) => evalLua(script,keys.slice(0,2),[user,action,JSON.stringify(payload),"[]",community]).then(JSON.parse);
+  const update = (user,action,payload) => evalLua(script,[...keys.slice(0,2),"policy:g1","policy:g2"],[user,action,JSON.stringify(payload),"[]",community]).then(JSON.parse);
+  await redis(["SET","policy:g1","reserved"]);
+  assert.equal((await update("member","votePoll",{pollId:"poll1",optionIds:["a"]})).error,"PLAINTEXT_POLICY_BLOCKED");
+  await redis(["DEL","policy:g1"]);
   await update("member","votePoll",{pollId:"poll1",optionIds:["a"]});
   const changed = await update("member","votePoll",{pollId:"poll1",optionIds:["b"]});
   assert.deepEqual(changed.result.options.map(o=>o.votes),[[],["member"]]);
@@ -700,7 +716,7 @@ test("Redis Lua integration: community feature creation commits notifications an
   await redis(["FLUSHDB"]);
   const community = JSON.stringify({id:"c1",groupIds:["g1"],memberIds:["owner","member"]});
   const group = JSON.stringify({id:"g1",communityId:"c1",memberIds:["owner","member"]});
-  const keys = ["community:c1:features","community:c1","group:g1","chat:group--g1:messages","chat:group--g1:delivery:outbox","user:member:unread","user:member:community-notifications","community:c1:feature-request:owner:req1"];
+  const keys = ["community:c1:features","community:c1","group:g1","chat:group--g1:messages","chat:group--g1:delivery:outbox","user:member:unread","user:member:community-notifications","community:c1:feature-request:owner:req1","policy:g1"];
   const poll = {id:"poll1",question:"Choose?",multiple:false,options:[{id:"a",label:"A",votes:[]},{id:"b",label:"B",votes:[]}]};
   const message = JSON.stringify({id:"m1",featureId:"poll1",communityId:"c1",timestamp:100});
   const deliveries = [{chatId:"group--g1",expected:group,timestamp:100,message,outbox:message,notification:message,unreadKeys:[6],notificationKeys:[7]}];
@@ -732,13 +748,18 @@ test("Redis Lua integration: attachment claim is atomic with community broadcast
   const next=JSON.stringify({...JSON.parse(community),announcements:[JSON.parse(announcement)]});
   const message=JSON.stringify({id:"m1",receiverId:"group--g1",mediaUrl:"/api/community/c1/announcements?attachment=a1"});
   const deliveries=[{expected:group,chatId:"group--g1",timestamp:100,message,outbox:message}];
-  const keys=["community:c1","community:c1:broadcast:owner:req","group:g1","chat:group--g1:messages","chat:group--g1:delivery:outbox","community:c1:attachment:a1","media:orphans","community:attachment-expiry"];
+  const keys=["community:c1","community:c1:broadcast:owner:req","group:g1","chat:group--g1:messages","chat:group--g1:delivery:outbox","community:c1:attachment:a1","media:orphans","community:attachment-expiry","policy:g1"];
   const args=[community,next,JSON.stringify(deliveries),announcement,JSON.stringify(attachment),"6","7","8"];
   await redis(["SET",keys[0],community]); await redis(["SET",keys[2],group]);
   assert.equal(await evalLua(script,keys,args),"-1");
   assert.equal(await redis(["GET",keys[0]]),community);
   assert.equal(await redis(["ZCARD",keys[3]]),"0");
   await redis(["ZADD",keys[6],"100",attachment.blobUrl]);
+  await redis(["SET","policy:g1","reserved"]);
+  assert.equal(await evalLua(script,keys,args),"-2");
+  assert.equal(await redis(["ZCARD",keys[6]]),"1");
+  assert.equal(await redis(["EXISTS",keys[5]]),"0");
+  await redis(["DEL","policy:g1"]);
   await redis(["SET",keys[7],"bad"]);
   assert.equal(await evalLua(script,keys,args),"-1");
   assert.equal(await redis(["EXISTS",keys[5]]),"0");

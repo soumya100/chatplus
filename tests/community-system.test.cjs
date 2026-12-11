@@ -419,3 +419,21 @@ test("community notifications: full page uses one authorization pipeline and rem
     assert.equal(h.getZset("user:owner:community-notifications").length,0);
   } finally {h.db.pipeline=original;}
 });
+
+
+test("community notification inbox suppresses reserved group plaintext without resetting unread counts",async()=>{
+  h.reset({group:{communityId:"c1",memberIds:["owner","member"]}});
+  h.seedKv("community:c1",{id:"c1",memberIds:["owner","member"]});
+  const {conversationPolicyKey}=h.loadRoute("src/lib/e2ee/conversation-policy.ts");
+  h.seedKv(conversationPolicyKey("group--g1"),"reserved");
+  h.seedHash("user:owner:unread",{"group--g1":2});
+  seedNotification("owner");
+  const result=await status(await notificationInbox.GET());
+  assert.equal(result.status,200);
+  assert.deepEqual(result.data.notifications,[]);
+  assert.equal(result.data.unreadCounts["group--g1"],2);
+  assert.equal(h.getZset("user:owner:community-notifications").length,0);
+  h.setSession("owner","Owner",{mfaPending:true});
+  assert.equal((await notificationInbox.GET()).status,401);
+  assert.equal((await notificationInbox.POST(h.request({receipts:["fixture"]}))).status,401);
+});
