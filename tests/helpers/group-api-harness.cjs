@@ -383,6 +383,19 @@ const db = {
   async exists(key) { const value = readRaw(key); return value === undefined || value === null ? 0 : 1; },
   async eval(script, keys, args) {
     if (scriptRaceHook) scriptRaceHook(script, keys, args);
+    if(script.includes("chatplus-direct-mutation-access-v1")){
+      const read=script.includes("chatplus-legacy-read-v1"),remove=script.includes("This message was deleted");
+      const base=remove?4:2,argBase=read?1:remove?6:3,policyIndex=remove?2:1;
+      if(readRaw(keys[policyIndex])==null&&keys.length>base){
+        const [actor,peer,generation]=args.slice(argBase);
+        const a=parse(readRaw(keys[base+3])),b=parse(readRaw(keys[base+4]));
+        if(keys.length!==base+5||!actor||!peer||actor===peer||generation===undefined||
+          !sismember(keys[base],peer)||!sismember(keys[base+1],actor)||(readRaw(keys[base+2])||"")!==generation||
+          !a||!b||a.id!==actor||b.id!==peer||a.suspendedAt!=null||b.suspendedAt!=null){
+          return read?-1:JSON.stringify({error:"Forbidden"});
+        }
+      }
+    }
     if (script.includes("chatplus-legacy-read-v1")) {
       if (readRaw(keys[1]) != null) return 0;
       await db.hdel(keys[0],args[0]);

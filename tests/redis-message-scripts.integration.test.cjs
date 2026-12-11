@@ -365,3 +365,46 @@ test("Redis direct send and replay atomically require reciprocal friendship, cur
   assert.equal(await redis(["HGET","unread","owner--member"]),"1");
   assert.equal(await redis(["SCARD",state+":refs"]),"1");
 });
+
+
+test("Redis direct edit/delete/react/read authorize before any message or unread side effect",{skip:!enabled},async()=>{
+  const scripts=[
+    [lua("src/app/api/message/edit/route.ts","atomicEdit"),[CHAT,"policy"],["m1","owner","changed"],false],
+    [lua("src/app/api/message/delete/route.ts","atomicDelete"),[CHAT,"media:cleanup","policy","media:state:fixture"],["m1","owner","2000","false","https://bucket.public.blob.vercel-storage.com/a.png",CHAT],false],
+    [lua("src/app/api/message/react/route.ts","atomicReact"),[CHAT,"policy"],["m1","👍","owner"],false],
+    [lua("src/app/api/message/read/route.ts","atomicLegacyRead"),["unread","policy"],["owner--member"],true]
+  ];
+  for(const [script,baseKeys,baseArgs,isRead] of scripts){
+    await redis(["FLUSHDB"]);
+    const raw=seedMessage("m1",{mediaUrl:"https://bucket.public.blob.vercel-storage.com/a.png"});
+    const generation="a".repeat(64),state="media:state:fixture";
+    const keys=[...baseKeys,"friends:owner","friends:member","generation","user:owner","user:member"];
+    const args=[...baseArgs,"owner","member",generation];
+    const call=async()=>{const result=await evalLua(script,keys,args);return isRead?Number(result):JSON.parse(result);};
+    const rejected=async()=>{const result=await call();assert.deepEqual(result,isRead?-1:{error:"Forbidden"});};
+    await redis(["ZADD",CHAT,"1000",raw]);
+    await redis(["HSET","unread","owner--member","2"]);
+    await redis(["SADD",state+":refs",CHAT+"|m1"]);
+    await redis(["SET","user:owner",'{"id":"owner"}']);
+    await redis(["SET","user:member",'{"id":"member"}']);
+    await redis(["SET","generation",generation]);
+    await redis(["SADD","friends:owner","member"]);
+    await rejected();
+    await redis(["SADD","friends:member","owner"]);
+    await redis(["SET","generation","b".repeat(64)]);
+    await rejected();
+    await redis(["SET","generation",generation]);
+    await redis(["SET","user:member",'{"id":"member","suspendedAt":123}']);
+    await rejected();
+    await redis(["SET","user:member",'{"id":"wrong"}']);
+    await rejected();
+    assert.equal(await redis(["ZRANGE",CHAT,"0","-1"]),raw);
+    assert.equal(await redis(["HGET","unread","owner--member"]),"2");
+    assert.equal(await redis(["ZCARD","media:cleanup"]),"0");
+    assert.equal(await redis(["SISMEMBER",state+":refs",CHAT+"|m1"]),"1");
+    await redis(["SET","user:member",'{"id":"member"}']);
+    const allowed=await call();
+    if(isRead){assert.equal(allowed,1);assert.equal(await redis(["HEXISTS","unread","owner--member"]),"0");}
+    else {assert.ok(allowed.message);assert.equal(allowed.error,undefined);assert.equal(await redis(["ZCARD",CHAT]),"1");}
+  }
+});

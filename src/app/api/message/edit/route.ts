@@ -1,6 +1,6 @@
 import { conversationPolicyKey, PLAINTEXT_POLICY_ERROR } from "@/lib/e2ee/conversation-policy"
 import { authOptions } from "@/lib/auth"
-import { hasCurrentChatAccess } from "@/lib/chat-access"
+import { hasCurrentChatAccess, getDirectChatAuthorization, directChatAuthorizationCurrent } from "@/lib/chat-access"
 import { db } from "@/lib/db"
 import { pusherServer } from "@/lib/pusher"
 import { toPusherKey } from "@/lib/utils"
@@ -15,6 +15,19 @@ const editValidator = z.object({
 
 const atomicEdit = `
 if redis.call("EXISTS", KEYS[2]) == 1 then return cjson.encode({error = "PLAINTEXT_POLICY_BLOCKED"}) end
+-- chatplus-direct-mutation-access-v1
+-- For direct conversations the server appends exactly five explicit keys:
+-- reciprocal friendship sets, generation, and both account records.
+if #KEYS>2 then
+  if #KEYS~=7 then return cjson.encode({error = "Forbidden"}) end
+  local actor,peer,generation=ARGV[4],ARGV[5],ARGV[6]
+  if not actor or not peer or actor==peer or not generation then return cjson.encode({error = "Forbidden"}) end
+  if redis.call("SISMEMBER",KEYS[3],peer)~=1 or redis.call("SISMEMBER",KEYS[4],actor)~=1 then return cjson.encode({error = "Forbidden"}) end
+  if (redis.call("GET",KEYS[5]) or "")~=generation then return cjson.encode({error = "Forbidden"}) end
+  local okA,accountA=pcall(cjson.decode,redis.call("GET",KEYS[6]) or "")
+  local okB,accountB=pcall(cjson.decode,redis.call("GET",KEYS[7]) or "")
+  if not okA or not okB or type(accountA)~="table" or type(accountB)~="table" or accountA.id~=actor or accountB.id~=peer or (accountA.suspendedAt~=nil and accountA.suspendedAt~=cjson.null) or (accountB.suspendedAt~=nil and accountB.suspendedAt~=cjson.null) then return cjson.encode({error = "Forbidden"}) end
+end
 local rows = redis.call("ZRANGE", KEYS[1], 0, -1)
 for _, raw in ipairs(rows) do
   local ok, message = pcall(cjson.decode, raw)
@@ -53,9 +66,13 @@ export async function POST(req: Request) {
         if (!parsed.success) return new Response("Invalid request payload", { status: 422 })
         const { messageId, chatId, newText } = parsed.data
 
-        if (!(await hasCurrentChatAccess(db, chatId, userId))) return new Response("Forbidden", { status: 403 })
+        const isGroup=chatId.startsWith("group--")
+        const direct=isGroup?null:await getDirectChatAuthorization(db,chatId,userId)
+        if(isGroup?(!(await hasCurrentChatAccess(db,chatId,userId))):!direct)return new Response("Forbidden",{status:403})
+        const directKeys=direct?.keys||[]
+        const directArgs=direct?[direct.actor,direct.peer,direct.generation]:[]
 
-        const rawResult = await db.eval(atomicEdit, [`chat:${chatId}:messages`, conversationPolicyKey(chatId)], [messageId, userId, newText])
+        const rawResult = await db.eval(atomicEdit, [`chat:${chatId}:messages`, conversationPolicyKey(chatId), ...directKeys], [messageId, userId, newText, ...directArgs])
         const result = decodeResult(rawResult)
         if (result?.error) {
             if (result.error === "PLAINTEXT_POLICY_BLOCKED") return new Response(PLAINTEXT_POLICY_ERROR, { status: 409 })
@@ -64,6 +81,8 @@ export async function POST(req: Request) {
         }
 
         if (await db.exists(conversationPolicyKey(chatId))) return new Response(PLAINTEXT_POLICY_ERROR, { status: 409 })
+        if(direct&&!(await directChatAuthorizationCurrent(db,chatId,direct)))return new Response("Forbidden",{status:403})
+        if(await db.exists(conversationPolicyKey(chatId)))return new Response(PLAINTEXT_POLICY_ERROR,{status:409})
         await Promise.allSettled([
             pusherServer.trigger(
                 toPusherKey(`private-chat:${chatId}`),

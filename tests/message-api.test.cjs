@@ -880,3 +880,39 @@ test("history and search suppress response when reciprocal access changes during
     }finally{h.db.zrange=original;}
   }
 });
+
+
+test("direct mutations serialize authorization with both friendship indexes, generation and account availability",async()=>{
+  const generation=h.loadRoute("src/lib/e2ee/friendship-generation.ts").friendshipGenerationKey("owner","member");
+  const url="https://bucket.public.blob.vercel-storage.com/mutation-race.png";
+  const state=h.loadRoute("src/lib/legacy-media-state.ts").legacyMediaStateKey(url);
+  const base={chatId:DIRECT,messageId:"m1"};
+  const actions=[[edit,{...base,newText:"changed"}],[remove,base],[react,{...base,emoji:"👍"}],[read,{chatId:DIRECT}]];
+  for(const [route,payload] of actions){
+    for(const scenario of ["one-sided","sender-revoked","peer-revoked","rotated","suspended","allowed"]){
+      h.reset();seedDirectFriendship();h.seedKv(generation,"a".repeat(64));
+      const original={id:"m1",senderId:"owner",receiverId:"member",text:"original",timestamp:1000,mediaUrl:url,mediaType:"image"};
+      h.setDirectMessages([original]);
+      h.seedSet(state+":refs",["chat:"+DIRECT+":messages|m1"]);
+      h.seedHash("user:owner:unread",{[DIRECT]:2});
+      if(scenario==="one-sided")h.seedSet("user:member:friends",[]);
+      h.setScriptRaceHook(script=>{
+        if(!script.includes("chatplus-direct-mutation-access-v1"))return;
+        if(scenario==="sender-revoked")h.seedSet("user:owner:friends",[]);
+        if(scenario==="peer-revoked")h.seedSet("user:member:friends",[]);
+        if(scenario==="rotated")h.seedKv(generation,"b".repeat(64));
+        if(scenario==="suspended")h.setUser("member",{suspendedAt:123});
+      });
+      const response=await route.POST(h.request(payload));
+      assert.equal(response.status,scenario==="allowed"?200:403,scenario+" "+Object.keys(payload).join(","));
+      if(scenario!=="allowed"){
+        assert.deepEqual(h.getDirectMessages(),[original]);
+        assert.deepEqual(h.getHash("user:owner:unread"),{[DIRECT]:2});
+        assert.deepEqual(h.getSetMembers(state+":refs"),["chat:"+DIRECT+":messages|m1"]);
+        assert.equal(h.getZset("media:cleanup").length,0);
+        assert.equal(h.blobCalls.length,0);
+        assert.equal(h.pusherEvents.length,0);
+      }
+    }
+  }
+});
