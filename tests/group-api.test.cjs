@@ -684,3 +684,27 @@ test("group profile: restricted member and outsider cannot change photo", async 
   h.setSession("outsider");
   assert.equal((await read(await post(manage, { action: "update", image: "" }))).status, 403);
 });
+
+
+test("group retirement cannot bypass a reserved policy or MFA and archives history only on successful last leave",async()=>{
+  const {conversationPolicyKey}=h.loadRoute("src/lib/e2ee/conversation-policy.ts");
+  const policy=conversationPolicyKey("group--g1");
+  for(const scenario of ["mfa","reserved","race","allowed"]){
+    h.reset({group:{creatorId:"owner",memberIds:["owner"],adminIds:["owner"]}});
+    h.setMessages([{id:"m1",senderId:"owner",timestamp:1,text:"legacy"}]);
+    if(scenario==="mfa")h.setSession("owner","Owner",{mfaPending:true});
+    if(scenario==="reserved")h.seedKv(policy,"reserved");
+    if(scenario==="race")h.setScriptRaceHook(script=>{if(script.includes("local deleteGroup = ARGV[8]"))h.seedKv(policy,"reserved");});
+    const result=await read(await post(manage,{action:"leave"}));
+    assert.equal(result.status,scenario==="mfa"?401:scenario==="allowed"?200:409,scenario);
+    if(scenario==="allowed"){
+      assert.equal(h.getGroup(),undefined);
+      assert.equal(h.getMessages().length,0);
+      assert.equal(h.getZset("media:retired-group:g1:messages").length,1);
+      assert.deepEqual(await h.db.zrange("media:retired-groups",0,-1),["g1"]);
+    }else{
+      assert.ok(h.getGroup());assert.equal(h.getMessages().length,1);
+      assert.equal(h.pusherEvents.length,0);
+    }
+  }
+});

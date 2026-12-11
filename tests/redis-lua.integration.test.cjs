@@ -52,11 +52,11 @@ test("Redis Lua integration: group mutation checks CAS and atomically updates me
   await redis(["SADD", removedUserGroups, "g1"]);
   await redis(["SET", features, "{}"]);
 
-  const stale = await evalLua(script, [groupKey, memberSet, actorGroups, messages, features, removedUserGroups],
+  const stale = await evalLua(script, [groupKey, memberSet, actorGroups, messages, features, removedUserGroups,"groups","policy:group","archive:group","retired:groups","outbox:group"],
     [JSON.stringify({ old: true }), "remove", after, "owner", "g1", '["member"]', event, "false"]);
   assert.equal(stale, "0", "stale writers must not commit");
 
-  const committed = await evalLua(script, [groupKey, memberSet, actorGroups, messages, features, removedUserGroups],
+  const committed = await evalLua(script, [groupKey, memberSet, actorGroups, messages, features, removedUserGroups,"groups","policy:group","archive:group","retired:groups","outbox:group"],
     [before, "remove", after, "owner", "g1", '["member"]', event, "false"]);
   assert.equal(committed, "1");
   assert.equal(await redis(["GET", groupKey]), after);
@@ -82,13 +82,15 @@ test("Redis Lua integration: final-member deletion removes group, feature, messa
   await redis(["SET", features, '{"polls":[]}']);
   await redis(["ZADD", messages, "1", '{"id":"m1"}']);
 
-  const result = await evalLua(script, [groupKey, members, userGroups, messages, features, globalGroups],
-    ['{"id":"g-empty","memberIds":["owner"]}', "leave", "", "owner", "g-empty", '["owner"]', "", "true"]);
+  const result = await evalLua(script, [groupKey, members, userGroups, messages, features, globalGroups,"policy:group","archive:group","retired:groups","outbox:group"],
+    ['{"id":"g-empty","memberIds":["owner"]}', "leave", "", "owner", "g-empty", '["owner"]', "", "true","","","false","2000"]);
   assert.equal(result, "1");
   assert.equal(await redis(["EXISTS", groupKey]), "0");
   assert.equal(await redis(["EXISTS", members]), "0");
   assert.equal(await redis(["EXISTS", features]), "0");
   assert.equal(await redis(["EXISTS", messages]), "0");
+  assert.equal(await redis(["ZCARD","archive:group"]),"1");
+  assert.equal(await redis(["ZSCORE","retired:groups","g-empty"]),"2000");
   assert.equal(await redis(["SISMEMBER", userGroups, "g-empty"]), "0");
   assert.equal(await redis(["SISMEMBER", globalGroups, "g-empty"]), "0", "global SuperAdmin group index is cleaned up atomically");
 });
@@ -504,9 +506,9 @@ test("Redis Lua integration: deleting the last member unlinks its group from the
   await redis(["SADD", globalGroupsKey, "g1"]);
   await redis(["SET", communityKey, community]);
 
-  const result = await evalLua(script, [groupKey, membersKey, actorGroupsKey, messagesKey, featuresKey, actorGroupsKey, communityKey, globalGroupsKey], [
+  const result = await evalLua(script, [groupKey, membersKey, actorGroupsKey, messagesKey, featuresKey, actorGroupsKey, communityKey, globalGroupsKey,"policy:group","archive:group","retired:groups","outbox:group"], [
     group, "leave", "", "owner", "g1", JSON.stringify(["owner"]), "", "true",
-    community, updatedCommunity, "true",
+    community, updatedCommunity, "true","2000",
   ]);
   assert.equal(result, "1");
   assert.equal(await redis(["EXISTS", groupKey]), "0");

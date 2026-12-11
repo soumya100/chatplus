@@ -379,3 +379,32 @@ test("strict forwarding requires accessible matching live source and atomically 
     }
   }finally{if(old===undefined)delete process.env.LEGACY_MEDIA_OWNERSHIP_ENFORCED;else process.env.LEGACY_MEDIA_OWNERSHIP_ENFORCED=old;}
 });
+
+
+test("retired group cleanup releases only archived references and preserves shared attachments",async()=>{
+  h.reset({group:{creatorId:"owner",memberIds:["owner"],adminIds:["owner"]}});
+  h.seedSet("group:g1:members",["owner"]);
+  h.seedSet("user:owner:friends",["member"]);
+  const url="https://bucket.public.blob.vercel-storage.com/retired-shared.png";
+  const manage=h.loadRoute("src/app/api/group/[groupId]/manage/route.ts");
+  const {legacyMediaStateKey}=h.loadRoute("src/lib/legacy-media-state.ts");
+  const post=chatId=>send.POST(h.request({chatId,text:"",mediaUrl:url,mediaType:"image"}));
+  assert.equal((await post("group--g1")).status,200);
+  assert.equal((await post("owner--member")).status,200);
+  const refs=legacyMediaStateKey(url)+":refs";
+  assert.equal(h.getSetMembers(refs).length,2);
+  const result=await manage.POST(h.request({action:"leave"}),{params:Promise.resolve({groupId:"g1"})});
+  assert.equal(result.status,200);
+  assert.equal(h.getMessages().length,0);
+  assert.equal(h.getSetMembers(refs).length,2);
+  assert.deepEqual(h.blobCalls,[]);
+  const run=()=>cleanup.GET(new Request("http://localhost/api/maintenance/media-cleanup",{headers:{authorization:"Bearer test-cron-secret"}}));
+  const cleaned=await responseData(await run());
+  assert.equal(cleaned.status,200);
+  assert.equal(cleaned.data.retiredRows,1);
+  assert.equal(h.getSetMembers(refs).length,1);
+  assert.deepEqual(h.blobCalls,[]);
+  assert.deepEqual(await h.db.zrange("media:retired-groups",0,-1),[]);
+  assert.equal(h.getDirectMessages().length,1);
+  assert.notEqual((await post("group--g1")).status,200);
+});

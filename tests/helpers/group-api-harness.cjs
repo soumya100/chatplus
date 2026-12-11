@@ -509,6 +509,19 @@ if (script.includes("issue-password-reset-token-v1")) {
       if(zscore(keys[0],args[0])==null)zadd(keys[0],{score:Number(args[1]),member:args[0]});
       return 1;
     }
+    if(script.includes("chatplus-retired-group-row-v1")){
+      const [id,now,retry,raw,messageId,job]=args;
+      if(zscore(keys[0],id)==null)return 0;
+      if(readRaw(keys[2])!=null||readRaw(keys[3])!=null){zadd(keys[0],{score:Number(retry),member:id});return -1;}
+      if(raw){
+        if(zscore(keys[1],raw)==null)return 0;
+        if(job){srem(keys[6]+":refs",keys[4]+"|"+messageId);zadd(keys[5],{score:Number(now),member:job});}
+        zrem(keys[1],raw);
+      }
+      if(!zcard(keys[1])){zsets.delete(keys[1]);zrem(keys[0],id);}
+      else zadd(keys[0],{score:Number(retry),member:id});
+      return 1;
+    }
     if(script.includes("chatplus-legacy-cleanup-claim-v1")){
       const [job,now,scoped,retry]=args,score=zscore(keys[0],job);
       if(score==null||Number(score)>Number(now))return 0;
@@ -554,6 +567,10 @@ if (script.includes("issue-password-reset-token-v1")) {
         if(readRaw(keys.at(-4))!=null||!sismember(keys.at(-3),args[11])||zscore(keys.at(-5),args[10])==null)return [-4,""];
         const source=parse(args[10]);
         if(!source||source.isDeleted||source.senderId==="system"||source.id!==args[12]||source.mediaUrl!==args[7]||(source.expiresAt&&(typeof source.expiresAt!=="number"||source.expiresAt<=Number(args[0]))))return [-4,""];
+      }
+      if(args[13]==="member"||args[13]==="admin"){
+        if(readRaw(keys.at(-4-extra))==null||(args[13]==="member"&&!sismember(keys.at(-3-extra),args[14])))return [-6,""];
+        extra+=2;
       }
       if(args[8]==="1"){
         const state=readRaw(keys.at(-2));
@@ -780,10 +797,12 @@ if (script.includes("issue-password-reset-token-v1")) {
         for (const memberId of addedIds) sadd(`user:${memberId}:communities`, args[10]);
         return 1;
       }
+      if(readRaw(keys.at(-4))!=null)return -1;
       const deleteGroup = args[7] === "true";
       if (deleteGroup) {
+        if(zcard(keys.at(-3)))return -2;
         if (args[10] === "true") {
-          const communityKey = keys[keys.length - 2];
+          const communityKey = keys[keys.length - 6];
           const currentCommunity = readRaw(communityKey);
           if (!currentCommunity || currentCommunity !== args[8]) return 0;
           writeRaw(communityKey, args[9]);
@@ -791,7 +810,10 @@ if (script.includes("issue-password-reset-token-v1")) {
         groups.delete(groupId);
         srem("groups", groupId);
         features.delete(groupId);
-        zsets.delete(`chat:group--${groupId}:messages`);
+        const archiveRows=zsets.get(keys[3]);
+        if(archiveRows?.length){zsets.set(keys.at(-3),archiveRows);zadd(keys.at(-2),{score:Number(args[11]),member:groupId});}
+        zsets.delete(keys[3]);zsets.delete(keys.at(-1));
+        sets.delete(keys[1]);srem(keys[2],groupId);
         return 1;
       }
       groups.set(groupId, args[2]);

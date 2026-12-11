@@ -1,3 +1,4 @@
+import { conversationPolicyKey, PLAINTEXT_POLICY_ERROR } from "@/lib/e2ee/conversation-policy"
 import { authOptions } from "@/lib/auth"
 import { db } from "@/lib/db"
 import { resolveAdminIds } from "@/lib/group"
@@ -37,6 +38,7 @@ const schema = z.discriminatedUnion("action", [
 // transaction. All authorization decisions are repeated against the document
 // version being committed, preventing concurrent admin changes from being lost.
 const atomicGroupMutation = `
+if redis.call("EXISTS",KEYS[#KEYS-3])==1 then return -1 end
 local current = redis.call("GET", KEYS[1])
 if current ~= ARGV[1] then return 0 end
 
@@ -49,16 +51,20 @@ local systemMessage = ARGV[7]
 local deleteGroup = ARGV[8] == "true"
 
 if deleteGroup then
+  if redis.call("EXISTS",KEYS[#KEYS-2])==1 then return -2 end
   if ARGV[11] == "true" then
-    local currentCommunity = redis.call("GET", KEYS[#KEYS - 1])
+    local currentCommunity = redis.call("GET", KEYS[#KEYS - 5])
     if not currentCommunity or currentCommunity ~= ARGV[9] then return 0 end
-    redis.call("SET", KEYS[#KEYS - 1], ARGV[10])
+    redis.call("SET", KEYS[#KEYS - 5], ARGV[10])
   end
   redis.call("DEL", KEYS[1], KEYS[2], KEYS[5])
-  redis.call("ZREMRANGEBYRANK", KEYS[4], 0, -1)
-  redis.call("DEL", KEYS[4])
+  if redis.call("EXISTS",KEYS[4])==1 then
+    redis.call("RENAME",KEYS[4],KEYS[#KEYS-2])
+    redis.call("ZADD",KEYS[#KEYS-1],ARGV[12],groupId)
+  end
+  redis.call("DEL",KEYS[#KEYS])
   redis.call("SREM", KEYS[3], groupId)
-  redis.call("SREM", KEYS[#KEYS], groupId)
+  redis.call("SREM", KEYS[#KEYS-4], groupId)
   return 1
 end
 
@@ -84,7 +90,7 @@ export async function POST(req: Request, { params }: { params: Promise<{ groupId
         const session = await getServerSession(authOptions)
         const actorId = session?.user?.id
         const isSuperAdmin = Boolean(session?.user?.isSuperAdmin)
-        if (!actorId) return Response.json({ message: "Unauthorized" }, { status: 401 })
+        if (!actorId || session?.user?.mfaPending) return Response.json({ message: "Unauthorized" }, { status: 401 })
 
         let body: unknown
         try {
@@ -98,6 +104,8 @@ export async function POST(req: Request, { params }: { params: Promise<{ groupId
         }
 
         const action = parsed.data.action
+        if(!/^[A-Za-z0-9_-]{1,128}$/.test(groupId))return Response.json({message:"Invalid group ID"},{status:400})
+        const policyKey=conversationPolicyKey(`group--${groupId}`)
         const groupKey = `group:${groupId}`
         const membersKey = `group:${groupId}:members`
         const userGroupsKey = `user:${actorId}:groups`
@@ -115,6 +123,7 @@ export async function POST(req: Request, { params }: { params: Promise<{ groupId
             const isAdmin = adminIds.includes(actorId) || isSuperAdmin
             if (!isMember) return Response.json({ message: "You are not a member of this group" }, { status: 403 })
 
+            if(await db.exists(policyKey))return Response.json({message:PLAINTEXT_POLICY_ERROR},{status:409})
             let updatedGroup: Group = { ...group }
             let removedIds: string[] = []
             let deleteGroup = false
@@ -223,7 +232,7 @@ export async function POST(req: Request, { params }: { params: Promise<{ groupId
                 groupKey, membersKey, userGroupsKey, messagesKey, featuresKey,
                 ...removedIds.map(id => `user:${id}:groups`),
                 ...(updatedCommunity && group.communityId ? [`community:${group.communityId}`] : []),
-                "groups",
+                "groups",policyKey,`media:retired-group:${groupId}:messages`,"media:retired-groups",`chat:group--${groupId}:delivery:outbox`,
             ]
             const result = await db.eval(atomicGroupMutation,
                 redisKeys,
@@ -238,10 +247,12 @@ export async function POST(req: Request, { params }: { params: Promise<{ groupId
                     String(deleteGroup),
                     expectedCommunityRaw,
                     updatedCommunity ? JSON.stringify(updatedCommunity) : "",
-                    String(Boolean(updatedCommunity)),
+                    String(Boolean(updatedCommunity)),String(Date.now()),
                 ]
             )
 
+            if(Number(result)===-1)return Response.json({message:PLAINTEXT_POLICY_ERROR},{status:409})
+            if(Number(result)===-2)return Response.json({message:"Group retirement already pending"},{status:409})
             if (Number(result) !== 1) continue
 
             if (deleteGroup) {

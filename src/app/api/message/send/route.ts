@@ -59,6 +59,11 @@ elseif ARGV[10]=="forward" then
   local ok,source=pcall(cjson.decode,ARGV[11])
   if not ok or type(source)~="table" or source.isDeleted or source.senderId=="system" or source.id~=ARGV[13] or source.mediaUrl~=ARGV[8] or (source.expiresAt and (type(source.expiresAt)~="number" or source.expiresAt<=tonumber(ARGV[1]))) then return {-4,""} end
 end
+if ARGV[14]=="member" or ARGV[14]=="admin" then
+  if redis.call("EXISTS",KEYS[#KEYS-3-extra])~=1 then return {-6,""} end
+  if ARGV[14]=="member" and redis.call("SISMEMBER",KEYS[#KEYS-2-extra],ARGV[15])~=1 then return {-6,""} end
+  extra=extra+2
+end
 if ARGV[9]=="1" then
   local mediaState=redis.call("GET",KEYS[#KEYS-1])
   if mediaState and mediaState~="attached" then return {-3,""} end
@@ -121,7 +126,7 @@ async function authorizeLegacyMedia(senderId:string,chatId:string,message:Messag
     return {...base,mode:"reject"}
 }
 
-async function persistMessageOnce(options: { senderId: string; chatId: string; requestId: string; fingerprint: string; outboxRecord: string; message: Message; recipientIds: string[]; forwardedFrom?: ForwardSource }) {
+async function persistMessageOnce(options: { senderId: string; chatId: string; requestId: string; fingerprint: string; outboxRecord: string; message: Message; recipientIds: string[]; forwardedFrom?: ForwardSource; groupAdminOverride?: boolean }) {
     const { senderId, chatId, requestId, fingerprint, outboxRecord, message, recipientIds } = options
     const messageKey = `chat:${chatId}:messages`
     const idempotencyKey = `message:idempotency:${senderId}:${chatId}:${requestId}`
@@ -131,9 +136,11 @@ async function persistMessageOnce(options: { senderId: string; chatId: string; r
     const deliveryKey = `chat:${chatId}:delivery:outbox`
     const trackedMedia = isLegacyBlobUrl(message.mediaUrl)
     const authorization=await authorizeLegacyMedia(senderId,chatId,message,options.forwardedFrom)
-    const keys = [idempotencyKey, fingerprintKey, messageKey, "chat:expiring", deliveryKey, "media:orphans", ...recipientIds.map(memberId => `user:${memberId}:unread`), ...authorization.keys, legacyMediaStateKey(trackedMedia ? message.mediaUrl! : ""), conversationPolicyKey(chatId)]
-    const result = await db.eval(atomicPersistMessage, keys, [String(message.timestamp), serializedMessage, expiryRaw, String(message.expiresAt || ""), chatId, fingerprint, outboxRecord, message.mediaUrl || "", trackedMedia ? "1" : "0",authorization.mode,authorization.value,authorization.member,authorization.sourceId]) as [number | string, string]
-    return { created: Number(result[0]) === 1, conflict: Number(result[0]) === -1, blocked: Number(result[0]) === -2, mediaUnavailable: Number(result[0]) === -3, mediaForbidden: Number(result[0]) === -4, mediaPending: Number(result[0]) === -5, message: Number(result[0]) < -1 ? null : decodeRedisJson<Message>(result[1]) }
+    const groupId=chatId.startsWith("group--")?chatId.slice(7):null
+    const destinationKeys=groupId?[`group:${groupId}`,`group:${groupId}:members`]:[]
+    const keys = [idempotencyKey, fingerprintKey, messageKey, "chat:expiring", deliveryKey, "media:orphans", ...recipientIds.map(memberId => `user:${memberId}:unread`), ...destinationKeys, ...authorization.keys, legacyMediaStateKey(trackedMedia ? message.mediaUrl! : ""), conversationPolicyKey(chatId)]
+    const result = await db.eval(atomicPersistMessage, keys, [String(message.timestamp), serializedMessage, expiryRaw, String(message.expiresAt || ""), chatId, fingerprint, outboxRecord, message.mediaUrl || "", trackedMedia ? "1" : "0",authorization.mode,authorization.value,authorization.member,authorization.sourceId,groupId?(options.groupAdminOverride?"admin":"member"):"",senderId]) as [number | string, string]
+    return { created: Number(result[0]) === 1, conflict: Number(result[0]) === -1, blocked: Number(result[0]) === -2, mediaUnavailable: Number(result[0]) === -3, mediaForbidden: Number(result[0]) === -4, mediaPending: Number(result[0]) === -5, groupUnavailable: Number(result[0]) === -6, message: Number(result[0]) < -1 ? null : decodeRedisJson<Message>(result[1]) }
 }
 
 async function isValidReplyTarget(chatId: string, replyTo?: { id: string }) {
@@ -235,7 +242,8 @@ export async function POST(req: Request) {
             const deliveryKey = `chat:${chatId}:delivery:outbox`
             const deliveryRecord = JSON.stringify({ event: 'incoming-message', payload: pusherMessage })
             operation = 'persist group message atomically'
-            const persisted = await persistMessageOnce({ senderId: session.user.id, chatId, requestId, fingerprint, outboxRecord: deliveryRecord, message, recipientIds: recipientMembers, forwardedFrom:payload.forwardedFrom })
+            const persisted = await persistMessageOnce({ senderId: session.user.id, chatId, requestId, fingerprint, outboxRecord: deliveryRecord, message, recipientIds: recipientMembers, forwardedFrom:payload.forwardedFrom, groupAdminOverride:Boolean(session.user.isSuperAdmin) })
+            if (persisted.groupUnavailable) return new Response("Group is no longer available.", {status:409})
             if (persisted.blocked) return new Response(PLAINTEXT_POLICY_ERROR, { status: 409 })
             if (persisted.mediaUnavailable) return new Response("Attachment is no longer available. Upload it again.", { status: 409 })
             if (persisted.mediaForbidden) return new Response("Attachment is not authorized for this conversation.", { status: 403 })
@@ -246,6 +254,7 @@ export async function POST(req: Request) {
             // The outbox record was committed with the message. Remove it only
             // after Pusher confirms acceptance; reconnect history retries failures.
             operation = 'broadcast group message'
+            if(!(await db.exists(`group:${groupId}`))||await db.exists(conversationPolicyKey(chatId)))return new Response("Group is no longer available for plaintext messaging.",{status:409})
             const broadcastResult = await Promise.allSettled([
                 pusherServer.trigger(toPusherKey(`private-chat:${chatId}`), 'incoming-message', pusherMessage)
             ])

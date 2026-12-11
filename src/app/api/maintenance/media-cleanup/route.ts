@@ -4,6 +4,7 @@ import { isCommunityEncryptedBlobUrl } from "@/lib/community-attachment"
 import { isLegacyBlobUrl, legacyMediaStateKey, legacyChatIdFromMessageKey, LEGACY_MEDIA_INDEX_MARKER } from "@/lib/legacy-media-state"
 import { conversationPolicyKey } from "@/lib/e2ee/conversation-policy"
 import { processLegacyCleanupJob } from "@/lib/legacy-media-cleanup"
+import { processRetiredGroups } from "@/lib/retired-group-cleanup"
 
 export const runtime = "nodejs"
 export const dynamic = "force-dynamic"
@@ -43,6 +44,7 @@ export async function GET(request: Request) {
         return new Response("Unauthorized", { status: 401 })
     }
 
+    const retired=await processRetiredGroups()
     let deleted = 0
     let failed = 0
     let deferred = 0
@@ -111,5 +113,5 @@ export async function GET(request: Request) {
         }
     }
 
-    return Response.json({ deleted, failed, deferred, pendingCleanup: await db.zcard("media:cleanup"), pendingOrphans: await db.zcard("media:orphans") })
+    return Response.json({ deleted, failed, deferred, ...retired, pendingCleanup: await db.zcard("media:cleanup"), pendingOrphans: await db.zcard("media:orphans") })
 }
