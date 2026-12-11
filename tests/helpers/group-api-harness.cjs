@@ -571,9 +571,11 @@ if (script.includes("issue-password-reset-token-v1")) {
     }
     if (script.includes("chat-message-idempotency-v1")) {
       if (readRaw(keys.at(-1)) !== null && readRaw(keys.at(-1)) !== undefined) return [-2, ""];
+      const sourceExtra=args[9]==="forward"?(args[18]==="direct"?7:args[18]==="group"?5:-1):0;
+      if(sourceExtra<0)return [-4,""];
       let directExtra=0;
       if(args[13]==="direct"){
-        const offset=args[9]==="forward"?3:0,base=keys.length-7-offset;
+        const base=keys.length-7-sourceExtra;
         if(!sismember(keys[base],args[15])||!sismember(keys[base+1],args[14])||(readRaw(keys[base+2])||"")!==args[16])return [-7,""];
         const a=parse(readRaw(keys[base+3])),b=parse(readRaw(keys[base+4]));
         if(!a||!b||a.id!==args[14]||b.id!==args[15]||a.suspendedAt!=null||b.suspendedAt!=null)return [-7,""];
@@ -593,10 +595,19 @@ if (script.includes("issue-password-reset-token-v1")) {
         if(!owner)return [-5,""];
         if(owner!==args[10])return [-4,""];
       }else if(args[9]==="forward"){
-        extra=3;
-        if(readRaw(keys.at(-4))!=null||!sismember(keys.at(-3),args[11])||zscore(keys.at(-5),args[10])==null)return [-4,""];
+        extra=sourceExtra;
+        const base=keys.length-2-sourceExtra,actor=args[14],peer=args[11];
+        if(!actor||readRaw(keys[base+1])!=null)return [-4,""];
+        const active=(key,id)=>{const account=parse(readRaw(key));return account&&account.id===id&&account.suspendedAt==null;};
+        if(args[18]==="direct"){
+          if(actor===peer||!sismember(keys[base+2],peer)||!sismember(keys[base+3],actor)||(readRaw(keys[base+4])||"")!==args[19]||!active(keys[base+5],actor)||!active(keys[base+6],peer))return [-4,""];
+        }else if(!sismember(keys[base+2],actor)||readRaw(keys[base+3])==null||!active(keys[base+4],actor))return [-4,""];
+        if(zscore(keys[base],args[10])==null)return [-4,""];
         const source=parse(args[10]);
-        if(!source||source.isDeleted||source.senderId==="system"||source.id!==args[12]||source.mediaUrl!==args[7]||(source.expiresAt&&(typeof source.expiresAt!=="number"||source.expiresAt<=Number(args[0]))))return [-4,""];
+        if(!source||source.isDeleted||source.senderId==="system"||source.id!==args[12]||source.mediaUrl!==args[7]||(source.expiresAt!=null&&(typeof source.expiresAt!=="number"||source.expiresAt<=Date.now())))return [-4,""];
+        if(args[18]==="direct"){
+          if(!((source.senderId===actor&&source.receiverId===peer)||(source.senderId===peer&&source.receiverId===actor)))return [-4,""];
+        }else if(source.receiverId!==args[20])return [-4,""];
       }
       if(args[13]==="member"||args[13]==="admin"){
         if(readRaw(keys.at(-4-extra))==null||(args[13]==="member"&&!sismember(keys.at(-3-extra),args[14])))return [-6,""];
@@ -1022,7 +1033,7 @@ function setUser(userId, user) { users.set(userId, JSON.stringify({ id: userId, 
 function setSession(userId, name = "Test user", extra = {}) {
   session = userId ? { user: { id: userId, name, ...extra } } : null;
 }
-function setGroup(group, groupId = "g1") { groups.set(groupId, JSON.stringify(group)); }
+function setGroup(group, groupId = "g1") { if(group===null)groups.delete(groupId);else groups.set(groupId, JSON.stringify(group)); }
 function getGroup(groupId = "g1") { return parse(groups.get(groupId)); }
 function setFeatures(value, groupId = "g1") { features.set(groupId, JSON.stringify(value)); }
 function getFeatures(groupId = "g1") { return parse(features.get(groupId)); }

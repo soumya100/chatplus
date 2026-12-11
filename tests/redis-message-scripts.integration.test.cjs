@@ -313,11 +313,22 @@ test("Redis attachment ownership and source authorization serialize with persist
   assert.equal(await code(keys,[...args,"owner","binding-a"]),"1");
   const source="chat:source:messages",sourcePolicy="source:policy",membership="user:owner:friends";
   const raw=seedMessage("source",{mediaUrl:url});
-  const forwardKeys=["forward-id","forward-fp",...keys.slice(2,-2),source,sourcePolicy,membership,state,"policy"];
-  const forwardArgs=[...args.slice(0,1),seedMessage("forward",{mediaUrl:url}),...args.slice(2),"forward",raw,"member","source"];
+  const forwardKeys=["forward-id","forward-fp",...keys.slice(2,-2),source,sourcePolicy,membership,"user:member:friends","source:generation","user:owner","user:member",state,"policy"];
+  const forwardArgs=[...args.slice(0,1),seedMessage("forward",{mediaUrl:url}),...args.slice(2),"forward",raw,"member","source","","owner","","","commit","direct","a".repeat(64),"owner--member"];
+  await redis(["SET","user:owner",'{"id":"owner"}']);
+  await redis(["SET","user:member",'{"id":"member"}']);
+  await redis(["SET","source:generation","a".repeat(64)]);
   await redis(["ZADD",source,"1000",raw]);
   assert.equal(await code(forwardKeys,forwardArgs),"-4");
   await redis(["SADD",membership,"member"]);
+  assert.equal(await code(forwardKeys,forwardArgs),"-4");
+  await redis(["SADD","user:member:friends","owner"]);
+  await redis(["SET","source:generation","b".repeat(64)]);
+  assert.equal(await code(forwardKeys,forwardArgs),"-4");
+  await redis(["SET","source:generation","a".repeat(64)]);
+  await redis(["SET","user:member",'{"id":"member","suspendedAt":123}']);
+  assert.equal(await code(forwardKeys,forwardArgs),"-4");
+  await redis(["SET","user:member",'{"id":"member"}']);
   await redis(["SET",sourcePolicy,"reserved"]);
   assert.equal(await code(forwardKeys,forwardArgs),"-4");
   await redis(["DEL",sourcePolicy]);
@@ -407,4 +418,30 @@ test("Redis direct edit/delete/react/read authorize before any message or unread
     if(isRead){assert.equal(allowed,1);assert.equal(await redis(["HEXISTS","unread","owner--member"]),"0");}
     else {assert.ok(allowed.message);assert.equal(allowed.error,undefined);assert.equal(await redis(["ZCARD",CHAT]),"1");}
   }
+});
+
+
+test("Redis forwarding with direct destination validates group source before writing and excludes authorization keys from unread counters",{skip:!enabled},async()=>{
+  await redis(["FLUSHDB"]);
+  const send=lua("src/app/api/message/send/route.ts","atomicPersistMessage");
+  const url="https://bucket.public.blob.vercel-storage.com/group-source.png";
+  const source="chat:group--g1:messages",group="group:g1",membership="group:g1:members",state="media:state:fixture";
+  const raw=seedMessage("source",{receiverId:"group--g1",mediaUrl:url});
+  const keys=["id","fp",CHAT,"expiry","outbox","orphans","unread","friends:owner","friends:member","destination:generation","user:owner","user:member",source,"source:policy",membership,group,"user:owner",state,"policy"];
+  const args=["1000",seedMessage("forward",{mediaUrl:url}),"","","owner--member","fp","{}",url,"1","forward",raw,"owner","source","direct","owner","member","","commit","group","","group--g1"];
+  const call=async()=>(await evalLua(send,keys,args)).split("\n")[0];
+  await redis(["SET","user:owner",'{"id":"owner"}']);await redis(["SET","user:member",'{"id":"member"}']);
+  await redis(["SADD","friends:owner","member"]);await redis(["SADD","friends:member","owner"]);
+  await redis(["SADD",membership,"owner"]);await redis(["ZADD",source,"1000",raw]);
+  assert.equal(await call(),"-4");
+  await redis(["SET",group,'{"id":"g1"}']);await redis(["SREM",membership,"owner"]);
+  assert.equal(await call(),"-4");
+  await redis(["SADD",membership,"owner"]);await redis(["SET","source:policy","reserved"]);
+  assert.equal(await call(),"-4");
+  assert.equal(await redis(["ZCARD",CHAT]),"0");assert.equal(await redis(["EXISTS","id"]),"0");
+  await redis(["DEL","source:policy"]);
+  assert.equal(await call(),"1");
+  assert.equal(await redis(["HGET","unread","owner--member"]),"1");
+  assert.equal(await redis(["SCARD",state+":refs"]),"1");
+  assert.equal(await redis(["SISMEMBER",membership,"owner"]),"1");
 });

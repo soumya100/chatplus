@@ -366,16 +366,21 @@ test("strict forwarding requires accessible matching live source and atomically 
     const {conversationPolicyKey}=h.loadRoute("src/lib/e2ee/conversation-policy.ts");
     const source={id:"source",senderId:"member",receiverId:"owner",text:"fixture",timestamp:1000,mediaUrl:url,mediaType:"image"};
     const payload={chatId:"owner--other",text:"fixture",mediaUrl:url,mediaType:"image",forwardedFrom:{chatId:"owner--member",messageId:"source"}};
-    for(const scenario of ["no-access","wrong-url","deleted","expired","reserved","membership-race","policy-race","row-race","allowed"]){
+    const generation=h.loadRoute("src/lib/e2ee/friendship-generation.ts").friendshipGenerationKey("owner","member");
+    for(const scenario of ["no-access","wrong-url","deleted","expired","reserved","membership-race","reciprocal-race","generation-race","suspension-race","policy-race","row-race","wrong-audience","allowed"]){
       h.reset();
       h.seedSet("user:owner:friends",scenario==="no-access"?["other"]:["member","other"]);
       h.seedSet("user:other:friends",["owner"]);
       h.seedSet("user:member:friends",["owner"]);
-      h.setDirectMessages([{...source,...(scenario==="wrong-url"?{mediaUrl:url+"x"}:scenario==="deleted"?{isDeleted:true}:scenario==="expired"?{expiresAt:1}:{})}]);
+      h.seedKv(generation,"a".repeat(64));
+      h.setDirectMessages([{...source,...(scenario==="wrong-url"?{mediaUrl:url+"x"}:scenario==="deleted"?{isDeleted:true}:scenario==="expired"?{expiresAt:1}:scenario==="wrong-audience"?{receiverId:"other"}:{})}]);
       if(scenario==="reserved")h.seedKv(conversationPolicyKey("owner--member"),"reserved");
       h.setScriptRaceHook(script=>{
         if(!script.includes("chat-message-idempotency-v1"))return;
         if(scenario==="membership-race")h.seedSet("user:owner:friends",["other"]);
+        if(scenario==="reciprocal-race")h.seedSet("user:member:friends",[]);
+        if(scenario==="generation-race")h.seedKv(generation,"b".repeat(64));
+        if(scenario==="suspension-race")h.setUser("member",{suspendedAt:123});
         if(scenario==="policy-race")h.seedKv(conversationPolicyKey("owner--member"),"reserved");
         if(scenario==="row-race")h.setDirectMessages([{...source,isDeleted:true}]);
       });
@@ -415,4 +420,32 @@ test("retired group cleanup releases only archived references and preserves shar
   assert.deepEqual(await h.db.zrange("media:retired-groups",0,-1),[]);
   assert.equal(h.getDirectMessages().length,1);
   assert.notEqual((await post("group--g1")).status,200);
+});
+
+
+test("strict group-source forwarding rejects retired groups, membership races and mismatched audiences",async()=>{
+  const old=process.env.LEGACY_MEDIA_OWNERSHIP_ENFORCED;
+  process.env.LEGACY_MEDIA_OWNERSHIP_ENFORCED="true";
+  try{
+    const url="https://bucket.public.blob.vercel-storage.com/group-source.png";
+    const payload={chatId:"owner--member",text:"forwarded",mediaUrl:url,mediaType:"image",forwardedFrom:{chatId:"group--g1",messageId:"source"}};
+    for(const scenario of ["missing","membership-race","group-race","wrong-audience","allowed"]){
+      h.reset(scenario==="missing"?{group:null}:{});
+      h.seedSet("group:g1:members",["owner","member"]);
+      h.seedSet("user:owner:friends",["member"]);h.seedSet("user:member:friends",["owner"]);
+      h.setMessages([{id:"source",senderId:"member",receiverId:scenario==="wrong-audience"?"group--g2":"group--g1",text:"fixture",timestamp:1000,mediaUrl:url}]);
+      h.setScriptRaceHook(script=>{
+        if(!script.includes("chat-message-idempotency-v1"))return;
+        if(scenario==="membership-race")h.seedSet("group:g1:members",["member"]);
+        if(scenario==="group-race")h.setGroup(null);
+      });
+      const response=await send.POST(h.request(payload));
+      assert.equal(response.status,scenario==="allowed"?200:403,scenario);
+      assert.equal(h.getDirectMessages().length,scenario==="allowed"?1:0);
+      if(scenario!=="allowed"){
+        assert.equal(h.pusherEvents.length,0);
+        assert.deepEqual(h.getHash("user:member:unread"),{});
+      }
+    }
+  }finally{if(old===undefined)delete process.env.LEGACY_MEDIA_OWNERSHIP_ENFORCED;else process.env.LEGACY_MEDIA_OWNERSHIP_ENFORCED=old;}
 });

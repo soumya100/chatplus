@@ -41,16 +41,21 @@ const atomicPersistMessage = `
 -- chat-message-idempotency-v1
 -- Last key is the durable encryption policy; penultimate key is media state.
 if redis.call("EXISTS", KEYS[#KEYS]) == 1 then return {-2, ""} end
+local sourceExtra=0
+if ARGV[10]=="forward" then
+  if ARGV[19]=="direct" then sourceExtra=7
+  elseif ARGV[19]=="group" then sourceExtra=5
+  else return {-4,""} end
+end
 local directExtra=0
 if ARGV[14]=="direct" then
-  local offset=ARGV[10]=="forward" and 3 or 0
-  local base=#KEYS-6-offset
+  local base=#KEYS-6-sourceExtra
   if redis.call("SISMEMBER",KEYS[base],ARGV[16])~=1 or redis.call("SISMEMBER",KEYS[base+1],ARGV[15])~=1 then return {-7,""} end
   local generation=redis.call("GET",KEYS[base+2])
   if (generation or "")~=ARGV[17] then return {-7,""} end
   local okA,a=pcall(cjson.decode,redis.call("GET",KEYS[base+3]) or "")
   local okB,b=pcall(cjson.decode,redis.call("GET",KEYS[base+4]) or "")
-  if not okA or not okB or type(a)~="table" or type(b)~="table" or a.id~=ARGV[15] or b.id~=ARGV[16] or (a.suspendedAt and a.suspendedAt~=cjson.null) or (b.suspendedAt and b.suspendedAt~=cjson.null) then return {-7,""} end
+  if not okA or not okB or type(a)~="table" or type(b)~="table" or a.id~=ARGV[15] or b.id~=ARGV[16] or (a.suspendedAt~=nil and a.suspendedAt~=cjson.null) or (b.suspendedAt~=nil and b.suspendedAt~=cjson.null) then return {-7,""} end
   directExtra=5
 end
 local existing = redis.call("GET", KEYS[1])
@@ -67,11 +72,31 @@ if ARGV[10]=="owner" then
   if not owner then return {-5,""} end
   if owner~=ARGV[11] then return {-4,""} end
 elseif ARGV[10]=="forward" then
-  extra=3
-  if redis.call("EXISTS",KEYS[#KEYS-3])==1 or redis.call("SISMEMBER",KEYS[#KEYS-2],ARGV[12])~=1 then return {-4,""} end
-  if not redis.call("ZSCORE",KEYS[#KEYS-4],ARGV[11]) then return {-4,""} end
+  extra=sourceExtra
+  local base=#KEYS-1-sourceExtra
+  local actor=ARGV[15]
+  if not actor or actor=="" or redis.call("EXISTS",KEYS[base+1])==1 then return {-4,""} end
+  if ARGV[19]=="direct" then
+    local peer=ARGV[12]
+    if actor==peer or redis.call("SISMEMBER",KEYS[base+2],peer)~=1 or redis.call("SISMEMBER",KEYS[base+3],actor)~=1 then return {-4,""} end
+    if (redis.call("GET",KEYS[base+4]) or "")~=ARGV[20] then return {-4,""} end
+    local okA,a=pcall(cjson.decode,redis.call("GET",KEYS[base+5]) or "")
+    local okB,b=pcall(cjson.decode,redis.call("GET",KEYS[base+6]) or "")
+    if not okA or not okB or type(a)~="table" or type(b)~="table" or a.id~=actor or b.id~=peer or (a.suspendedAt~=nil and a.suspendedAt~=cjson.null) or (b.suspendedAt~=nil and b.suspendedAt~=cjson.null) then return {-4,""} end
+  else
+    if redis.call("SISMEMBER",KEYS[base+2],actor)~=1 or redis.call("EXISTS",KEYS[base+3])~=1 then return {-4,""} end
+    local okA,a=pcall(cjson.decode,redis.call("GET",KEYS[base+4]) or "")
+    if not okA or type(a)~="table" or a.id~=actor or (a.suspendedAt~=nil and a.suspendedAt~=cjson.null) then return {-4,""} end
+  end
+  if not redis.call("ZSCORE",KEYS[base],ARGV[11]) then return {-4,""} end
   local ok,source=pcall(cjson.decode,ARGV[11])
-  if not ok or type(source)~="table" or source.isDeleted or source.senderId=="system" or source.id~=ARGV[13] or source.mediaUrl~=ARGV[8] or (source.expiresAt and (type(source.expiresAt)~="number" or source.expiresAt<=tonumber(ARGV[1]))) then return {-4,""} end
+  local clock=redis.call("TIME")
+  local now=tonumber(clock[1])*1000+math.floor(tonumber(clock[2])/1000)
+  if not ok or type(source)~="table" or source.isDeleted or source.senderId=="system" or source.id~=ARGV[13] or source.mediaUrl~=ARGV[8] or (source.expiresAt~=nil and source.expiresAt~=cjson.null and (type(source.expiresAt)~="number" or source.expiresAt<=now)) then return {-4,""} end
+  if ARGV[19]=="direct" then
+    local peer=ARGV[12]
+    if not ((source.senderId==actor and source.receiverId==peer) or (source.senderId==peer and source.receiverId==actor)) then return {-4,""} end
+  elseif source.receiverId~=ARGV[21] then return {-4,""} end
 end
 if ARGV[14]=="member" or ARGV[14]=="admin" then
   if redis.call("EXISTS",KEYS[#KEYS-3-extra])~=1 then return {-6,""} end
@@ -102,30 +127,36 @@ function decodeRedisJson<T>(value: unknown): T {
 }
 
 type ForwardSource={chatId:string;messageId:string}
-type MediaAuthorization={mode:"off"|"reject"|"owner"|"forward";keys:string[];value:string;member:string;sourceId:string}
+type MediaAuthorization={mode:"off"|"reject"|"owner"|"forward";keys:string[];value:string;member:string;sourceId:string;sourceKind:""|"direct"|"group";sourceGeneration:string;sourceChatId:string}
 
 async function authorizeLegacyMedia(senderId:string,chatId:string,message:Message,forwardedFrom?:ForwardSource):Promise<MediaAuthorization>{
-    const base={keys:[],value:"",member:"",sourceId:""}
+    const base={keys:[],value:"",member:"",sourceId:"",sourceKind:"" as const,sourceGeneration:"",sourceChatId:""}
     if(process.env.LEGACY_MEDIA_OWNERSHIP_ENFORCED!=="true"||!message.mediaUrl)return {...base,mode:"off"}
     // Strict mode accepts only managed legacy Blob attachments. Arbitrary
     // external URLs and encrypted namespaces cannot bypass the ownership gate.
     if(!isLegacyBlobUrl(message.mediaUrl))return {...base,mode:"reject"}
     if(!forwardedFrom)return {...base,mode:"owner",value:legacyMediaOwnerBinding(senderId,conversationPolicyKey(chatId))}
     if(!legacyUploadScopeSchema.safeParse({version:1,chatId:forwardedFrom.chatId}).success)return {...base,mode:"reject"}
-    let membershipKey:string,member:string
-    if(forwardedFrom.chatId.startsWith("group--")){
-        membershipKey="group:"+forwardedFrom.chatId.slice(7)+":members"
+    const sourceChatId=forwardedFrom.chatId
+    const policy=conversationPolicyKey(sourceChatId)
+    if(await db.exists(policy))return {...base,mode:"reject"}
+    const sourceKey="chat:"+sourceChatId+":messages"
+    let keys:string[],member:string,sourceKind:"direct"|"group",sourceGeneration=""
+    if(sourceChatId.startsWith("group--")){
+        const groupKey="group:"+sourceChatId.slice(7)
+        const membershipKey=groupKey+":members"
+        if(!(await db.exists(groupKey))||Number(await db.sismember(membershipKey,senderId))!==1)return {...base,mode:"reject"}
+        keys=[sourceKey,policy,membershipKey,groupKey,"user:"+senderId]
         member=senderId
+        sourceKind="group"
     }else{
-        const ids=forwardedFrom.chatId.split("--")
-        if(!ids.includes(senderId))return {...base,mode:"reject"}
-        if(!(await getDirectChatAuthorization(db,forwardedFrom.chatId,senderId)))return {...base,mode:"reject"}
-        membershipKey="user:"+senderId+":friends"
-        member=ids.find(id=>id!==senderId)!
+        const direct=await getDirectChatAuthorization(db,sourceChatId,senderId)
+        if(!direct)return {...base,mode:"reject"}
+        keys=[sourceKey,policy,...direct.keys]
+        member=direct.peer
+        sourceKind="direct"
+        sourceGeneration=direct.generation
     }
-    const policy=conversationPolicyKey(forwardedFrom.chatId)
-    if(await db.exists(policy)||Number(await db.sismember(membershipKey,member))!==1)return {...base,mode:"reject"}
-    const sourceKey="chat:"+forwardedFrom.chatId+":messages"
     // The exact row is checked again in the persistence script together with
     // current membership and source policy, before adding the new reference.
     const rows=await db.zrange(sourceKey,0,-1) as unknown[]
@@ -134,7 +165,7 @@ async function authorizeLegacyMedia(senderId:string,chatId:string,message:Messag
             const raw=typeof row==="string"?row:JSON.stringify(row)
             const source=JSON.parse(raw) as Message
             if(source.id===forwardedFrom.messageId&&!source.isDeleted&&source.senderId!=="system"&&source.mediaUrl===message.mediaUrl&&(!source.expiresAt||source.expiresAt>message.timestamp)){
-                return {mode:"forward",keys:[sourceKey,policy,membershipKey],value:raw,member,sourceId:source.id}
+                return {mode:"forward",keys,value:raw,member,sourceId:source.id,sourceKind,sourceGeneration,sourceChatId}
             }
         }catch{continue}
     }
@@ -154,7 +185,7 @@ async function persistMessageOnce(options: { senderId: string; chatId: string; r
     const groupId=chatId.startsWith("group--")?chatId.slice(7):null
     const destinationKeys=groupId?[`group:${groupId}`,`group:${groupId}:members`]:(options.direct?.keys||[])
     const keys = [idempotencyKey, fingerprintKey, messageKey, "chat:expiring", deliveryKey, "media:orphans", ...recipientIds.map(memberId => `user:${memberId}:unread`), ...destinationKeys, ...authorization.keys, legacyMediaStateKey(trackedMedia ? message.mediaUrl! : ""), conversationPolicyKey(chatId)]
-    const result = await db.eval(atomicPersistMessage, keys, [String(message.timestamp), serializedMessage, expiryRaw, String(message.expiresAt || ""), chatId, fingerprint, outboxRecord, message.mediaUrl || "", trackedMedia ? "1" : "0",authorization.mode,authorization.value,authorization.member,authorization.sourceId,groupId?(options.groupAdminOverride?"admin":"member"):options.direct?"direct":"",senderId,options.direct?.peer||"",options.direct?.generation||"","commit"]) as [number | string, string]
+    const result = await db.eval(atomicPersistMessage, keys, [String(message.timestamp), serializedMessage, expiryRaw, String(message.expiresAt || ""), chatId, fingerprint, outboxRecord, message.mediaUrl || "", trackedMedia ? "1" : "0",authorization.mode,authorization.value,authorization.member,authorization.sourceId,groupId?(options.groupAdminOverride?"admin":"member"):options.direct?"direct":"",senderId,options.direct?.peer||"",options.direct?.generation||"","commit",authorization.sourceKind,authorization.sourceGeneration,authorization.sourceChatId]) as [number | string, string]
     return { created: Number(result[0]) === 1, conflict: Number(result[0]) === -1, blocked: Number(result[0]) === -2, mediaUnavailable: Number(result[0]) === -3, mediaForbidden: Number(result[0]) === -4, mediaPending: Number(result[0]) === -5, groupUnavailable: Number(result[0]) === -6, directUnavailable: Number(result[0]) === -7, message: Number(result[0]) < -1 ? null : decodeRedisJson<Message>(result[1]) }
 }
 
