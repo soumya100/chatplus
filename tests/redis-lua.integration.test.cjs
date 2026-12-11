@@ -52,11 +52,11 @@ test("Redis Lua integration: group mutation checks CAS and atomically updates me
   await redis(["SADD", removedUserGroups, "g1"]);
   await redis(["SET", features, "{}"]);
 
-  const stale = await evalLua(script, [groupKey, memberSet, actorGroups, messages, features, removedUserGroups,"groups","policy:group","archive:group","retired:groups","outbox:group"],
+  const stale = await evalLua(script, [groupKey, memberSet, actorGroups, messages, features, removedUserGroups,"groups","policy:group","archive:group","retired:groups","outbox:group","retired:identity"],
     [JSON.stringify({ old: true }), "remove", after, "owner", "g1", '["member"]', event, "false"]);
   assert.equal(stale, "0", "stale writers must not commit");
 
-  const committed = await evalLua(script, [groupKey, memberSet, actorGroups, messages, features, removedUserGroups,"groups","policy:group","archive:group","retired:groups","outbox:group"],
+  const committed = await evalLua(script, [groupKey, memberSet, actorGroups, messages, features, removedUserGroups,"groups","policy:group","archive:group","retired:groups","outbox:group","retired:identity"],
     [before, "remove", after, "owner", "g1", '["member"]', event, "false"]);
   assert.equal(committed, "1");
   assert.equal(await redis(["GET", groupKey]), after);
@@ -82,7 +82,7 @@ test("Redis Lua integration: final-member deletion removes group, feature, messa
   await redis(["SET", features, '{"polls":[]}']);
   await redis(["ZADD", messages, "1", '{"id":"m1"}']);
 
-  const result = await evalLua(script, [groupKey, members, userGroups, messages, features, globalGroups,"policy:group","archive:group","retired:groups","outbox:group"],
+  const result = await evalLua(script, [groupKey, members, userGroups, messages, features, globalGroups,"policy:group","archive:group","retired:groups","outbox:group","retired:identity"],
     ['{"id":"g-empty","memberIds":["owner"]}', "leave", "", "owner", "g-empty", '["owner"]', "", "true","","","false","2000"]);
   assert.equal(result, "1");
   assert.equal(await redis(["EXISTS", groupKey]), "0");
@@ -91,6 +91,8 @@ test("Redis Lua integration: final-member deletion removes group, feature, messa
   assert.equal(await redis(["EXISTS", messages]), "0");
   assert.equal(await redis(["ZCARD","archive:group"]),"1");
   assert.equal(await redis(["ZSCORE","retired:groups","g-empty"]),"2000");
+  assert.equal(await redis(["GET","retired:identity"]),"retired-v1");
+  assert.equal(await redis(["TTL","retired:identity"]),"-1");
   assert.equal(await redis(["SISMEMBER", userGroups, "g-empty"]), "0");
   assert.equal(await redis(["SISMEMBER", globalGroups, "g-empty"]), "0", "global SuperAdmin group index is cleaned up atomically");
 });
@@ -482,7 +484,7 @@ test("Redis Lua integration: community group creation atomically updates communi
   const group = JSON.stringify({ id: "g1", communityId: "c1", creatorId: "owner", memberIds: ["owner", "member"] });
   await redis(["SET", communityKey, beforeCommunity]);
 
-  const result = await evalLua(script, [communityKey, groupKey, "groups", memberSet, ownerGroupIndex, memberGroupIndex, ownerCommunityIndex,"policy:g1"], [
+  const result = await evalLua(script, [communityKey, groupKey, "groups", memberSet, ownerGroupIndex, memberGroupIndex, ownerCommunityIndex,"retired:g1","history:g1","outbox:g1","archive:g1","features:g1","policy:g1"], [
     beforeCommunity, afterCommunity, group, JSON.stringify(["owner", "member"]), "g1", "c1","1",
   ]);
   assert.equal(result, "1");
@@ -494,7 +496,7 @@ test("Redis Lua integration: community group creation atomically updates communi
   assert.equal(await redis(["SISMEMBER", memberGroupIndex, "g1"]), "1");
   assert.equal(await redis(["SISMEMBER", ownerCommunityIndex, "c1"]), "1");
 
-  const stale = await evalLua(script, [communityKey, "group:g2", "groups", "group:g2:members", "user:owner:groups", ownerCommunityIndex,"policy:g1","policy:g2"], [
+  const stale = await evalLua(script, [communityKey, "group:g2", "groups", "group:g2:members", "user:owner:groups", ownerCommunityIndex,"retired:g2","history:g2","outbox:g2","archive:g2","features:g2","policy:g1","policy:g2"], [
     JSON.stringify({ id: "stale" }), afterCommunity, JSON.stringify({ id: "g2" }), JSON.stringify(["owner"]), "g2", "c1","2",
   ]);
   assert.equal(stale, "0", "a stale community revision must not create a detached group");
@@ -521,7 +523,7 @@ test("Redis Lua integration: deleting the last member unlinks its group from the
   await redis(["SADD", globalGroupsKey, "g1"]);
   await redis(["SET", communityKey, community]);
 
-  const result = await evalLua(script, [groupKey, membersKey, actorGroupsKey, messagesKey, featuresKey, actorGroupsKey, communityKey, globalGroupsKey,"policy:group","archive:group","retired:groups","outbox:group"], [
+  const result = await evalLua(script, [groupKey, membersKey, actorGroupsKey, messagesKey, featuresKey, actorGroupsKey, communityKey, globalGroupsKey,"policy:group","archive:group","retired:groups","outbox:group","retired:identity"], [
     group, "leave", "", "owner", "g1", JSON.stringify(["owner"]), "", "true",
     community, updatedCommunity, "true","2000",
   ]);
@@ -1267,8 +1269,29 @@ test("Redis community mutation and creation reject a reserved linked group befor
   assert.equal(await redis(["GET",c]),before);assert.equal(await redis(["GET",g]),group);
   assert.equal(await evalLua(create,["community:c2","communities",g,"user:owner:communities",policy],['{"id":"c2"}',JSON.stringify([group]),JSON.stringify([group]),'["owner"]']),"-1");
   assert.equal(await redis(["EXISTS","community:c2"]),"0");
-  assert.equal(await evalLua(groupCreate,[c,"group:g2","groups","group:g2:members","user:owner:groups","user:owner:communities",policy,"policy:g2"],[before,before,'{"id":"g2"}','["owner"]',"g2","c1","2"]),"-1");
+  assert.equal(await evalLua(groupCreate,[c,"group:g2","groups","group:g2:members","user:owner:groups","user:owner:communities","retired:g2","history:g2","outbox:g2","archive:g2","features:g2",policy,"policy:g2"],[before,before,'{"id":"g2"}','["owner"]',"g2","c1","2"]),"-1");
   assert.equal(await redis(["EXISTS","group:g2"]),"0");
   assert.equal(await redis(["GET",c]),before);
   assert.equal(await redis(["SCARD","communities"]),"0");
+});
+
+test("Redis standalone creation rejects retired identities and corrupt indexes before writing",{skip:!enabled},async()=>{
+  await redis(["FLUSHDB"]);
+  const script=lua("src/app/api/group/create/route.ts","atomicCreateGroup");
+  const keys=["group:g1","group:g1:members","groups","policy:g1","retired:g1","history:g1","outbox:g1","archive:g1","features:g1","user:owner:groups","user:member:groups"];
+  const raw=JSON.stringify({id:"g1",membershipGeneration:1,memberIds:["owner","member"]});
+  const args=[raw,'["owner","member"]',"g1"];
+  await redis(["SET",keys[4],"retired-v1"]);
+  assert.equal(await evalLua(script,keys,args),"0");
+  assert.equal(await redis(["EXISTS",keys[0]]),"0");
+  await redis(["DEL",keys[4]]);
+  await redis(["SET",keys[10],"wrong-type"]);
+  assert.equal(await evalLua(script,keys,args),"0");
+  assert.equal(await redis(["EXISTS",keys[0]]),"0");
+  assert.equal(await redis(["SCARD",keys[2]]),"0");
+  await redis(["DEL",keys[10]]);
+  assert.equal(await evalLua(script,keys,args),"1");
+  assert.equal(await redis(["GET",keys[0]]),raw);
+  assert.equal(await redis(["SCARD",keys[1]]),"2");
+  assert.equal(await evalLua(script,keys,args),"0");
 });

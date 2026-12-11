@@ -39,7 +39,7 @@ const schema = z.discriminatedUnion("action", [
 // transaction. All authorization decisions are repeated against the document
 // version being committed, preventing concurrent admin changes from being lost.
 const atomicGroupMutation = `
-if redis.call("EXISTS",KEYS[#KEYS-3])==1 then return -1 end
+if redis.call("EXISTS",KEYS[#KEYS-4])==1 then return -1 end
 local current = redis.call("GET", KEYS[1])
 if current ~= ARGV[1] then return 0 end
 
@@ -52,20 +52,27 @@ local systemMessage = ARGV[7]
 local deleteGroup = ARGV[8] == "true"
 
 if deleteGroup then
-  if redis.call("EXISTS",KEYS[#KEYS-2])==1 then return -2 end
-  if ARGV[11] == "true" then
-    local currentCommunity = redis.call("GET", KEYS[#KEYS - 5])
-    if not currentCommunity or currentCommunity ~= ARGV[9] then return 0 end
-    redis.call("SET", KEYS[#KEYS - 5], ARGV[10])
+  if redis.call("EXISTS",KEYS[#KEYS])==1 then return -2 end
+  local function validType(key,expected)
+    local kind=redis.call("TYPE",key).ok
+    return kind=="none" or kind==expected
   end
+  if not validType(KEYS[4],"zset") or not validType(KEYS[#KEYS-2],"zset") or not validType(KEYS[3],"set") or not validType(KEYS[#KEYS-5],"set") then return -2 end
+  if redis.call("EXISTS",KEYS[#KEYS-3])==1 then return -2 end
+  if ARGV[11] == "true" then
+    local currentCommunity = redis.call("GET", KEYS[#KEYS-6])
+    if not currentCommunity or currentCommunity ~= ARGV[9] then return 0 end
+    redis.call("SET", KEYS[#KEYS-6], ARGV[10])
+  end
+  redis.call("SET",KEYS[#KEYS],"retired-v1")
   redis.call("DEL", KEYS[1], KEYS[2], KEYS[5])
   if redis.call("EXISTS",KEYS[4])==1 then
-    redis.call("RENAME",KEYS[4],KEYS[#KEYS-2])
-    redis.call("ZADD",KEYS[#KEYS-1],ARGV[12],groupId)
+    redis.call("RENAME",KEYS[4],KEYS[#KEYS-3])
+    redis.call("ZADD",KEYS[#KEYS-2],ARGV[12],groupId)
   end
-  redis.call("DEL",KEYS[#KEYS])
+  redis.call("DEL",KEYS[#KEYS-1])
   redis.call("SREM", KEYS[3], groupId)
-  redis.call("SREM", KEYS[#KEYS-4], groupId)
+  redis.call("SREM", KEYS[#KEYS-5], groupId)
   return 1
 end
 
@@ -238,7 +245,7 @@ export async function POST(req: Request, { params }: { params: Promise<{ groupId
                 groupKey, membersKey, userGroupsKey, messagesKey, featuresKey,
                 ...removedIds.map(id => `user:${id}:groups`),
                 ...(updatedCommunity && group.communityId ? [`community:${group.communityId}`] : []),
-                "groups",policyKey,`media:retired-group:${groupId}:messages`,"media:retired-groups",`chat:group--${groupId}:delivery:outbox`,
+                "groups",policyKey,`media:retired-group:${groupId}:messages`,"media:retired-groups",`chat:group--${groupId}:delivery:outbox`,`group:retired-identity:${groupId}`,
             ]
             const result = await db.eval(atomicGroupMutation,
                 redisKeys,

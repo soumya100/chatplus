@@ -752,3 +752,13 @@ test("group membership generation increases with removal, re-addition and settin
   assert.equal(h.getGroup().membershipGeneration,Number.MAX_SAFE_INTEGER);
   assert.deepEqual(h.getGroup().memberIds.sort(),["member","owner"]);
 });
+
+test("standalone group creation rejects a retired generated ID without fanout",async()=>{
+  h.reset();
+  const create=h.loadRoute("src/app/api/group/create/route.ts");
+  h.seedKv("group:retired-identity:test-id-1","retired-v1");
+  const response=await create.POST(h.request({name:"New room",memberIds:["member"]}));
+  assert.equal(response.status,409);
+  assert.equal(h.getGroup("test-id-1"),undefined);
+  assert.equal(h.pusherEvents.length,0);
+});

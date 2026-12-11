@@ -1,3 +1,4 @@
+import {groupIdentityGuardKeys} from "@/lib/group-identity"
 import {communityLegacyBlocked,communityLegacyPolicyKeys} from "@/lib/community-legacy-policy"
 import {PLAINTEXT_POLICY_ERROR} from "@/lib/e2ee/conversation-policy"
 import { authOptions } from "@/lib/auth"
@@ -24,11 +25,21 @@ local current = redis.call("GET", KEYS[1])
 if not current or current ~= ARGV[1] then return 0 end
 local members = cjson.decode(ARGV[4])
 local policyCount=tonumber(ARGV[7])
-if not policyCount or policyCount<1 or #KEYS~=5+#members+policyCount then return -1 end
+if not policyCount or policyCount<1 or #KEYS~=10+#members+policyCount then return -1 end
 for i=#KEYS-policyCount+1,#KEYS do
   if redis.call("EXISTS",KEYS[i])==1 then return -1 end
 end
 if redis.call("EXISTS",KEYS[2],KEYS[4])>0 then return 0 end
+for i=6+#members,10+#members do if redis.call("EXISTS",KEYS[i])==1 then return 0 end end
+local function validIndex(key)
+  local kind=redis.call("TYPE",key).ok
+  return kind=="none" or kind=="set"
+end
+if not validIndex(KEYS[3]) or redis.call("SISMEMBER",KEYS[3],ARGV[5])==1 then return 0 end
+for i=1,#members do
+  if not validIndex(KEYS[4+i]) or redis.call("SISMEMBER",KEYS[4+i],ARGV[5])==1 then return 0 end
+end
+if not validIndex(KEYS[5+#members]) then return 0 end
 redis.call("SET", KEYS[1], ARGV[2])
 redis.call("SET", KEYS[2], ARGV[3])
 redis.call("SADD", KEYS[3], ARGV[5])
@@ -112,6 +123,7 @@ export async function POST(req: Request, { params }: { params: Promise<{ communi
       `group:${groupId}:members`,
       ...memberIds.map(id => `user:${id}:groups`),
       `user:${userId}:communities`,
+      ...groupIdentityGuardKeys(groupId),
       ...policyKeys,
     ]
     const committed = await db.eval(createCommunityGroup, keys, [

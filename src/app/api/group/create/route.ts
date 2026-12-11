@@ -1,3 +1,5 @@
+import {conversationPolicyKey} from "@/lib/e2ee/conversation-policy"
+import {groupIdentityGuardKeys} from "@/lib/group-identity"
 import { authOptions } from "@/lib/auth"
 import { db } from "@/lib/db"
 import { pusherServer } from "@/lib/pusher"
@@ -8,8 +10,8 @@ import { nanoid } from "nanoid"
 import { z } from "zod"
 
 const createGroupSchema = z.object({
-    name: z.string().min(2, "Group name must be at least 2 characters").max(50),
-    memberIds: z.array(z.string().min(1)).max(255).default([]),
+    name: z.string().trim().min(2, "Group name must be at least 2 characters").max(50),
+    memberIds: z.array(z.string().regex(/^[A-Za-z0-9_-]{1,128}$/)).max(254).default([]),
     image: z.string().url().optional(),
     description: z.string().max(500).optional()
 })
@@ -21,6 +23,28 @@ const defaultGroupSettings: GroupSettings = {
     approvalRequired: false
 }
 
+const atomicCreateGroup = `
+-- chatplus-create-group-v1
+local members=cjson.decode(ARGV[2])
+if #members<1 or #members>255 or #KEYS~=9+#members then return 0 end
+if redis.call("EXISTS",KEYS[1],KEYS[2])>0 then return 0 end
+for i=4,9 do if redis.call("EXISTS",KEYS[i])==1 then return 0 end end
+local function validIndex(key)
+  local kind=redis.call("TYPE",key).ok
+  return kind=="none" or kind=="set"
+end
+if not validIndex(KEYS[3]) or redis.call("SISMEMBER",KEYS[3],ARGV[3])==1 then return 0 end
+for i=1,#members do
+  if not validIndex(KEYS[9+i]) or redis.call("SISMEMBER",KEYS[9+i],ARGV[3])==1 then return 0 end
+end
+redis.call("SET",KEYS[1],ARGV[1])
+redis.call("SADD",KEYS[3],ARGV[3])
+for i,id in ipairs(members) do
+  redis.call("SADD",KEYS[2],id)
+  redis.call("SADD",KEYS[9+i],ARGV[3])
+end
+return 1
+`
 export async function POST(req: Request) {
     try {
         const session = await getServerSession(authOptions)
@@ -28,7 +52,7 @@ export async function POST(req: Request) {
             return Response.json({ message: "Unauthorized" }, { status: 401 })
         }
 
-        const parseResult = createGroupSchema.safeParse(await req.json())
+        const parseResult = createGroupSchema.safeParse(await req.json().catch(()=>null))
         if (!parseResult.success) {
             return Response.json(
                 { message: parseResult.error.issues[0]?.message || "Invalid group payload" },
@@ -55,16 +79,10 @@ export async function POST(req: Request) {
             settings: defaultGroupSettings
         }
 
-        const pipeline = db.pipeline()
-        pipeline.set(`group:${groupId}`, JSON.stringify(newGroup))
-        pipeline.sadd("groups", groupId)
-        for (const memberId of allMemberIds) {
-            pipeline.sadd(`group:${groupId}:members`, memberId)
-            pipeline.sadd(`user:${memberId}:groups`, groupId)
-        }
-        await pipeline.exec()
+        const committed=await db.eval(atomicCreateGroup,[`group:${groupId}`,`group:${groupId}:members`,"groups",conversationPolicyKey(`group--${groupId}`),...groupIdentityGuardKeys(groupId),...allMemberIds.map(id=>`user:${id}:groups`)],[JSON.stringify(newGroup),JSON.stringify(allMemberIds),groupId])
+        if(Number(committed)!==1)return Response.json({message:"Group identity or index unavailable. Retry creation."},{status:409})
 
-        await Promise.all(allMemberIds.map((memberId) =>
+        await Promise.allSettled(allMemberIds.map((memberId) =>
             pusherServer.trigger(
                 toPusherKey(`private-user:${memberId}:groups`),
                 "new_group",

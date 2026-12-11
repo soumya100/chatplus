@@ -424,14 +424,23 @@ const db = {
       deleteRaw(keys[0]);
       return 1;
     }
+    if(script.includes("chatplus-create-group-v1")){
+      const members=JSON.parse(args[1]);
+      if(keys.length!==9+members.length||[...keys.slice(0,2),...keys.slice(3,9)].some(keyExists))return 0;
+      if([keys[2],...keys.slice(9)].some(key=>readRaw(key)!=null||zsets.has(key)||hashes.has(key)||sismember(key,args[2])))return 0;
+      writeRaw(keys[0],args[0]);sadd(keys[2],args[2]);
+      for(const [i,id] of members.entries()){sadd(keys[1],id);sadd(keys[9+i],args[2]);}
+      return 1;
+    }
     if (script.includes("create-community-group-cas-v1")) {
       if (forcedConflicts > 0) { forcedConflicts -= 1; return 0; }
       const current = readRaw(keys[0]);
       if (!current || current !== args[0]) return 0;
       const members = JSON.parse(args[3]);
       const count=Number(args[6]);
-      if(!count||keys.length!==5+members.length+count||keys.slice(-count).some(key=>keyExists(key)))return -1;
-      if(keyExists(keys[1])||keyExists(keys[3]))return 0;
+      if(!count||keys.length!==10+members.length+count||keys.slice(-count).some(key=>keyExists(key)))return -1;
+      if(keyExists(keys[1])||keyExists(keys[3])||keys.slice(5+members.length,10+members.length).some(keyExists))return 0;
+      if([keys[2],...keys.slice(4,4+members.length)].some(key=>readRaw(key)!=null||zsets.has(key)||hashes.has(key)||sismember(key,args[4]))||readRaw(keys[4+members.length])!=null)return 0;
       writeRaw(keys[0], args[1]);
       writeRaw(keys[1], args[2]);
       sadd(keys[2], args[4]);
@@ -872,22 +881,23 @@ if (script.includes("issue-password-reset-token-v1")) {
         }
         return 1;
       }
-      if(readRaw(keys.at(-4))!=null)return -1;
+      if(readRaw(keys.at(-5))!=null)return -1;
       const deleteGroup = args[7] === "true";
       if (deleteGroup) {
-        if(zcard(keys.at(-3)))return -2;
+        if(keyExists(keys.at(-1))||zcard(keys.at(-4)))return -2;
         if (args[10] === "true") {
-          const communityKey = keys[keys.length - 6];
+          const communityKey = keys[keys.length - 7];
           const currentCommunity = readRaw(communityKey);
           if (!currentCommunity || currentCommunity !== args[8]) return 0;
           writeRaw(communityKey, args[9]);
         }
+        writeRaw(keys.at(-1),"retired-v1");
         groups.delete(groupId);
         srem("groups", groupId);
         features.delete(groupId);
         const archiveRows=zsets.get(keys[3]);
-        if(archiveRows?.length){zsets.set(keys.at(-3),archiveRows);zadd(keys.at(-2),{score:Number(args[11]),member:groupId});}
-        zsets.delete(keys[3]);zsets.delete(keys.at(-1));
+        if(archiveRows?.length){zsets.set(keys.at(-4),archiveRows);zadd(keys.at(-3),{score:Number(args[11]),member:groupId});}
+        zsets.delete(keys[3]);zsets.delete(keys.at(-2));
         sets.delete(keys[1]);srem(keys[2],groupId);
         return 1;
       }
