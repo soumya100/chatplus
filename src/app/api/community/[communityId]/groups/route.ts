@@ -1,3 +1,5 @@
+import {communityLegacyBlocked,communityLegacyPolicyKeys} from "@/lib/community-legacy-policy"
+import {PLAINTEXT_POLICY_ERROR} from "@/lib/e2ee/conversation-policy"
 import { authOptions } from "@/lib/auth"
 import { db } from "@/lib/db"
 import { pusherServer } from "@/lib/pusher"
@@ -20,15 +22,21 @@ const createCommunityGroup = `
 -- create-community-group-cas-v1
 local current = redis.call("GET", KEYS[1])
 if not current or current ~= ARGV[1] then return 0 end
+local members = cjson.decode(ARGV[4])
+local policyCount=tonumber(ARGV[7])
+if not policyCount or policyCount<1 or #KEYS~=5+#members+policyCount then return -1 end
+for i=#KEYS-policyCount+1,#KEYS do
+  if redis.call("EXISTS",KEYS[i])==1 then return -1 end
+end
+if redis.call("EXISTS",KEYS[2],KEYS[4])>0 then return 0 end
 redis.call("SET", KEYS[1], ARGV[2])
 redis.call("SET", KEYS[2], ARGV[3])
 redis.call("SADD", KEYS[3], ARGV[5])
-local members = cjson.decode(ARGV[4])
 for index, memberId in ipairs(members) do
   redis.call("SADD", KEYS[4], memberId)
   redis.call("SADD", KEYS[4 + index], ARGV[5])
 end
-redis.call("SADD", KEYS[#KEYS], ARGV[6])
+redis.call("SADD", KEYS[5+#members], ARGV[6])
 return 1
 `
 
@@ -42,8 +50,9 @@ export async function POST(req: Request, { params }: { params: Promise<{ communi
     const session = await getServerSession(authOptions)
     const userId = session?.user?.id
     const isSuperAdmin = Boolean(session?.user?.isSuperAdmin)
-    if (!userId) return Response.json({ message: "Unauthorized" }, { status: 401 })
+    if (!userId || session?.user?.mfaPending) return Response.json({ message: "Unauthorized" }, { status: 401 })
 
+    if(!/^[A-Za-z0-9_-]{1,128}$/.test(communityId))return Response.json({message:"Invalid community ID"},{status:400})
     const parsed = schema.safeParse(await req.json().catch(() => null))
     if (!parsed.success) return Response.json({ message: parsed.error.issues[0]?.message || "Invalid group details" }, { status: 400 })
     const limiter = await rateLimit(userId, "community-group-create", { limit: 10, windowSeconds: 300 })
@@ -57,6 +66,8 @@ export async function POST(req: Request, { params }: { params: Promise<{ communi
     if (!(community.adminIds || [community.ownerId]).includes(userId) && !isSuperAdmin) return Response.json({ message: "Only community admins can create groups" }, { status: 403 })
     if ((community.groupIds || []).length >= 20) return Response.json({ message: "A community can contain up to 20 groups" }, { status: 400 })
 
+    const existingPolicies=communityLegacyPolicyKeys(community.groupIds)
+    if(!existingPolicies||await communityLegacyBlocked(community.groupIds))return Response.json({message:PLAINTEXT_POLICY_ERROR},{status:409})
     const selectedMembers = parsed.data.memberIds
     const allowedMembers = new Set(community.memberIds || [])
     if (selectedMembers.some(id => !allowedMembers.has(id))) return Response.json({ message: "Every selected person must already belong to this community" }, { status: 400 })
@@ -66,6 +77,7 @@ export async function POST(req: Request, { params }: { params: Promise<{ communi
     const memberIds = Array.from(new Set([userId, ...selectedMembers]))
     if (memberIds.length > 255) return Response.json({ message: "A group can contain up to 255 members" }, { status: 400 })
     const groupId = nanoid(10)
+    const policyKeys=[...existingPolicies,...communityLegacyPolicyKeys([groupId])!]
     const now = Date.now()
     const group: Group = {
       id: groupId,
@@ -99,6 +111,7 @@ export async function POST(req: Request, { params }: { params: Promise<{ communi
       `group:${groupId}:members`,
       ...memberIds.map(id => `user:${id}:groups`),
       `user:${userId}:communities`,
+      ...policyKeys,
     ]
     const committed = await db.eval(createCommunityGroup, keys, [
       expected,
@@ -106,10 +119,12 @@ export async function POST(req: Request, { params }: { params: Promise<{ communi
       JSON.stringify(group),
       JSON.stringify(memberIds),
       groupId,
-      communityId,
+      communityId,String(policyKeys.length),
     ])
+    if(Number(committed)===-1)return Response.json({message:PLAINTEXT_POLICY_ERROR},{status:409})
     if (Number(committed) !== 1) return Response.json({ message: "The community changed while creating this group. Refresh and try again." }, { status: 409 })
 
+    if((await Promise.all(policyKeys.map(key=>db.exists(key)))).some(Boolean))return Response.json({message:PLAINTEXT_POLICY_ERROR},{status:409})
     await Promise.allSettled(memberIds.map(memberId => pusherServer.trigger(
       toPusherKey(`private-user:${memberId}:groups`),
       "new_group",

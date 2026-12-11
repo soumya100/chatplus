@@ -408,6 +408,9 @@ const db = {
       const current = readRaw(keys[0]);
       if (!current || current !== args[0]) return 0;
       const members = JSON.parse(args[3]);
+      const count=Number(args[6]);
+      if(!count||keys.length!==5+members.length+count||keys.slice(-count).some(key=>keyExists(key)))return -1;
+      if(keyExists(keys[1])||keyExists(keys[3]))return 0;
       writeRaw(keys[0], args[1]);
       writeRaw(keys[1], args[2]);
       sadd(keys[2], args[4]);
@@ -415,7 +418,7 @@ const db = {
         sadd(keys[3], members[index]);
         sadd(keys[4 + index], args[4]);
       }
-      sadd(keys[keys.length - 1], args[5]);
+      sadd(keys[4+members.length], args[5]);
       return 1;
     }
     if (script.includes("create-community-cas-v1")) {
@@ -423,6 +426,9 @@ const db = {
       const expectedGroups = JSON.parse(args[1]);
       const updatedGroups = JSON.parse(args[2]);
       const memberIds = JSON.parse(args[3]);
+      if(keys.length!==2+expectedGroups.length*2+memberIds.length)return -1;
+      if(expectedGroups.length&&keys.slice(-expectedGroups.length).some(key=>keyExists(key)))return -1;
+      if(keyExists(keys[0]))return 0;
       for (let index = 0; index < expectedGroups.length; index += 1) {
         if (readRaw(keys[2 + index]) !== expectedGroups[index]) return 0;
       }
@@ -678,6 +684,8 @@ if (script.includes("issue-password-reset-token-v1")) {
     if (script.includes('"casSet"')) {
       if (forcedConflicts > 0) { forcedConflicts -= 1; return 0; }
       const [expectedRaw, nextValue, operationsJson] = args;
+      const count=Number(args[3]);
+      if(count&&keys.slice(-count).some(key=>keyExists(key)))return -1;
       const operations = JSON.parse(operationsJson);
       if (readRaw(keys[0]) !== expectedRaw) return 0;
       for (const operation of operations) {

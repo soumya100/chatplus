@@ -427,7 +427,7 @@ test("Redis Lua integration: community creation checks every selected group and 
   const community = JSON.stringify({ id: "c1", ownerId: "owner", memberIds: ["owner", "member"], groupIds: ["g1"], announcements: [] });
   await redis(["SET", groupKey, beforeGroup]);
 
-  const committed = await evalLua(script, [communityKey, globalCommunities, groupKey, ownerIndex, memberIndex], [
+  const committed = await evalLua(script, [communityKey, globalCommunities, groupKey, ownerIndex, memberIndex,"policy:g1"], [
     community, JSON.stringify([beforeGroup]), JSON.stringify([afterGroup]), JSON.stringify(["owner", "member"]),
   ]);
   assert.equal(committed, "1");
@@ -437,7 +437,7 @@ test("Redis Lua integration: community creation checks every selected group and 
   assert.equal(await redis(["SISMEMBER", ownerIndex, "c1"]), "1");
   assert.equal(await redis(["SISMEMBER", memberIndex, "c1"]), "1");
 
-  const stale = await evalLua(script, ["community:c2", globalCommunities, groupKey, "user:owner:communities"], [
+  const stale = await evalLua(script, ["community:c2", globalCommunities, groupKey, "user:owner:communities","policy:g1"], [
     JSON.stringify({ id: "c2" }), JSON.stringify([beforeGroup]), JSON.stringify([JSON.stringify({ id: "g1", communityId: "c2" })]), JSON.stringify(["owner"]),
   ]);
   assert.equal(stale, "0", "a stale selected-group version cannot create a competing community");
@@ -482,8 +482,8 @@ test("Redis Lua integration: community group creation atomically updates communi
   const group = JSON.stringify({ id: "g1", communityId: "c1", creatorId: "owner", memberIds: ["owner", "member"] });
   await redis(["SET", communityKey, beforeCommunity]);
 
-  const result = await evalLua(script, [communityKey, groupKey, "groups", memberSet, ownerGroupIndex, memberGroupIndex, ownerCommunityIndex], [
-    beforeCommunity, afterCommunity, group, JSON.stringify(["owner", "member"]), "g1", "c1",
+  const result = await evalLua(script, [communityKey, groupKey, "groups", memberSet, ownerGroupIndex, memberGroupIndex, ownerCommunityIndex,"policy:g1"], [
+    beforeCommunity, afterCommunity, group, JSON.stringify(["owner", "member"]), "g1", "c1","1",
   ]);
   assert.equal(result, "1");
   assert.equal(await redis(["GET", communityKey]), afterCommunity);
@@ -494,8 +494,8 @@ test("Redis Lua integration: community group creation atomically updates communi
   assert.equal(await redis(["SISMEMBER", memberGroupIndex, "g1"]), "1");
   assert.equal(await redis(["SISMEMBER", ownerCommunityIndex, "c1"]), "1");
 
-  const stale = await evalLua(script, [communityKey, "group:g2", "groups", "group:g2:members", "user:owner:groups", ownerCommunityIndex], [
-    JSON.stringify({ id: "stale" }), afterCommunity, JSON.stringify({ id: "g2" }), JSON.stringify(["owner"]), "g2", "c1",
+  const stale = await evalLua(script, [communityKey, "group:g2", "groups", "group:g2:members", "user:owner:groups", ownerCommunityIndex,"policy:g1","policy:g2"], [
+    JSON.stringify({ id: "stale" }), afterCommunity, JSON.stringify({ id: "g2" }), JSON.stringify(["owner"]), "g2", "c1","2",
   ]);
   assert.equal(stale, "0", "a stale community revision must not create a detached group");
   assert.equal(await redis(["EXISTS", "group:g2"]), "0");
@@ -1251,4 +1251,24 @@ test("Redis reserved group blocks alternate plaintext writers before any changes
   assert.equal(await redis(["EXISTS",features]),"0");
   assert.equal(await redis(["EXISTS",expiry]),"0");
   assert.equal(await redis(["SISMEMBER",members,"member"]),"0");
+});
+
+
+test("Redis community mutation and creation reject a reserved linked group before changing indexes",{skip:!enabled},async()=>{
+  await redis(["FLUSHDB"]);
+  const mutate=lua("src/app/api/community/[communityId]/route.ts","atomicCommunityMutation");
+  const create=lua("src/app/api/community/route.ts","atomicCreateCommunity");
+  const groupCreate=lua("src/app/api/community/[communityId]/groups/route.ts","createCommunityGroup");
+  const c="community:c1",g="group:g1",policy="policy:g1";
+  const before=JSON.stringify({id:"c1",groupIds:["g1"],memberIds:["owner"]});
+  const group=JSON.stringify({id:"g1",communityId:"c1"});
+  await redis(["SET",c,before]);await redis(["SET",g,group]);await redis(["SET",policy,"reserved"]);
+  assert.equal(await evalLua(mutate,[c,g,policy],[before,"__DELETE__",JSON.stringify([{type:"casSet",keyIndex:2,expected:group,value:'{"id":"g1"}'}]),"1"]),"-1");
+  assert.equal(await redis(["GET",c]),before);assert.equal(await redis(["GET",g]),group);
+  assert.equal(await evalLua(create,["community:c2","communities",g,"user:owner:communities",policy],['{"id":"c2"}',JSON.stringify([group]),JSON.stringify([group]),'["owner"]']),"-1");
+  assert.equal(await redis(["EXISTS","community:c2"]),"0");
+  assert.equal(await evalLua(groupCreate,[c,"group:g2","groups","group:g2:members","user:owner:groups","user:owner:communities",policy,"policy:g2"],[before,before,'{"id":"g2"}','["owner"]',"g2","c1","2"]),"-1");
+  assert.equal(await redis(["EXISTS","group:g2"]),"0");
+  assert.equal(await redis(["GET",c]),before);
+  assert.equal(await redis(["SCARD","communities"]),"0");
 });

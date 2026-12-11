@@ -1,3 +1,5 @@
+import {communityLegacyBlocked,communityLegacyPolicyKeys} from "@/lib/community-legacy-policy"
+import {PLAINTEXT_POLICY_ERROR} from "@/lib/e2ee/conversation-policy"
 import { authOptions } from "@/lib/auth"
 import { db } from "@/lib/db"
 import { getServerSession } from "next-auth"
@@ -9,16 +11,22 @@ export const dynamic = "force-dynamic"
 const createSchema = z.object({
   name: z.string().trim().min(2).max(60),
   description: z.string().trim().max(500).optional(),
-  groupIds: z.array(z.string().min(1)).max(20).default([]).refine(ids => new Set(ids).size === ids.length, "A group can only be selected once"),
+  groupIds: z.array(z.string().regex(/^[A-Za-z0-9_-]{1,128}$/)).max(20).default([]).refine(ids => new Set(ids).size === ids.length, "A group can only be selected once"),
 })
 
 const atomicCreateCommunity = `
 -- create-community-cas-v1
 local expectedGroups = cjson.decode(ARGV[2])
 local updatedGroups = cjson.decode(ARGV[3])
+local members = cjson.decode(ARGV[4])
+if #KEYS~=2+#expectedGroups+#members+#expectedGroups then return -1 end
+for i=#KEYS-#expectedGroups+1,#KEYS do
+  if redis.call("EXISTS",KEYS[i])==1 then return -1 end
+end
 for index, expected in ipairs(expectedGroups) do
   if redis.call("GET", KEYS[2 + index]) ~= expected then return 0 end
 end
+if redis.call("EXISTS",KEYS[1])==1 then return 0 end
 redis.call("SET", KEYS[1], ARGV[1])
 local community = cjson.decode(ARGV[1])
 redis.call("SADD", KEYS[2], community.id)
@@ -36,7 +44,7 @@ export async function GET() {
   const session = await getServerSession(authOptions)
   const userId = session?.user?.id
   const isSuperAdmin = Boolean(session?.user?.isSuperAdmin)
-  if (!userId) return Response.json({ message: "Unauthorized" }, { status: 401 })
+  if (!userId || session?.user?.mfaPending) return Response.json({ message: "Unauthorized" }, { status: 401 })
 
   let communityIds: string[] = []
   if (isSuperAdmin) {
@@ -69,7 +77,7 @@ export async function GET() {
       if (value) byId.set(allIds[index], value)
     } catch {}
   })
-  const communities = (ids || []).flatMap(id => byId.has(id) ? [{ ...byId.get(id), isAdmin: isSuperAdmin || (byId.get(id).adminIds || [byId.get(id).ownerId]).includes(userId), isOwner: byId.get(id).ownerId === userId, isSuperAdmin }] : [])
+  const communities = (ids || []).flatMap(id => byId.has(id) && (isSuperAdmin||(byId.get(id).memberIds||[]).includes(userId)) ? [{ ...byId.get(id), isAdmin: isSuperAdmin || (byId.get(id).adminIds || [byId.get(id).ownerId]).includes(userId), isOwner: byId.get(id).ownerId === userId, isSuperAdmin }] : [])
   const memberIds = Array.from(new Set(communities.flatMap(community => community.memberIds || [])))
   const memberPipeline = db.pipeline()
   memberIds.forEach(id => memberPipeline.get(`user:${id}`))
@@ -81,22 +89,24 @@ export async function GET() {
       if (user?.id === memberIds[index]) memberMap.set(user.id, { id: user.id, name: user.name || "Chat+ member", image: user.image || "" })
     } catch {}
   })
-  const enrichedCommunities = communities.map(community => ({
-    ...community,
-    members: (community.memberIds || []).map((id: string) => memberMap.get(id)).filter(Boolean),
+  const enrichedCommunities = await Promise.all(communities.map(async community => {
+    const legacyBlocked=await communityLegacyBlocked(community.groupIds)
+    return {...community,announcements:legacyBlocked?[]:community.announcements,legacyBlocked,members:(community.memberIds||[]).map((id:string)=>memberMap.get(id)).filter(Boolean)}
   }))
-  const invites = (inviteIds || []).flatMap(id => byId.has(id) ? [byId.get(id)] : [])
-  return Response.json({ communities: enrichedCommunities, invites })
+  const invites = (inviteIds || []).flatMap(id => byId.has(id) ? [{...byId.get(id),announcements:[]}] : [])
+  return Response.json({ communities: enrichedCommunities, invites },{headers:{"Cache-Control":"private, no-store"}})
 }
 
 export async function POST(req: Request) {
   const session = await getServerSession(authOptions)
   const userId = session?.user?.id
   const isSuperAdmin = Boolean(session?.user?.isSuperAdmin)
-  if (!userId) return Response.json({ message: "Unauthorized" }, { status: 401 })
-  const parsed = createSchema.safeParse(await req.json())
+  if (!userId || session?.user?.mfaPending) return Response.json({ message: "Unauthorized" }, { status: 401 })
+  const parsed = createSchema.safeParse(await req.json().catch(()=>null))
   if (!parsed.success) return Response.json({ message: parsed.error.issues[0]?.message || "Invalid community" }, { status: 400 })
   const { name, description, groupIds } = parsed.data
+  const policyKeys=communityLegacyPolicyKeys(groupIds)
+  if(!policyKeys||await communityLegacyBlocked(groupIds))return Response.json({message:PLAINTEXT_POLICY_ERROR},{status:409})
   const groups: Group[] = []
   const expectedGroups: string[] = []
   const memberIds = new Set<string>([userId])
@@ -125,6 +135,7 @@ export async function POST(req: Request) {
     `community:${id}`, "communities",
     ...groupIds.map(groupId => `group:${groupId}`),
     ...members.map(memberId => `user:${memberId}:communities`),
+    ...policyKeys,
   ]
   const committed = await db.eval(atomicCreateCommunity, keys, [
     JSON.stringify(community),
@@ -132,8 +143,10 @@ export async function POST(req: Request) {
     JSON.stringify(updatedGroups),
     JSON.stringify(members),
   ])
+  if(Number(committed)===-1)return Response.json({message:PLAINTEXT_POLICY_ERROR},{status:409})
   if (Number(committed) !== 1) {
     return Response.json({ message: "A selected group changed while the community was being created. Refresh and try again." }, { status: 409 })
   }
+  if(await communityLegacyBlocked(groupIds))return Response.json({message:PLAINTEXT_POLICY_ERROR},{status:409})
   return Response.json({ success: true, community }, { status: 201 })
 }
