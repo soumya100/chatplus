@@ -588,6 +588,19 @@ if (script.includes("issue-password-reset-token-v1")) {
         if(!a||!b||a.id!==args[14]||b.id!==args[15]||a.suspendedAt!=null||b.suspendedAt!=null)return [-7,""];
         directExtra=5;
       }
+      let groupExtra=0;
+      if(args[13]==="member"||args[13]==="admin"){
+        groupExtra=3;
+        const base=keys.length-5-sourceExtra,actor=args[14];
+        if(readRaw(keys[base])!==args[21])return [-6,""];
+        const account=parse(readRaw(keys[base+2]));
+        if(!account||account.id!==actor||account.suspendedAt!=null)return [-6,""];
+        const isMember=Number(Boolean(sismember(keys[base+1],actor)));
+        if(args[13]==="member"?!isMember:(!args[23]||account.email!==args[23]))return [-6,""];
+        const roster=parse(args[22]);
+        if(!Array.isArray(roster)||new Set(roster).size!==roster.length||smembers(keys[base+1]).length!==roster.length||roster.some(id=>typeof id!=="string"||!sismember(keys[base+1],id)))return [-6,""];
+        if(args[17]!=="probe"&&base-6!==roster.length-isMember)return [-6,""];
+      }
       const existing = readRaw(keys[0]);
       if (existing) {
         const previousFingerprint = readRaw(keys[1]);
@@ -616,10 +629,6 @@ if (script.includes("issue-password-reset-token-v1")) {
           if(!((source.senderId===actor&&source.receiverId===peer)||(source.senderId===peer&&source.receiverId===actor)))return [-4,""];
         }else if(source.receiverId!==args[20])return [-4,""];
       }
-      if(args[13]==="member"||args[13]==="admin"){
-        if(readRaw(keys.at(-4-extra))==null||(args[13]==="member"&&!sismember(keys.at(-3-extra),args[14])))return [-6,""];
-        extra+=2;
-      }
       if(args[8]==="1"){
         const state=readRaw(keys.at(-2));
         if(state&&state!=="attached")return [-3,""];
@@ -630,7 +639,7 @@ if (script.includes("issue-password-reset-token-v1")) {
       if (args[2]) zadd(keys[3], { score: Number(args[3]), member: args[2] });
       zadd(keys[4], { score: Number(args[0]), member: args[6] });
       if (args[7]) zrem(keys[5], args[7]);
-      for (let index = 6; index < keys.length - 2 - extra - directExtra; index += 1) {
+      for (let index = 6; index < keys.length - 2 - extra - directExtra - groupExtra; index += 1) {
         const fields = hashFields(keys[index]);
         fields[args[4]] = Number(fields[args[4]] || 0) + 1;
         hashes.set(keys[index], fields);

@@ -1,3 +1,4 @@
+import {createHash} from "node:crypto"
 import { friendshipGenerationKey } from "@/lib/e2ee/friendship-generation"
 import { isSuperAdminEmail } from "@/lib/superadmin"
 
@@ -84,4 +85,9 @@ export async function getGroupMutationAuthorization(db:ChatAccessRedis,chatId:st
 export async function groupMutationAuthorizationCurrent(db:ChatAccessRedis,chatId:string,snapshot:GroupMutationAuthorization){
     const current=await getGroupMutationAuthorization(db,chatId,snapshot.actor,snapshot.mode==="moderator")
     return current!==null&&current.groupId===snapshot.groupId&&current.mode===snapshot.mode&&current.moderatorEmail===snapshot.moderatorEmail
+}
+
+/** Delivery-only roster binding, not an encrypted membership generation. */
+export function groupRosterFingerprint(members:string[]){
+    return createHash("sha256").update(JSON.stringify([...members].sort())).digest("hex")
 }

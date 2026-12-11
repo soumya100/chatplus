@@ -485,3 +485,34 @@ test("Redis group edit/delete/react/read require current membership or verified 
     if(isRead)assert.equal(result,1);else assert.ok(result.message);
   }
 });
+
+
+test("Redis group sends and retry probes validate exact roster, settings and actor before persistence",{skip:!enabled},async()=>{
+  await redis(["FLUSHDB"]);
+  const script=lua("src/app/api/message/send/route.ts","atomicPersistMessage");
+  const group="group:g1",members=group+":members",actor="user:owner",state="media:state:fixture";
+  const raw=JSON.stringify({id:"g1",creatorId:"owner",adminIds:["owner"],settings:{}});
+  const chat="chat:group--g1:messages";
+  const keys=["id","fp",chat,"expiry","outbox","orphans","unread:member",group,members,actor,state,"policy"];
+  const args=["1000",seedMessage("m1",{receiverId:"group--g1"}),"","","group--g1","fp","{}","","0","off","","","","member","owner","","","commit","","","",raw,'["member","owner"]',""];
+  const call=async(k=keys,a=args)=>(await evalLua(script,k,a)).split("\n")[0];
+  await redis(["SET",group,raw]);await redis(["SET",actor,'{"id":"owner"}']);
+  await redis(["SADD",members,"owner","other"]);
+  assert.equal(await call(),"-6");
+  await redis(["SREM",members,"other"]);await redis(["SADD",members,"member"]);
+  await redis(["SET",group,JSON.stringify({id:"g1",settings:{onlyAdminsCanSendMessages:true}})]);
+  assert.equal(await call(),"-6");
+  await redis(["SET",group,raw]);await redis(["SET",actor,'{"id":"owner","suspendedAt":123}']);
+  assert.equal(await call(),"-6");
+  assert.equal(await redis(["ZCARD",chat]),"0");assert.equal(await redis(["EXISTS","id"]),"0");
+  assert.equal(await redis(["ZCARD","outbox"]),"0");
+  await redis(["SET",actor,'{"id":"owner"}']);
+  assert.equal(await call(),"1");
+  const probeKeys=keys.filter(key=>key!=="unread:member");
+  const probe=[...args];probe[17]="probe";
+  assert.equal(await call(probeKeys,probe),"0");
+  await redis(["SREM",members,"member"]);await redis(["SADD",members,"other"]);
+  assert.equal(await call(probeKeys,probe),"-6");
+  assert.equal(await redis(["ZCARD",chat]),"1");
+  assert.equal(await redis(["HGET","unread:member","group--g1"]),"1");
+});

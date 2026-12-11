@@ -951,3 +951,61 @@ test("group message mutations recheck membership, live group and actor account i
     }
   }
 });
+
+
+test("group send snapshots reject permission, recipient and account races before any side effects",async()=>{
+  for(const scenario of ["removed-recipient","added-recipient","swapped-recipient","admin-demoted","settings-changed","retired","suspended","allowed"]){
+    h.reset();seedGroupChat();
+    if(scenario==="admin-demoted"){
+      h.setSession("admin");
+      h.setGroup({...h.getGroup(),adminIds:["owner","admin"],settings:{onlyAdminsCanSendMessages:true}});
+    }else h.setSession("member");
+    h.setScriptRaceHook(script=>{
+      if(!script.includes("chatplus-group-send-snapshot-v1"))return;
+      if(scenario==="removed-recipient")h.seedSet("group:g1:members",["member","owner"]);
+      if(scenario==="added-recipient")h.seedSet("group:g1:members",["member","owner","admin","other"]);
+      if(scenario==="swapped-recipient")h.seedSet("group:g1:members",["member","owner","other"]);
+      if(scenario==="admin-demoted")h.setGroup({...h.getGroup(),adminIds:["owner"]});
+      if(scenario==="settings-changed")h.setGroup({...h.getGroup(),settings:{onlyAdminsCanSendMessages:true}});
+      if(scenario==="retired")h.setGroup(null);
+      if(scenario==="suspended")h.setUser("member",{suspendedAt:123});
+    });
+    const response=await send.POST(h.request({chatId:GROUP_CHAT,text:"fixture",requestId:"group-snapshot-test-01"}));
+    assert.equal(response.status,scenario==="allowed"?200:409,scenario);
+    assert.equal(h.getMessages().length,scenario==="allowed"?1:0,scenario);
+    if(scenario!=="allowed"){
+      assert.deepEqual(h.getHash("user:owner:unread"),{});
+      assert.deepEqual(h.getHash("user:admin:unread"),{});
+      assert.deepEqual(h.getHash("user:other:unread"),{});
+      assert.equal(h.getZset("chat:"+GROUP_CHAT+":delivery:outbox").length,0);
+      assert.equal(h.pusherEvents.length,0);
+    }
+  }
+});
+
+test("group idempotent replay rejects membership change inside read-only probe",async()=>{
+  h.reset();seedGroupChat();h.setSession("member");
+  const payload={chatId:GROUP_CHAT,text:"fixture",requestId:"group-snapshot-replay-01"};
+  assert.equal((await send.POST(h.request(payload))).status,200);
+  h.setScriptRaceHook(script=>{
+    if(script.includes("chatplus-group-send-snapshot-v1"))h.seedSet("group:g1:members",["owner","admin"]);
+  });
+  assert.equal((await send.POST(h.request(payload))).status,409);
+  assert.equal(h.getMessages().length,1);
+  assert.deepEqual(h.getHash("user:owner:unread"),{[GROUP_CHAT]:1});
+});
+
+test("group reconnect discards obsolete roster outbox events while preserving history",async()=>{
+  h.reset();seedGroupChat();h.setPusherFailure(true);
+  assert.equal((await send.POST(h.request({chatId:GROUP_CHAT,text:"fixture",requestId:"group-roster-outbox-01"}))).status,200);
+  const key="chat:"+GROUP_CHAT+":delivery:outbox";
+  assert.equal(h.getZset(key).length,1);
+  h.seedSet("group:g1:members",["owner","member","other"]);
+  h.setPusherFailure(false);
+  const page=await status(await history.GET(h.request(undefined,"GET","http://localhost/api/message/history?chatId="+GROUP_CHAT)));
+  assert.equal(page.status,200);
+  assert.equal(page.data.messages.length,1);
+  assert.equal(h.getMessages().length,1);
+  assert.equal(h.getZset(key).length,0);
+  assert.equal(h.pusherEvents.length,0);
+});
