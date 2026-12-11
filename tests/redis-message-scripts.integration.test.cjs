@@ -428,7 +428,7 @@ test("Redis forwarding with direct destination validates group source before wri
   const source="chat:group--g1:messages",group="group:g1",membership="group:g1:members",state="media:state:fixture";
   const raw=seedMessage("source",{receiverId:"group--g1",mediaUrl:url});
   const keys=["id","fp",CHAT,"expiry","outbox","orphans","unread","friends:owner","friends:member","destination:generation","user:owner","user:member",source,"source:policy",membership,group,"user:owner",state,"policy"];
-  const args=["1000",seedMessage("forward",{mediaUrl:url}),"","","owner--member","fp","{}",url,"1","forward",raw,"owner","source","direct","owner","member","",commit","group","0","group--g1"];
+  const args=["1000",seedMessage("forward",{mediaUrl:url}),"","","owner--member","fp","{}",url,"1","forward",raw,"owner","source","direct","owner","member","","commit","group","0","group--g1"];
   const call=async()=>(await evalLua(send,keys,args)).split("\n")[0];
   await redis(["SET","user:owner",'{"id":"owner"}']);await redis(["SET","user:member",'{"id":"member"}']);
   await redis(["SADD","friends:owner","member"]);await redis(["SADD","friends:member","owner"]);
@@ -440,7 +440,13 @@ test("Redis forwarding with direct destination validates group source before wri
   assert.equal(await call(),"-4");
   assert.equal(await redis(["ZCARD",CHAT]),"0");assert.equal(await redis(["EXISTS","id"]),"0");
   await redis(["DEL","source:policy"]);
-  assert.equal(await call(),"1");
+  // Rejoining with the same roster must not authorize the old source snapshot.
+  await redis(["SET",group,'{"id":"g1","membershipGeneration":2}']);
+  assert.equal(await call(),"-4");
+  assert.equal(await redis(["ZCARD",CHAT]),"0");
+  assert.equal(await redis(["EXISTS","id"]),"0");
+  const freshArgs=[...args];freshArgs[19]="2";
+  assert.equal((await evalLua(send,keys,freshArgs)).split("\n")[0],"1");
   assert.equal(await redis(["HGET","unread","owner--member"]),"1");
   assert.equal(await redis(["SCARD",state+":refs"]),"1");
   assert.equal(await redis(["SISMEMBER",membership,"owner"]),"1");
@@ -460,7 +466,7 @@ test("Redis group edit/delete/react/read require current membership or verified 
     const raw=seedMessage("m1",{receiverId:"group--g1",mediaUrl:url});
     const keys=[...baseKeys,"group:g1","group:g1:members","user:owner"];
     const call=async(mode="member",email="")=>{
-      const result=await evalLua(script,keys,[...baseArgs,"owner","g1",mode,email]);
+      const result=await evalLua(script,keys,[...baseArgs,"owner","g1",mode,email,"0"]);
       return isRead?Number(result):JSON.parse(result);
     };
     const rejected=async(mode,email)=>assert.deepEqual(await call(mode,email),isRead?-1:{error:"Forbidden"});
