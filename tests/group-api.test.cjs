@@ -708,3 +708,28 @@ test("group retirement cannot bypass a reserved policy or MFA and archives histo
     }
   }
 });
+
+
+test("reserved group blocks membership events, features, pins and their reads, including policy races",async()=>{
+  const {conversationPolicyKey}=h.loadRoute("src/lib/e2ee/conversation-policy.ts");
+  const policy=conversationPolicyKey("group--g1");
+  for(const scenario of ["reserved","race","mfa"]){
+    for(const kind of ["members","feature","pin"]){
+      h.reset({group:{memberIds:["owner"],adminIds:["owner"],creatorId:"owner"}});
+      h.seedSet("group:g1:members",["owner"]);
+      h.setMessages([{id:"m1",senderId:"owner",text:"fixture",timestamp:1,isPinned:true}]);
+      if(scenario==="reserved")h.seedKv(policy,"reserved");
+      if(scenario==="mfa")h.setSession("owner","Owner",{mfaPending:true});
+      if(scenario==="race")h.setScriptRaceHook(script=>{if(script.includes("PLAINTEXT_POLICY_BLOCKED")||script.includes("local addedIds = cjson.decode"))h.seedKv(policy,"reserved");});
+      const response=kind==="members"?await addMembers.POST(h.request({groupId:"g1",memberIds:["member"]})):kind==="feature"?await post(features,{action:"announce",text:"fixture"}):await post(pins,{messageId:"m1",pinned:false});
+      assert.equal(response.status,scenario==="mfa"?401:409,scenario+" "+kind);
+      assert.deepEqual(h.getGroup().memberIds,["owner"]);
+      assert.equal(h.getMessages().length,1);
+      assert.equal(h.getMessages()[0].isPinned,true);
+      assert.equal(h.pusherEvents.length,0);
+    }
+  }
+  h.reset();h.seedSet("group:g1:members",["owner"]);h.seedKv(policy,"reserved");
+  assert.equal((await get(features)).status,409);
+  assert.equal((await get(pins)).status,409);
+});

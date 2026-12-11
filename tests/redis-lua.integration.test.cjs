@@ -98,6 +98,8 @@ test("Redis Lua integration: final-member deletion removes group, feature, messa
 test("Redis Lua integration: poll voting atomically replaces a prior choice and rejects invalid options", { skip: !enabled }, async () => {
   const script = lua("src/app/api/group/[groupId]/features/route.ts", "atomicFeatureUpdate");
   await redis(["FLUSHDB"]);
+  const groupRaw=JSON.stringify({id:"g1",memberIds:["owner","member"]});
+  await redis(["SET","group:g1",groupRaw]);
   const key = "group:g1:features";
   const initial = {
     polls: [{ id: "p1", closed: false, multiple: false, options: [
@@ -108,7 +110,7 @@ test("Redis Lua integration: poll voting atomically replaces a prior choice and 
   };
   await redis(["SET", key, JSON.stringify(initial)]);
 
-  const vote = await evalLua(script, [key], ["member", "votePoll", '{"pollId":"p1","optionIds":["b","b"]}']);
+  const vote = await evalLua(script, [key,"chat:group--g1:messages","chat:expiring","policy:g1","group:g1"], ["member", "votePoll", '{"pollId":"p1","optionIds":["b","b"]}',"",groupRaw,"chat:group--g1:messages"]);
   const parsed = JSON.parse(vote);
   assert.deepEqual(parsed.result.options.map(option => option.votes), [[], ["member"]]);
   const storedAfterVote = JSON.parse(await redis(["GET", key]));
@@ -117,7 +119,7 @@ test("Redis Lua integration: poll voting atomically replaces a prior choice and 
   assert.deepEqual(storedAfterVote.announcements, []);
 
   const unchanged = await redis(["GET", key]);
-  const invalid = JSON.parse(await evalLua(script, [key], ["outsider", "votePoll", '{"pollId":"p1","optionIds":["not-an-option"]}']));
+  const invalid = JSON.parse(await evalLua(script, [key,"chat:group--g1:messages","chat:expiring","policy:g1","group:g1"], ["outsider", "votePoll", '{"pollId":"p1","optionIds":["not-an-option"]}',"",groupRaw,"chat:group--g1:messages"]));
   assert.equal(invalid.error, "Invalid poll selection");
   assert.equal(await redis(["GET", key]), unchanged, "invalid vote must not mutate stored feature data");
 });
@@ -125,6 +127,8 @@ test("Redis Lua integration: poll voting atomically replaces a prior choice and 
 test("Redis Lua integration: event time-slot voting is atomic, member-isolated, deduplicated and fail-closed", { skip: !enabled }, async () => {
   const script = lua("src/app/api/group/[groupId]/features/route.ts", "atomicFeatureUpdate");
   await redis(["FLUSHDB"]);
+  const groupRaw=JSON.stringify({id:"g1",memberIds:["owner","member"]});
+  await redis(["SET","group:g1",groupRaw]);
   const key = "group:g1:features";
   await redis(["SET", key, JSON.stringify({
     polls: [],
@@ -136,8 +140,8 @@ test("Redis Lua integration: event time-slot voting is atomic, member-isolated, 
     announcements: []
   })]);
 
-  const vote = (userId, optionIds) => evalLua(script, [key], [
-    userId, "voteEvent", JSON.stringify({ eventId: "event-1", optionIds })
+  const vote = (userId, optionIds) => evalLua(script, [key,"chat:group--g1:messages","chat:expiring","policy:g1","group:g1"], [
+    userId, "voteEvent", JSON.stringify({ eventId: "event-1", optionIds }),"",groupRaw,"chat:group--g1:messages"
   ]);
 
   const [memberA, memberB] = await Promise.all([
@@ -163,8 +167,8 @@ test("Redis Lua integration: event time-slot voting is atomic, member-isolated, 
   assert.equal(invalid.error, "Invalid event time selection");
   assert.equal(await redis(["GET", key]), beforeInvalid, "invalid votes must not mutate persisted event data");
 
-  const missing = JSON.parse(await evalLua(script, [key], [
-    "member-a", "voteEvent", JSON.stringify({ eventId: "missing", optionIds: ["slot-a"] })
+  const missing = JSON.parse(await evalLua(script, [key,"chat:group--g1:messages","chat:expiring","policy:g1","group:g1"], [
+    "member-a", "voteEvent", JSON.stringify({ eventId: "missing", optionIds: ["slot-a"] }),"",groupRaw,"chat:group--g1:messages"
   ]));
   assert.equal(missing.error, "Event not found");
   assert.equal(await redis(["GET", key]), beforeInvalid, "unknown events must not mutate persisted data");
@@ -173,6 +177,8 @@ test("Redis Lua integration: event time-slot voting is atomic, member-isolated, 
 test("Redis Lua integration: creating a group feature atomically writes its inbox message and expiry index", { skip: !enabled }, async () => {
   const script = lua("src/app/api/group/[groupId]/features/route.ts", "atomicFeatureUpdate");
   await redis(["FLUSHDB"]);
+  const groupRaw=JSON.stringify({id:"g1",memberIds:["owner","member"]});
+  await redis(["SET","group:g1",groupRaw]);
   const featureKey = "group:g1:features";
   const messageKey = "chat:group--g1:messages";
   const expiryKey = "chat:expiring";
@@ -196,7 +202,7 @@ test("Redis Lua integration: creating a group feature atomically writes its inbo
     featureId: "poll-1"
   });
 
-  const result = JSON.parse(await evalLua(script, [featureKey, messageKey, expiryKey], ["owner", "createPoll", payload, message]));
+  const result = JSON.parse(await evalLua(script, [featureKey, messageKey, expiryKey,"policy:g1","group:g1"], ["owner", "createPoll", payload, message,groupRaw,messageKey]));
   assert.equal(result.result.id, "poll-1");
   assert.equal(await redis(["ZRANGE", messageKey, "0", "-1"]), message, "inbox message is committed with the feature");
   const expiryRows = JSON.parse(await redis(["ZRANGE", expiryKey, "0", "-1"]));
@@ -208,23 +214,25 @@ test("Redis Lua integration: creating a group feature atomically writes its inbo
 test("Redis Lua integration: pinning rejects system/deleted messages and updates valid sorted-set entries", { skip: !enabled }, async () => {
   const script = lua("src/app/api/group/[groupId]/pin/route.ts", "atomicPinUpdate");
   await redis(["FLUSHDB"]);
+  const groupRaw=JSON.stringify({id:"g1",memberIds:["owner","member"]});
+  await redis(["SET","group:g1",groupRaw]);
   const key = "chat:group--g1:messages";
   const normal = JSON.stringify({ id: "m1", senderId: "member", timestamp: 42, text: "hello" });
   const system = JSON.stringify({ id: "sys", senderId: "system", timestamp: 43, text: "join" });
   const deleted = JSON.stringify({ id: "gone", senderId: "member", timestamp: 44, isDeleted: true, text: "gone" });
   await redis(["ZADD", key, "42", normal, "43", system, "44", deleted]);
 
-  const pinned = JSON.parse(await evalLua(script, [key], ["m1", "true", "100", "owner"]));
+  const pinned = JSON.parse(await evalLua(script, [key,"policy:g1","group:g1"], ["m1", "true", "100", "owner",groupRaw]));
   assert.equal(pinned.isPinned, true);
   assert.equal(pinned.pinnedAt, 100);
   assert.equal(pinned.pinnedBy, "owner");
 
-  const systemResult = JSON.parse(await evalLua(script, [key], ["sys", "true", "101", "owner"]));
-  const deletedResult = JSON.parse(await evalLua(script, [key], ["gone", "true", "102", "owner"]));
+  const systemResult = JSON.parse(await evalLua(script, [key,"policy:g1","group:g1"], ["sys", "true", "101", "owner",groupRaw]));
+  const deletedResult = JSON.parse(await evalLua(script, [key,"policy:g1","group:g1"], ["gone", "true", "102", "owner",groupRaw]));
   assert.equal(systemResult.error, "Message cannot be pinned");
   assert.equal(deletedResult.error, "Message cannot be pinned");
 
-  const unpinned = JSON.parse(await evalLua(script, [key], ["m1", "false", "103", "owner"]));
+  const unpinned = JSON.parse(await evalLua(script, [key,"policy:g1","group:g1"], ["m1", "false", "103", "owner",groupRaw]));
   assert.equal(unpinned.isPinned, false);
   assert.equal(unpinned.pinnedAt, undefined);
 });
@@ -248,14 +256,14 @@ test("Redis Lua integration: member add compare-and-sets both the group and the 
   await redis(["SADD", "user:owner:groups", "g-add"]);
 
   // A stale group document returns 0 and must not commit anything.
-  const staleGroup = await evalLua(script, [groupKey, members, messages],
+  const staleGroup = await evalLua(script, [groupKey, members, messages,"policy:g-add",communityKey,"user:new-member:groups","user:new-member:communities"],
     [JSON.stringify({ stale: true }), "addMembers", after, "owner", "g-add", '["new-member"]',
       systemMessage, "false", communityKey, communityAfter, "c-add", communityBefore]);
   assert.equal(staleGroup, "0");
   assert.equal(await redis(["GET", groupKey]), before, "a stale group must not commit");
 
   // A stale community document returns 2 and must not commit the group either.
-  const staleCommunity = await evalLua(script, [groupKey, members, messages],
+  const staleCommunity = await evalLua(script, [groupKey, members, messages,"policy:g-add",communityKey,"user:new-member:groups","user:new-member:communities"],
     [before, "addMembers", after, "owner", "g-add", '["new-member"]',
       systemMessage, "false", communityKey, communityAfter, "c-add", JSON.stringify({ id: "c-add", memberIds: ["stale"] })]);
   assert.equal(staleCommunity, "2");
@@ -264,7 +272,7 @@ test("Redis Lua integration: member add compare-and-sets both the group and the 
   assert.equal(await redis(["SISMEMBER", members, "new-member"]), "0");
 
   // Fresh documents return 1 and commit every write atomically.
-  const committed = await evalLua(script, [groupKey, members, messages],
+  const committed = await evalLua(script, [groupKey, members, messages,"policy:g-add",communityKey,"user:new-member:groups","user:new-member:communities"],
     [before, "addMembers", after, "owner", "g-add", '["new-member"]',
       systemMessage, "false", communityKey, communityAfter, "c-add", communityBefore]);
   assert.equal(committed, "1");
@@ -1202,4 +1210,24 @@ test("SAS inbox is pair scoped, nonce protected, idempotent and invalidated by f
   assert.equal((await call("send","actual-expiry-replay","alice","new6","request","flow6"))[0],-2);
   await redis(["SREM","friends:alice","bob"]);
   assert.equal((await call("pull","removed"))[0],0);
+});
+
+
+test("Redis reserved group blocks alternate plaintext writers before any changes",{skip:!enabled},async()=>{
+  await redis(["FLUSHDB"]);
+  const feature=lua("src/app/api/group/[groupId]/features/route.ts","atomicFeatureUpdate");
+  const pin=lua("src/app/api/group/[groupId]/pin/route.ts","atomicPinUpdate");
+  const add=lua("src/lib/group-atomic-commit.ts","atomicGroupMemberAdd");
+  const group="group:g1",members="group:g1:members",messages="chat:group--g1:messages",policy="policy:g1",features="group:g1:features",expiry="chat:expiring";
+  const raw=JSON.stringify({id:"g1",memberIds:["owner"]});
+  const message=JSON.stringify({id:"m1",senderId:"owner",timestamp:100,text:"fixture"});
+  await redis(["SET",group,raw]);await redis(["SET",policy,"reserved"]);await redis(["ZADD",messages,"100",message]);
+  assert.equal(JSON.parse(await evalLua(feature,[features,messages,expiry,policy,group],["owner","announce","{}",message,raw,messages])).error,"PLAINTEXT_POLICY_BLOCKED");
+  assert.equal(JSON.parse(await evalLua(pin,[messages,policy,group],["m1","true","100","owner",raw])).error,"PLAINTEXT_POLICY_BLOCKED");
+  assert.equal(await evalLua(add,[group,members,messages,policy,group,"user:member:groups"],[raw,"addMembers",raw,"owner","g1",'["member"]',message,"false","","","",""]),"-1");
+  assert.equal(await redis(["GET",group]),raw);
+  assert.equal(await redis(["ZRANGE",messages,"0","-1"]),message);
+  assert.equal(await redis(["EXISTS",features]),"0");
+  assert.equal(await redis(["EXISTS",expiry]),"0");
+  assert.equal(await redis(["SISMEMBER",members,"member"]),"0");
 });

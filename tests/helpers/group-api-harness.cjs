@@ -594,6 +594,8 @@ if (script.includes("issue-password-reset-token-v1")) {
       return [1, args[1]];
     }
     if (script.includes(LUA_FEATURES_SCRIPT_MARKER)) {
+      if(readRaw(keys[3])!=null)return JSON.stringify({error:"PLAINTEXT_POLICY_BLOCKED"});
+      if(readRaw(keys[4])!==args[4])return JSON.stringify({error:"GROUP_CHANGED"});
       const groupId = keys[0].slice("group:".length, -":features".length);
       const userId = args[0];
       const action = args[1];
@@ -748,6 +750,8 @@ if (script.includes("issue-password-reset-token-v1")) {
     }
 
     if (script.includes("Message cannot be pinned")) {
+      if(readRaw(keys[1])!=null)return JSON.stringify({error:"PLAINTEXT_POLICY_BLOCKED"});
+      if(readRaw(keys[2])!==args[4])return JSON.stringify({error:"GROUP_CHANGED"});
       const rows = zsets.get(keys[0]) || [];
       const index = findMessageRowIndex(rows, args[0]);
       if (index < 0) return null;
@@ -776,16 +780,17 @@ if (script.includes("issue-password-reset-token-v1")) {
       if (current !== args[0]) return 0;
       const action = args[1];
       if (action === "addMembers") {
+        if(readRaw(keys[3])!=null)return -1;
         // The community document is compare-and-set checked inside the same
         // script (ARGV[12] carries the raw value the route read). A concurrent
         // community update makes the script return 2 so the route retries on
         // freshly read documents instead of dropping the concurrent change.
-        if (args[8] && readRaw(args[8]) !== args[11]) return 2;
+        if (args[8] && readRaw(keys[4]) !== args[11]) return 2;
         groups.set(groupId, args[2]);
         const addedIds = JSON.parse(args[5]);
-        for (const memberId of addedIds) {
-          sadd(`group:${groupId}:members`, memberId);
-          sadd(`user:${memberId}:groups`, groupId);
+        for (const [index,memberId] of addedIds.entries()) {
+          sadd(keys[1],memberId);
+          sadd(keys[5+index],groupId);
         }
         if (args[6]) {
           const message = parse(args[6]);
@@ -793,8 +798,10 @@ if (script.includes("issue-password-reset-token-v1")) {
           rows.push({ score: message.timestamp, member: args[6] });
           zsets.set(keys[2], rows);
         }
-        if (args[8]) writeRaw(args[8], args[9]);
-        for (const memberId of addedIds) sadd(`user:${memberId}:communities`, args[10]);
+        if (args[8]) {
+          writeRaw(keys[4],args[9]);
+          for(const [index] of addedIds.entries())sadd(keys[5+addedIds.length+index],args[10]);
+        }
         return 1;
       }
       if(readRaw(keys.at(-4))!=null)return -1;
