@@ -21,3 +21,14 @@ test("consent activation remains disabled until security gates are implemented",
   assert.match(script[1], /activationAllowed=false,encryptionActive=false/);
   assert.doesNotMatch(script[1], /redis\.call\("SET",KEYS\[9\]/);
 });
+
+test("signed consent freshness is checked before replay nonce consumption", () => {
+  assert.ok(script);
+  const lua = script[1];
+  const freshness = 'if not signedAt or signedAt~=math.floor(signedAt) or math.abs(now-signedAt)>60000 then return {0,"{}"} end';
+  const nonce = 'redis.call("SET",KEYS[7],"1","EX",180,"NX")';
+  assert.ok(lua.includes("local signedAt=tonumber(ARGV[8])"));
+  assert.ok(lua.includes(freshness));
+  assert.ok(lua.indexOf(nonce)>lua.indexOf(freshness));
+  assert.ok(source.includes("request.action,String(request.timestamp),"));
+});
