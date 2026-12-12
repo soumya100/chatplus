@@ -17,11 +17,11 @@ test("signed device events bind recipient, ciphertext, action, session and fresh
   const own={deviceId:"alice-device",ed25519:Buffer.from(publicKey.export({format:"jwk"}).x,"base64url").toString("base64").replace(/=+$/,""),curve25519:key(1),revokedAt:null};
   const peer={deviceId:"bob-device",ed25519:key(2),curve25519:key(3),revokedAt:null};
   const now=Date.now(),origin="https://fixture.example";
-  const req={action:"send",deviceId:own.deviceId,peerAccountId:"bob",peerDeviceId:peer.deviceId,timestamp:now,nonce:"a".repeat(64),eventId:"b".repeat(32),createdAt:now,envelope:{algorithm:"m.olm.v1.curve25519-aes-sha2",senderKey:own.curve25519,recipientKey:peer.curve25519,type:0,body:"Y2lwaGVydGV4dA"}};
+  const req={action:"send",deviceId:own.deviceId,peerAccountId:"bob",peerDeviceId:peer.deviceId,generation:"",timestamp:now,nonce:"a".repeat(64),eventId:"b".repeat(32),createdAt:now,envelope:{algorithm:"m.olm.v1.curve25519-aes-sha2",senderKey:own.curve25519,recipientKey:peer.curve25519,type:0,body:"Y2lwaGVydGV4dA"}};
   const signature=sign(null,Buffer.from(contract.deviceEventStatement(origin,"alice",2,req)),privateKey).toString("base64").replace(/=+$/,"");
   const signed=contract.deviceEventRequestSchema.parse({...req,signature});
   assert.equal(policy.verifyDeviceEventRequest(origin,"alice",2,signed,own,peer,now),true);
-  for(const changed of [{...signed,peerAccountId:"other"},{...signed,eventId:"c".repeat(32)},{...signed,envelope:{...signed.envelope,body:"Y2hhbmdlZA"}},{...signed,envelope:{...signed.envelope,recipientKey:key(4)}}]) assert.equal(policy.verifyDeviceEventRequest(origin,"alice",2,changed,own,peer,now),false);
+  for(const changed of [{...signed,generation:"a".repeat(64)},{...signed,peerAccountId:"other"},{...signed,eventId:"c".repeat(32)},{...signed,envelope:{...signed.envelope,body:"Y2hhbmdlZA"}},{...signed,envelope:{...signed.envelope,recipientKey:key(4)}}]) assert.equal(policy.verifyDeviceEventRequest(origin,"alice",2,changed,own,peer,now),false);
   assert.equal(policy.verifyDeviceEventRequest(origin,"alice",3,signed,own,peer,now),false);
   assert.equal(policy.verifyDeviceEventRequest(origin,"alice",2,signed,own,{...peer,revokedAt:now},now),false);
   assert.equal(policy.verifyDeviceEventRequest(origin,"alice",2,signed,own,peer,now+60001),false);
@@ -35,12 +35,15 @@ test("browser inbox validation binds both devices and reconstructs the original 
   const now=Date.now(), key=n=>Buffer.alloc(32,n).toString("base64").replace(/=+$/,"");
   const own={deviceId:"bob-device",curve25519:key(2)}, peer={deviceId:"alice-device",curve25519:key(1)};
   const envelope={algorithm:"m.olm.v1.curve25519-aes-sha2",senderKey:peer.curve25519,recipientKey:own.curve25519,type:0,body:"Y2lwaGVydGV4dA"};
-  const event={eventId:"a".repeat(32),senderAccountId:"alice",senderDeviceId:peer.deviceId,recipientAccountId:"bob",recipientDeviceId:own.deviceId,state:"pending",queuedAt:now,expiresAt:now+contract.DEVICE_EVENT_RETENTION_MS,fingerprint:"b".repeat(64),envelope,proof:{authVersion:2,timestamp:now,nonce:"c".repeat(64),signature:Buffer.alloc(64,4).toString("base64").replace(/=+$/,""),createdAt:now}};
-  assert.deepEqual(contract.validateDeviceInbox({events:[event],hasMore:false},"bob",own,"alice",peer,now).events[0],event);
+  const event={eventId:"a".repeat(32),senderAccountId:"alice",senderDeviceId:peer.deviceId,recipientAccountId:"bob",recipientDeviceId:own.deviceId,state:"pending",generation:"",queuedAt:now,expiresAt:now+contract.DEVICE_EVENT_RETENTION_MS,fingerprint:"b".repeat(64),envelope,proof:{authVersion:2,timestamp:now,nonce:"c".repeat(64),signature:Buffer.alloc(64,4).toString("base64").replace(/=+$/,""),createdAt:now}};
+  assert.deepEqual(contract.validateDeviceInbox({events:[event],hasMore:false},"bob",own,"alice",peer,"",now).events[0],event);
   assert.equal(contract.reconstructSendProof(event).peerAccountId,"bob");
+  assert.equal(contract.reconstructSendProof(event).generation,"");
+  assert.throws(()=>contract.validateDeviceInbox({events:[event],hasMore:false},"bob",own,"alice",peer,"a".repeat(64),now));
+  assert.equal(contract.deviceEventRequestSchema.safeParse({...event,generation:"invalid"}).success,false);
   assert.deepEqual(contract.extractOlmEnvelope(contract.olmEventContent(envelope),peer.curve25519,own.curve25519),envelope);
-  for(const changed of [{...event,recipientDeviceId:"other-device"},{...event,senderAccountId:"other"},{...event,expiresAt:now},{...event,envelope:{...envelope,senderKey:key(3)}}]) assert.throws(()=>contract.validateDeviceInbox({events:[changed],hasMore:false},"bob",own,"alice",peer,now));
-  assert.throws(()=>contract.validateDeviceInbox({events:[event,event],hasMore:false},"bob",own,"alice",peer,now));
+  for(const changed of [{...event,recipientDeviceId:"other-device"},{...event,senderAccountId:"other"},{...event,expiresAt:now},{...event,envelope:{...envelope,senderKey:key(3)}}]) assert.throws(()=>contract.validateDeviceInbox({events:[changed],hasMore:false},"bob",own,"alice",peer,"",now));
+  assert.throws(()=>contract.validateDeviceInbox({events:[event,event],hasMore:false},"bob",own,"alice",peer,"",now));
   assert.throws(()=>contract.extractOlmEnvelope(contract.olmEventContent(envelope),peer.curve25519,key(3)));
 });
 

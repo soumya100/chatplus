@@ -35,7 +35,7 @@ export async function GET(req:Request){
     if(!session?.user?.id||session.user.mfaPending)return json({message:"Unauthorized"},401)
     const origin=deviceRegistryOrigin()
     if(!origin||new URL(req.url).origin!==origin||process.env.E2EE_KEY_DISTRIBUTION_ENABLED!=="true"||
-       process.env.E2EE_DEVICE_EVENTS_ENABLED!=="true"||process.env.E2EE_EXPERIMENTAL_MESSAGES_ENABLED!=="true"||
+       process.env.E2EE_DEVICE_EVENTS_ENABLED!=="true"||
        !Number.isSafeInteger(session.user.authVersion)||Number(session.user.authVersion)<0)return json({message:"Experimental messaging unavailable."},403)
     const peer=new URL(req.url).searchParams.get("peerAccountId")||""
     if(!/^[A-Za-z0-9_-]{1,128}$/.test(peer)||peer===session.user.id)return json({message:"Invalid peer."},400)

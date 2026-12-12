@@ -378,10 +378,10 @@ async function pruneJournal() {
     })
   } finally { db.close() }
 }
-async function eventRequest(machine: Machine, scope: string, actor: string, version: number, own: EnrollmentPublicIdentity, target: string, peerId: string, action: "send" | "pull" | "ack", payload?: {eventId: string; createdAt?: number; envelope?: DeviceEnvelope}) {
+async function eventRequest(machine: Machine, scope: string, actor: string, version: number, own: EnrollmentPublicIdentity, target: string, peerId: string, generation: string, action: "send" | "pull" | "ack", payload?: {eventId: string; createdAt?: number; envelope?: DeviceEnvelope}) {
   if (!Number.isSafeInteger(version) || version < 0) throw new Error("Invalid device session.")
   const sdk = await import("@matrix-org/matrix-sdk-crypto-wasm")
-  const proof: DeviceEventProof = { action, deviceId: own.deviceId, peerAccountId: target, peerDeviceId: peerId,
+  const proof: DeviceEventProof = { action, deviceId: own.deviceId, peerAccountId: target, peerDeviceId: peerId, generation,
     timestamp: Date.now(), nonce: hex(crypto.getRandomValues(new Uint8Array(32))), ...payload }
   const signature = (await machine.sign(deviceEventStatement(location.origin, actor, version, proof))).getSignature(new sdk.UserId("@u_" + scope + ":chatplus.invalid"), new sdk.DeviceKeyId("ed25519:" + own.deviceId))
   if (!signature) throw new Error("Unable to sign device event.")
@@ -418,7 +418,8 @@ export async function sendDeviceProbe(accountId: string, target: string, targetI
   const result = await withRegisteredBrowser(accountId, async (scope, identity, _devices, machine, version) => {
     const {peer, device} = await matchedPeer(machine, scope, identity, accountId, version, target, targetId)
     await pruneJournal()
-    const key = JSON.stringify(["out", scope, identity.deviceId, target, targetId])
+    const {generation}=await experimentalRoomContext(accountId,target)
+    const key = JSON.stringify(["out", scope, identity.deviceId, target, targetId,generation])
     let pending = await journalRead<PendingProbe>(key)
     if (!pending) {
       const eventId = hex(crypto.getRandomValues(new Uint8Array(16)))
@@ -427,7 +428,7 @@ export async function sendDeviceProbe(accountId: string, target: string, targetI
       await journalWrite(key, pending)
     }
     if (pending.envelope.senderKey !== identity.curve25519 || pending.envelope.recipientKey !== peer.curve25519) throw new Error("Pending diagnostic identity changed.")
-    const reply = await eventRequest(machine, scope, accountId, version, identity, target, targetId, "send", pending)
+    const reply = await eventRequest(machine, scope, accountId, version, identity, target, targetId, generation, "send", pending)
     if (reply.state !== "pending" && reply.state !== "acknowledged") throw new Error("Invalid device queue receipt.")
     await journalWrite(key, undefined)
     return "Encrypted diagnostic accepted by the queue. Recipient decryption is not yet confirmed."
@@ -445,13 +446,14 @@ export async function receiveDeviceProbes(accountId: string, target: string, tar
     const {peer, user, device} = await matchedPeer(machine, scope, identity, accountId, version, target, targetId)
     const sdk = await import("@matrix-org/matrix-sdk-crypto-wasm")
     await pruneJournal()
-    const raw = await eventRequest(machine, scope, accountId, version, identity, target, targetId, "pull")
-    const page = validateDeviceInbox(raw, accountId, identity, target, peer)
+    const {generation,roomId:expectedRoom}=await experimentalRoomContext(accountId,target)
+    const raw = await eventRequest(machine, scope, accountId, version, identity, target, targetId, generation, "pull")
+    const page = validateDeviceInbox(raw, accountId, identity, target, peer,generation)
     let count = 0
-    const expectedRoom = await experimentalRoomId(accountId,target)
     for (const event of page.events) {
       await verifyIncomingProbe(event, peer)
-      const key = JSON.stringify(["in", scope, identity.deviceId, target, targetId, event.eventId])
+      if(await experimentalRoomId(accountId,target)!==expectedRoom)throw new Error("Experimental room changed.")
+      const key = JSON.stringify(["in", scope, identity.deviceId, target, targetId,generation,event.eventId])
       let receipt = await journalRead<ProbeReceipt>(key)
       if (receipt && receipt.fingerprint !== event.fingerprint) throw new Error("Conflicting device event identity.")
       if (!receipt) {
@@ -504,10 +506,10 @@ export async function receiveDeviceProbes(accountId: string, target: string, tar
       if(receipt.response){
         const response=receipt.response
         if(response.envelope.senderKey!==identity.curve25519||response.envelope.recipientKey!==peer.curve25519)throw new Error("Stored receipt device identity changed.")
-        const queued=await eventRequest(machine,scope,accountId,version,identity,target,targetId,"send",response)
+        const queued=await eventRequest(machine,scope,accountId,version,identity,target,targetId,generation,"send",response)
         if(queued.state!=="pending"&&queued.state!=="acknowledged")throw new Error("Invalid encrypted receipt queue response.")
       }
-      const ack = await eventRequest(machine, scope, accountId, version, identity, target, targetId, "ack", {eventId:event.eventId})
+      const ack = await eventRequest(machine, scope, accountId, version, identity, target, targetId, generation, "ack", {eventId:event.eventId})
       if (ack.state !== "acknowledged") throw new Error("Invalid device acknowledgement.")
       count++
     }
@@ -518,7 +520,7 @@ export async function receiveDeviceProbes(accountId: string, target: string, tar
 }
 
 
-async function experimentalRoomId(accountId: string, target: string, signal?:AbortSignal) {
+async function experimentalRoomContext(accountId: string, target: string, signal?:AbortSignal) {
   if (accountId === target) throw new Error("Test room requires a distinct peer.")
   const response=await fetch("/api/e2ee/experimental-messages?peerAccountId="+encodeURIComponent(target),{credentials:"same-origin",cache:"no-store",signal})
   if(!response.ok)throw new Error("Experimental room unavailable.")
@@ -526,7 +528,10 @@ async function experimentalRoomId(accountId: string, target: string, signal?:Abo
   const bytes = new TextEncoder().encode(experimentalRoomInput(location.origin,accountId,target,context.generation))
   const expected="!chatplus-test-" + hex(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes))) + ":chatplus.invalid"
   if(context.peerAccountId!==target||context.roomId!==expected)throw new Error("Unexpected experimental room identity.")
-  return expected
+  return context
+}
+async function experimentalRoomId(accountId:string,target:string,signal?:AbortSignal){
+  return (await experimentalRoomContext(accountId,target,signal)).roomId
 }
 type RoomKeyBatch = {
   createdAt: number
@@ -557,7 +562,7 @@ export async function shareExperimentalRoomKey(accountId: string, target: string
       if (!device.isLocallyTrusted()) throw new Error("SDK did not accept compared device trust.")
     }
     await pruneJournal()
-    const roomId = await experimentalRoomId(accountId,target)
+    const {roomId,generation}=await experimentalRoomContext(accountId,target)
     const key = JSON.stringify(["test-room-out",scope,identity.deviceId,target,roomId])
     let batch = await journalRead<RoomKeyBatch>(key)
     if (batch && (batch.roomId !== roomId || JSON.stringify(batch.recipients) !== JSON.stringify(snapshot))) throw new Error("Pending test room-key recipient set changed. No further keys sent; allow the old batch to expire.")
@@ -583,7 +588,7 @@ export async function shareExperimentalRoomKey(accountId: string, target: string
         const expected = snapshot.find(item=>item.deviceId===recipient.deviceId)
         if (!expected || recipient.envelope.senderKey!==identity.curve25519 || recipient.envelope.recipientKey!==expected.curve25519) throw new Error("Stored room-key recipient identity changed.")
         const {eventId,createdAt,envelope}=recipient
-        const reply=await eventRequest(machine,scope,accountId,version,identity,target,recipient.deviceId,"send",{eventId,createdAt,envelope})
+        const reply=await eventRequest(machine,scope,accountId,version,identity,target,recipient.deviceId,generation,"send",{eventId,createdAt,envelope})
         if (reply.state!=="pending" && reply.state!=="acknowledged") throw new Error("Invalid room-key queue receipt.")
       }
       // The server accepted every intended packet. This is not recipient
@@ -768,7 +773,7 @@ export async function challengeExperimentalSession(accountId:string,target:strin
     if(!directory.devices.length||directory.devices.some(d=>d.comparison!=="matched"))throw new Error("Compare all current peer devices.")
     const snapshot=recipientSnapshot(directory.devices)
     const recipient=snapshot.find(d=>d.deviceId===targetId)
-    const roomId=await experimentalRoomId(accountId,target)
+    const {roomId,generation}=await experimentalRoomContext(accountId,target)
     const marker=await journalRead<TestSessionMarker>(JSON.stringify(["test-session",scope,identity.deviceId,target,roomId]))
     if(!recipient||!marker||marker.expiresAt<=Date.now()||JSON.stringify(marker.recipients)!==JSON.stringify(snapshot))throw new Error("Rotate and exchange the test room key for current devices first.")
     const device=await machine.getDevice(new sdk.UserId(directory.user),new sdk.DeviceId(targetId))
@@ -789,7 +794,7 @@ export async function challengeExperimentalSession(accountId:string,target:strin
       await journalWrite(key,evidence)
     }
     if(evidence.packet.envelope.senderKey!==identity.curve25519||evidence.packet.envelope.recipientKey!==recipient.curve25519)throw new Error("Stored challenge identity changed.")
-    const reply=await eventRequest(machine,scope,accountId,version,identity,target,targetId,"send",evidence.packet)
+    const reply=await eventRequest(machine,scope,accountId,version,identity,target,targetId,generation,"send",evidence.packet)
     if(reply.state!=="pending"&&reply.state!=="acknowledged")throw new Error("Invalid challenge queue receipt.")
     return "Encrypted session challenge queued. The recipient must retrieve test events, then retrieve the response on this browser."
   })
