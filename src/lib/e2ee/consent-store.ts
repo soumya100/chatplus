@@ -36,12 +36,14 @@ end
 if not active(KEYS[3],ARGV[4],ARGV[5],ARGV[6]) then return {0,"{}"} end
 local action=ARGV[7]
 if action~="status" and action~="propose" and action~="accept" and action~="cancel" then return {0,"{}"} end
-if not redis.call("SET",KEYS[7],"1","EX",180,"NX") then return {-1,"{}"} end
 local generation=redis.call("GET",KEYS[10]) or "legacy"
 -- Use Redis server time for security decisions, not the caller's clock.
 -- The signed request timestamp is validated in verifyConsent before this script.
 local clock=redis.call("TIME")
 local now=tonumber(clock[1])*1000+math.floor(tonumber(clock[2])/1000)
+local signedAt=tonumber(ARGV[8])
+if not signedAt or signedAt~=math.floor(signedAt) or math.abs(now-signedAt)>60000 then return {0,"{}"} end
+if not redis.call("SET",KEYS[7],"1","EX",180,"NX") then return {-1,"{}"} end
 local offer=ARGV[9]
 local function rosterMatches(key,expected)
   if type(expected)~="table" or #expected<1 or #expected>10 then return false end
@@ -179,7 +181,7 @@ export async function processConsent(origin:string,actor:string,version:number,r
     "e2ee:conversation-consent:"+digest(JSON.stringify([origin,...[actor,peer].sort()])),conversationPolicyKey([actor,peer].sort().join("--")),friendshipGenerationKey(actor,peer),
     `chat:${canonical}:messages`,`chat:${reverse}:messages`,`chat:${canonical}:delivery:outbox`,`chat:${reverse}:delivery:outbox`,
     ...bundles.map(d=>"e2ee:initial-keys:"+digest(JSON.stringify([d.accountId,d.deviceId]))),legacyUploadWatermarkKey(canonical)]
-  const [status,raw]=await db.eval(consentAtomic,keys,[actor,peer,String(version),own.deviceId,own.ed25519,own.curve25519,request.action,String(Date.now()),
+  const [status,raw]=await db.eval(consentAtomic,keys,[actor,peer,String(version),own.deviceId,own.ed25519,own.curve25519,request.action,String(request.timestamp),
     "offerId" in request?request.offerId:"","ownRoster" in request?JSON.stringify(request.ownRoster):"[]",
     "peerRoster" in request?JSON.stringify(request.peerRoster):"[]",String(CONSENT_TTL_MS),JSON.stringify(bundles)]) as [number|string,unknown]
   if(Number(status)!==1)return {status:Number(status),body:{}}
