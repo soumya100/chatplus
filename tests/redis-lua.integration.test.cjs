@@ -1151,7 +1151,7 @@ test("E2EE consent requires both distinct participants and exact rosters, expire
   async function call(action,nonce,actor="alice",id=offer,time=now,generation=currentGeneration,confirmations=[]){
     const peer=actor==="alice"?"bob":"alice",own=actor==="alice"?a:b,other=actor==="alice"?b:a;
     const keys=["user:"+actor,"user:"+peer,"registry:"+actor,"registry:"+peer,"friends:"+actor,"friends:"+peer,"nonce:"+nonce,"consent:fixture","policy:fixture","friendship:fixture","chat:a--b:messages","chat:b--a:messages","chat:a--b:outbox","chat:b--a:outbox","bundle:alice","bundle:bob","upload:watermark"];
-    const args=[actor,peer,actor==="alice"?"2":"3",own.deviceId,own.ed25519,own.curve25519,action,String(time),id,JSON.stringify([pub(own)]),JSON.stringify([pub(other)]),String(ttl),JSON.stringify([{accountId:"alice",deviceId:a.deviceId,matrixUser:"@alice:test"},{accountId:"bob",deviceId:b.deviceId,matrixUser:"@bob:test"}]),generation,JSON.stringify(confirmations),"test-room"];
+    const args=[actor,peer,actor==="alice"?"2":"3",own.deviceId,own.ed25519,own.curve25519,action,String(time),id,JSON.stringify([pub(own)]),JSON.stringify([pub(other)]),String(ttl),JSON.stringify([{accountId:"alice",deviceId:a.deviceId,matrixUser:"@alice:test"},{accountId:"bob",deviceId:b.deviceId,matrixUser:"@bob:test"}]),generation,JSON.stringify(confirmations),"test-room",require("node:crypto").randomBytes(16).toString("hex")];
     const [status,body]=(await evalLua(script,keys,args)).split("\n");return [Number(status),JSON.parse(body)];
   }
   assert.equal((await call("status","initial"))[1].state,"none");
@@ -1172,7 +1172,7 @@ test("E2EE consent requires both distinct participants and exact rosters, expire
   assert.deepEqual(ready.readiness,{mutualConsent:true,signedSessionReadiness:false,publishedDeviceKeys:true,legacyHistoryEmpty:true,legacyOutboxEmpty:true,legacyUploadWindowClear:true});
   assert.equal(ready.activationAllowed,false);
   const agreed=JSON.parse(await redis(["GET","consent:fixture"]));
-  const confirmation=(sender,recipient,recipientAuthVersion)=>({generation:currentGeneration,roomId:"test-room",sessionId:"session-"+sender.deviceId,senderDeviceId:sender.deviceId,recipientDeviceId:recipient.deviceId,sender:pub(sender),recipient:pub(recipient),recipientAuthVersion,signedAt:agreed.acceptedAt,expiresAt:agreed.acceptedAt+300000});
+  const confirmation=(sender,recipient,recipientAuthVersion)=>({readinessEpoch:agreed.readinessEpoch,generation:currentGeneration,roomId:"test-room",sessionId:"session-"+sender.deviceId,senderDeviceId:sender.deviceId,recipientDeviceId:recipient.deviceId,sender:pub(sender),recipient:pub(recipient),recipientAuthVersion,signedAt:agreed.acceptedAt,expiresAt:agreed.acceptedAt+300000});
   const ab=confirmation(a,b,3),ba=confirmation(b,a,2);
   assert.equal((await call("attest","wrong-offer","alice","wrong",now,currentGeneration,[ab]))[0],-2);
   assert.equal((await call("attest","old-version","alice",offer,now,currentGeneration,[{...ab,recipientAuthVersion:1}]))[0],-3);
@@ -1181,6 +1181,16 @@ test("E2EE consent requires both distinct participants and exact rosters, expire
   const complete=(await call("attest","bob-evidence","bob",offer,now,currentGeneration,[ba]))[1];
   assert.equal(complete.readiness.signedSessionReadiness,true);
   assert.equal(complete.activationAllowed,false);
+  assert.equal(await redis(["EXISTS","policy:fixture"]),"0");
+  const invalidated=(await call("invalidate","rotate","bob"))[1];
+  assert.equal(invalidated.state,"agreed");
+  assert.equal(invalidated.readiness.mutualConsent,true);
+  assert.equal(invalidated.readiness.signedSessionReadiness,false);
+  assert.notEqual(invalidated.readinessEpoch,agreed.readinessEpoch);
+  assert.equal((await call("attest","replay-after-rotate","alice",offer,now,currentGeneration,[ab]))[0],-3);
+  assert.equal((await call("attest","fresh-a","alice",offer,now,currentGeneration,[{...ab,readinessEpoch:invalidated.readinessEpoch}]))[1].readiness.signedSessionReadiness,false);
+  assert.equal((await call("attest","fresh-b","bob",offer,now,currentGeneration,[{...ba,readinessEpoch:invalidated.readinessEpoch}]))[1].readiness.signedSessionReadiness,true);
+  assert.equal((await call("readiness-context","read-context"))[1].readinessEpoch,invalidated.readinessEpoch);
   assert.equal(await redis(["EXISTS","policy:fixture"]),"0");
   const stored=JSON.parse(await redis(["GET","consent:fixture"]));
   stored.attestations.alice[a.deviceId][0].expiresAt=Date.now()-1;

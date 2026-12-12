@@ -15,7 +15,7 @@ const key=n=>Buffer.alloc(32,n).toString("base64").replace(/=+$/,"");
 const sender={deviceId:"alice-device",curve25519:key(1)};
 const recipient={deviceId:"bob-device",ed25519:key(2),curve25519:key(3)};
 const now=Date.now();
-const meta={challengeId:"a".repeat(32),roomId:"!chatplus-test-"+"b".repeat(64)+":chatplus.invalid",sessionId:key(4),senderDeviceId:sender.deviceId,recipientDeviceId:recipient.deviceId,expiresAt:now+600000};
+const meta={readinessEpoch:"a".repeat(32),challengeId:"a".repeat(32),roomId:"!chatplus-test-"+"b".repeat(64)+":chatplus.invalid",sessionId:key(4),senderDeviceId:sender.deviceId,recipientDeviceId:recipient.deviceId,expiresAt:now+600000};
 const value={...meta,secret:"f".repeat(64)};
 const ciphertext={algorithm:"m.megolm.v1.aes-sha2",ciphertext:"Y2lwaGVydGV4dA",device_id:sender.deviceId,sender_key:sender.curve25519,session_id:meta.sessionId};
 const commitment=v=>createHash("sha256").update(c.sessionCommitmentInput("https://fixture.example","alice","bob",v)).digest("hex");
@@ -28,7 +28,7 @@ test("session challenge binds room, native Megolm session, sender and intended r
 });
 test("challenge commitment changes with secret, session, account, expiry and device",()=>{
   assert.equal(c.sessionSecretSchema.parse(value).secret,value.secret);
-  for(const changed of [{...value,secret:"e".repeat(64)},{...value,challengeId:"e".repeat(32)},{...value,sessionId:key(6)},{...value,recipientDeviceId:"other-device"},{...value,expiresAt:meta.expiresAt+1}]){
+  for(const changed of [{...value,readinessEpoch:"b".repeat(32)},{...value,secret:"e".repeat(64)},{...value,challengeId:"e".repeat(32)},{...value,sessionId:key(6)},{...value,recipientDeviceId:"other-device"},{...value,expiresAt:meta.expiresAt+1}]){
     assert.notEqual(commitment(changed),commitment(value));
   }
   assert.notEqual(c.sessionCommitmentInput("https://fixture.example","alice","bob",value),c.sessionCommitmentInput("https://fixture.example","bob","alice",value));
@@ -60,7 +60,7 @@ test("readiness requires an exact signed recipient attestation, not just a local
   assert.equal(c.sessionConfirmationCurrent(evidence,binding,now),true);
   assert.equal(verify(null,Buffer.from(statement(confirmation)),publicKey,Buffer.from(signature,"base64")),true);
   assert.equal(c.sessionConfirmationCurrent({...evidence,confirmation:undefined},binding,now),false);
-  for(const changed of [{...confirmation,generation:"b".repeat(64)},{...confirmation,commitment:"e".repeat(64)},{...confirmation,sender:{...actualSender,ed25519:key(9)}},{...confirmation,recipient:{...actualRecipient,curve25519:key(9)}},{...confirmation,signedAt:meta.expiresAt}]){
+  for(const changed of [{...confirmation,readinessEpoch:"b".repeat(32)},{...confirmation,generation:"b".repeat(64)},{...confirmation,commitment:"e".repeat(64)},{...confirmation,sender:{...actualSender,ed25519:key(9)}},{...confirmation,recipient:{...actualRecipient,curve25519:key(9)}},{...confirmation,signedAt:meta.expiresAt}]){
     assert.equal(c.sessionConfirmationCurrent({...evidence,confirmation:changed},binding,now),false);
     assert.equal(verify(null,Buffer.from(statement(changed)),publicKey,Buffer.from(signature,"base64")),false);
   }

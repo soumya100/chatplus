@@ -30,12 +30,13 @@ export async function POST(req:Request){
     if(!session?.user?.id||session.user.mfaPending)return json({message:"Unauthorized"},401)
     const origin=deviceRegistryOrigin()
     if(!origin||req.headers.get("origin")!==origin||process.env.E2EE_KEY_DISTRIBUTION_ENABLED!=="true"||
-      process.env.E2EE_DEVICE_EVENTS_ENABLED!=="true"||process.env.E2EE_EXPERIMENTAL_MESSAGES_ENABLED!=="true"||
-      process.env.E2EE_CONSENT_ENABLED!=="true"||!Number.isSafeInteger(session.user.authVersion)||Number(session.user.authVersion)<0)return json({message:"Experimental consent unavailable."},403)
-    if(!(await rateLimit(session.user.id,"e2ee-consent",{limit:20,windowSeconds:60})).success)return json({message:"Too many requests."},429)
+      process.env.E2EE_DEVICE_EVENTS_ENABLED!=="true"||!Number.isSafeInteger(session.user.authVersion)||Number(session.user.authVersion)<0)return json({message:"Experimental consent unavailable."},403)
     const body=await readRequest(req).catch(()=>null)
     if(!body)return json({message:"Invalid signed consent request."},400)
-    if(body.action!=="status"&&!recentDeviceSession(session.user))return json({message:"Sign in again before changing experimental consent."},403)
+    const maintenance=body.action==="readiness-context"||body.action==="invalidate"
+    if(!maintenance&&(process.env.E2EE_EXPERIMENTAL_MESSAGES_ENABLED!=="true"||process.env.E2EE_CONSENT_ENABLED!=="true"))return json({message:"Experimental consent unavailable."},403)
+    if(!(await rateLimit(session.user.id,maintenance?"e2ee-readiness-maintenance":"e2ee-consent",{limit:maintenance?60:20,windowSeconds:60})).success)return json({message:"Too many requests."},429)
+    if(!maintenance&&body.action!=="status"&&!recentDeviceSession(session.user))return json({message:"Sign in again before changing experimental consent."},403)
     const result=await processConsent(origin,session.user.id,session.user.authVersion!,body)
     if(result.status===-1)return json({message:"Signed consent request already used."},409)
     if(result.status===-2)return json({message:"Consent proposal changed. Refresh consent status."},409)

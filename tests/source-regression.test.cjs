@@ -1188,3 +1188,13 @@ test("session readiness verifies a durable recipient signature before counting e
   assert.match(browser,/crypto\.subtle\.verify\("Ed25519",key,decodeB64\(confirmation\.signature\)/);
   assert.match(browser,/if\(await verifiedSessionConfirmation\(accountId,target,evidence,\{roomId,sessionId:marker\.sessionId,/);
 });
+
+
+test("readiness epoch rotates before explicit session recovery and is checked at commit",()=>{
+  const browser=read("src/lib/e2ee/browser-enrollment.ts");
+  const store=read("src/lib/e2ee/consent-store.ts");
+  assert.match(store,/current\.readinessEpoch=ARGV\[17\]/);
+  assert.match(store,/c\.readinessEpoch~=current\.readinessEpoch/);
+  assert.match(browser,/await readinessMaintenance\(machine,scope,accountId,version,identity,target,generation,"invalidate"\)\s+await journalWrite\(markerKey,undefined\)/);
+  assert.match(browser,/readinessEpoch:current\.readinessEpoch/);
+});

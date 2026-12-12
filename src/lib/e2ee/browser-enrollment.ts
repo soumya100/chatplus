@@ -472,6 +472,7 @@ export async function receiveDeviceProbes(accountId: string, target: string, tar
         // ambiguous event. Never discard an unattempted or completed event.
         if(receipt||!intent)continue
         const markerKey=JSON.stringify(["test-session",scope,identity.deviceId,target,expectedRoom])
+        await readinessMaintenance(machine,scope,accountId,version,identity,target,generation,"invalidate")
         await journalWrite(markerKey,undefined)
         const discarded=await eventRequest(machine,scope,accountId,version,identity,target,targetId,generation,"discard",{eventId:event.eventId,fingerprint:event.fingerprint})
         if(discarded.state!=="discarded")throw new Error("Invalid interrupted event recovery receipt.")
@@ -512,7 +513,7 @@ export async function receiveDeviceProbes(accountId: string, target: string, tar
             if(payload.type!==SESSION_CHALLENGE_TYPE||!sameSession(secret,challenge))throw new Error("Unexpected decrypted session challenge.")
             const sender={deviceId:peer.deviceId,ed25519:peer.ed25519,curve25519:peer.curve25519}
             const recipient={deviceId:identity.deviceId,ed25519:identity.ed25519,curve25519:identity.curve25519}
-            const metadata=sessionChallengeMetadata.parse({challengeId:secret.challengeId,roomId:secret.roomId,sessionId:secret.sessionId,senderDeviceId:secret.senderDeviceId,recipientDeviceId:secret.recipientDeviceId,expiresAt:secret.expiresAt})
+            const metadata=sessionChallengeMetadata.parse({readinessEpoch:secret.readinessEpoch,challengeId:secret.challengeId,roomId:secret.roomId,sessionId:secret.sessionId,senderDeviceId:secret.senderDeviceId,recipientDeviceId:secret.recipientDeviceId,expiresAt:secret.expiresAt})
             const proof={...metadata,generation,sender,recipient,commitment:await sha256Text(sessionCommitmentInput(location.origin,target,accountId,secret)),recipientAuthVersion:version,signedAt:Date.now()}
             if(proof.signedAt<metadata.expiresAt){
               const signature=(await machine.sign(sessionConfirmationStatement(location.origin,target,accountId,proof))).getSignature(new sdk.UserId("@u_"+scope+":chatplus.invalid"),new sdk.DeviceKeyId("ed25519:"+identity.deviceId))
@@ -615,6 +616,7 @@ export async function shareExperimentalRoomKey(accountId: string, target: string
     if(decision==="no-recovery")throw new Error("No interrupted test room-key exchange exists.")
     if(decision==="blocked")throw new Error("Room-key exchange was interrupted. Recover the exchange explicitly to rotate a fresh test session.")
     if(decision==="restart"){
+      await readinessMaintenance(machine,scope,accountId,version,identity,target,generation,"invalidate")
       // Do not replay a potentially consumed native request. Clear only the
       // experimental batch and its readiness marker; preserve pending messages.
       await journalUpdate([[key,undefined],[markerKey,undefined]])
@@ -624,6 +626,7 @@ export async function shareExperimentalRoomKey(accountId: string, target: string
     if (!batch) {
       if (await machine.getMissingSessions([new sdk.UserId(directory.user)])) throw new Error("Prepare peer sessions before exchanging a test room key.")
       const room = new sdk.RoomId(roomId)
+      if(decision!=="restart")await readinessMaintenance(machine,scope,accountId,version,identity,target,generation,"invalidate")
       await journalWrite(markerKey,undefined)
       await machine.invalidateGroupSession(room)
       const settings = new sdk.EncryptionSettings()
@@ -715,7 +718,11 @@ export async function sendExperimentalMessage(accountId:string,target:string,tex
       const eventId=hex(crypto.getRandomValues(new Uint8Array(16)))
       const body=testMessageContent.parse({msgtype:"m.text",body:text?.trim(),chatplus_event_id:eventId})
       const content=megolmCiphertextSchema.parse(JSON.parse(await machine.encryptRoomEvent(new sdk.RoomId(roomId),"m.room.message",JSON.stringify(body))))
-      if(content.session_id!==marker.sessionId||content.device_id!==identity.deviceId||content.sender_key!==identity.curve25519) throw new Error("SDK session changed. Rotate the test room key before sending.")
+      if(content.session_id!==marker.sessionId||content.device_id!==identity.deviceId||content.sender_key!==identity.curve25519){
+        await journalUpdate([[JSON.stringify(["test-session",scope,identity.deviceId,target,roomId]),undefined]])
+        await readinessMaintenance(machine,scope,accountId,version,identity,target,directory.context.generation,"invalidate")
+        throw new Error("SDK session changed. Rotate the test room key before sending.")
+      }
       pending={eventId,createdAt:Date.now(),recipients:snapshot,content}
       await journalWrite(key,pending)
     }
@@ -793,6 +800,21 @@ export async function readExperimentalMessages(accountId:string,target:string,si
 }
 
 
+// Signed maintenance is independent of consent opt-in so disabling
+// submission cannot prevent invalidating previously submitted evidence.
+async function readinessMaintenance(machine:Machine,scope:string,actor:string,version:number,identity:EnrollmentPublicIdentity,target:string,generation:string,action:"readiness-context"|"invalidate"){
+  const sdk=await import("@matrix-org/matrix-sdk-crypto-wasm")
+  const proof:ConsentProof={action,deviceId:identity.deviceId,peerAccountId:target,generation,timestamp:Date.now(),nonce:hex(crypto.getRandomValues(new Uint8Array(32)))}
+  const signature=(await machine.sign(consentStatement(location.origin,actor,version,proof))).getSignature(new sdk.UserId("@u_"+scope+":chatplus.invalid"),new sdk.DeviceKeyId("ed25519:"+identity.deviceId))
+  if(!signature)throw new Error("Unable to sign readiness maintenance.")
+  const payload=consentRequestSchema.parse({...proof,signature:signature.toBase64()})
+  const response=await fetch("/api/e2ee/consent",{method:"POST",credentials:"same-origin",cache:"no-store",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload),signal:AbortSignal.timeout(15000)})
+  if(!response.ok)throw new Error("Unable to synchronize readiness. Retry before changing the session.")
+  const status=consentStatusSchema.parse(await response.json())
+  if(status.generation!==generation)throw new Error("Friendship changed during readiness maintenance.")
+  return status
+}
+
 // Signed, non-activating consent. The exact current peer roster must be
 // independently compared before proposing or accepting. The server checks
 // both full active registries again; incomplete public-key directories fail.
@@ -819,10 +841,12 @@ export async function experimentalConsent(accountId:string,target:string,action:
       const snapshot=recipientSnapshot(directory.devices)
       const marker=await journalRead<TestSessionMarker>(JSON.stringify(["test-session",scope,identity.deviceId,target,context.roomId]))
       if(!marker||marker.expiresAt<=Date.now()||JSON.stringify(marker.recipients)!==JSON.stringify(snapshot))throw new Error("Rotate and exchange the current test session first.")
+      const current=await readinessMaintenance(machine,scope,accountId,version,identity,target,context.generation,"readiness-context")
+      if(current.state!=="agreed"||current.offerId!==offerId)throw new Error("Consent changed. Refresh status.")
       const confirmations:SessionConfirmation[]=[]
       for(const recipient of snapshot){
         const evidence=await journalRead<PendingSessionEvidence>(sessionReadinessKey(scope,identity.deviceId,target,recipient.deviceId,context.roomId))
-        if(!evidence?.confirmation||!await verifiedSessionConfirmation(accountId,target,evidence,{roomId:context.roomId,sessionId:marker.sessionId,senderDeviceId:identity.deviceId,sender:identity,recipient,generation:context.generation}))throw new Error("Every peer device must confirm this test session.")
+        if(!evidence?.confirmation||!await verifiedSessionConfirmation(accountId,target,evidence,{roomId:context.roomId,sessionId:marker.sessionId,senderDeviceId:identity.deviceId,sender:identity,recipient,generation:context.generation,readinessEpoch:current.readinessEpoch}))throw new Error("Every peer device must confirm this test session for the current readiness epoch.")
         confirmations.push(evidence.confirmation)
       }
       proof.confirmations=confirmations
@@ -877,16 +901,22 @@ export async function challengeExperimentalSession(accountId:string,target:strin
     if(!device||device.ed25519Key?.toBase64()!==recipient.ed25519||device.curve25519Key?.toBase64()!==recipient.curve25519)throw new Error("Compared recipient device unavailable.")
     await pruneJournal()
     const key=sessionReadinessKey(scope,identity.deviceId,target,targetId,roomId)
+    const current=await readinessMaintenance(machine,scope,accountId,version,identity,target,generation,"readiness-context")
+    const readinessEpoch=current.state==="agreed"?current.readinessEpoch:""
     let evidence=await journalRead<PendingSessionEvidence>(key)
-    if(evidence&&!sessionEvidenceCurrent(evidence,{roomId,sessionId:marker.sessionId,senderDeviceId:identity.deviceId,recipient}))evidence=undefined
-    const binding={roomId,sessionId:marker.sessionId,senderDeviceId:identity.deviceId,sender:identity,recipient,generation}
+    if(evidence&&!sessionEvidenceCurrent(evidence,{roomId,sessionId:marker.sessionId,senderDeviceId:identity.deviceId,recipient,readinessEpoch}))evidence=undefined
+    const binding={roomId,sessionId:marker.sessionId,senderDeviceId:identity.deviceId,sender:identity,recipient,generation,readinessEpoch}
     if(await verifiedSessionConfirmation(accountId,target,evidence,binding))return "This recipient has confirmed the current experimental session."
     if(evidence?.confirmedAt||evidence?.confirmation)evidence=undefined
     if(!evidence){
-      const metadata=sessionChallengeMetadata.parse({challengeId:hex(crypto.getRandomValues(new Uint8Array(16))),roomId,sessionId:marker.sessionId,senderDeviceId:identity.deviceId,recipientDeviceId:targetId,expiresAt:Math.min(marker.expiresAt,Date.now()+SESSION_CHALLENGE_TTL_MS)})
+      const metadata=sessionChallengeMetadata.parse({readinessEpoch,challengeId:hex(crypto.getRandomValues(new Uint8Array(16))),roomId,sessionId:marker.sessionId,senderDeviceId:identity.deviceId,recipientDeviceId:targetId,expiresAt:Math.min(marker.expiresAt,Date.now()+SESSION_CHALLENGE_TTL_MS)})
       const value=sessionSecretSchema.parse({...metadata,secret:hex(crypto.getRandomValues(new Uint8Array(32)))})
       const ciphertext=megolmCiphertextSchema.parse(JSON.parse(await machine.encryptRoomEvent(new sdk.RoomId(roomId),SESSION_CHALLENGE_TYPE,JSON.stringify(value))))
-      if(ciphertext.session_id!==marker.sessionId||ciphertext.device_id!==identity.deviceId||ciphertext.sender_key!==identity.curve25519)throw new Error("SDK rotated the session. Exchange the new test key first.")
+      if(ciphertext.session_id!==marker.sessionId||ciphertext.device_id!==identity.deviceId||ciphertext.sender_key!==identity.curve25519){
+        await journalWrite(JSON.stringify(["test-session",scope,identity.deviceId,target,roomId]),undefined)
+        await readinessMaintenance(machine,scope,accountId,version,identity,target,generation,"invalidate")
+        throw new Error("SDK rotated the session. Exchange the new test key first.")
+      }
       const sealed=await device.encryptToDeviceEvent(SESSION_CHALLENGE_TYPE,{...metadata,ciphertext})
       const commitment=await sha256Text(sessionCommitmentInput(location.origin,accountId,target,value))
       evidence={...sessionEvidenceSchema.parse({...metadata,recipient,commitment}),packet:{eventId:hex(crypto.getRandomValues(new Uint8Array(16))),createdAt:Date.now(),envelope:extractOlmEnvelope(JSON.parse(sealed),identity.curve25519,recipient.curve25519)}}
@@ -912,10 +942,12 @@ export async function inspectExperimentalSessionReadiness(accountId:string,targe
     const roomId=directory.context.roomId
     const marker=await journalRead<TestSessionMarker>(JSON.stringify(["test-session",scope,identity.deviceId,target,roomId]))
     if(!marker||marker.expiresAt<=Date.now()||!snapshot.length||directory.devices.some(d=>d.comparison!=="matched")||JSON.stringify(marker.recipients)!==JSON.stringify(snapshot))return "No current compared experimental session. Exchange a new test room key."
+    const current=await readinessMaintenance(machine,scope,accountId,version,identity,target,directory.context.generation,"readiness-context")
+    const readinessEpoch=current.state==="agreed"?current.readinessEpoch:""
     let confirmed=0
     for(const recipient of snapshot){
       const evidence=await journalRead<PendingSessionEvidence>(sessionReadinessKey(scope,identity.deviceId,target,recipient.deviceId,roomId))
-      if(await verifiedSessionConfirmation(accountId,target,evidence,{roomId,sessionId:marker.sessionId,senderDeviceId:identity.deviceId,sender:identity,recipient,generation:directory.context.generation}))confirmed++
+      if(await verifiedSessionConfirmation(accountId,target,evidence,{roomId,sessionId:marker.sessionId,senderDeviceId:identity.deviceId,sender:identity,recipient,generation:directory.context.generation,readinessEpoch}))confirmed++
     }
     if(await experimentalRoomId(accountId,target)!==roomId)throw new Error("Friendship changed during readiness inspection.")
     return confirmed+" of "+snapshot.length+" recipient device(s) confirmed this experimental session. Real chat activation remains unavailable."

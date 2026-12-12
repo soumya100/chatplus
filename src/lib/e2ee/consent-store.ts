@@ -1,4 +1,4 @@
-import {createHash} from "node:crypto"
+import {createHash,randomBytes} from "node:crypto"
 import {db} from "../db"
 import {listRegisteredDevices} from "./device-store"
 import {friendshipGenerationKey} from "./friendship-generation"
@@ -36,7 +36,7 @@ local function active(key,id,ed,curve)
 end
 if not active(KEYS[3],ARGV[4],ARGV[5],ARGV[6]) then return {0,"{}"} end
 local action=ARGV[7]
-if action~="status" and action~="propose" and action~="accept" and action~="cancel" and action~="attest" then return {0,"{}"} end
+if action~="status" and action~="propose" and action~="accept" and action~="cancel" and action~="attest" and action~="readiness-context" and action~="invalidate" then return {0,"{}"} end
 -- Signed epoch, never a server-selected replacement for an old approval.
 local generation=redis.call("GET",KEYS[10]) or ""
 if generation~=ARGV[14] then return {0,"{}"} end
@@ -85,6 +85,14 @@ if current then
     current=nil
   end
 end
+-- Old agreed records lack a server epoch. Discard only their readiness,
+-- never the consent or the persistent deny-plaintext latch.
+local function resetReadiness()
+  current.readinessEpoch=ARGV[17]
+  current.attestations=nil
+  redis.call("SET",KEYS[8],cjson.encode(current),"PX",math.max(1,tonumber(current.expiresAt)-now))
+end
+if current and current.state=="agreed" and (type(current.readinessEpoch)~="string" or #current.readinessEpoch~=32) then resetReadiness() end
 -- Read only: KEYS[11..14] contain both legacy aliases and outboxes;
 -- KEYS[15..] are explicit bundle keys. Never construct Redis keys in Lua.
 local function allPublished()
@@ -134,7 +142,7 @@ local function batchCurrent(batch,sender,receivers,receiverVersion)
   local seen={}
   local session=batch[1].sessionId
   for _,c in ipairs(batch) do
-    if c.generation~=generation or c.roomId~=ARGV[16] or c.sessionId~=session or c.senderDeviceId~=sender.deviceId or
+    if c.readinessEpoch~=current.readinessEpoch or c.generation~=generation or c.roomId~=ARGV[16] or c.sessionId~=session or c.senderDeviceId~=sender.deviceId or
        c.sender.deviceId~=sender.deviceId or c.sender.ed25519~=sender.ed25519 or c.sender.curve25519~=sender.curve25519 or
        c.recipientAuthVersion~=receiverVersion or c.expiresAt<=now or c.expiresAt>now+660000 or c.signedAt>=c.expiresAt or
        c.signedAt>now+60000 or c.signedAt<c.expiresAt-660000 or c.signedAt<current.acceptedAt or seen[c.recipientDeviceId] then return false end
@@ -169,10 +177,17 @@ local function view()
     result.offerId=current.offerId
     result.expiresAt=current.expiresAt
     result.proposedByMe=current.proposedBy==actor
+    if current.state=="agreed" then result.readinessEpoch=current.readinessEpoch end
   end
   return {1,cjson.encode(result)}
 end
-if action=="status" then return view() end
+if action=="status" or action=="readiness-context" then return view() end
+if action=="invalidate" then
+  -- Any current device on either side may revoke preparation evidence.
+  -- This must remain possible even when consent submission is disabled.
+  if current and current.state=="agreed" then resetReadiness() end
+  return view()
+end
 if action=="cancel" then
   if not current or current.offerId~=offer then return {-2,"{}"} end
   redis.call("DEL",KEYS[8])
@@ -212,6 +227,7 @@ if current.state=="agreed" then return view() end
 if current.state~="offered" then return {-2,"{}"} end
 current.state="agreed"
 current.acceptedAt=now
+current.readinessEpoch=ARGV[17]
 current.acceptorDevice=ARGV[4]
 redis.call("SET",KEYS[8],cjson.encode(current),"PX",math.max(1,tonumber(current.expiresAt)-now))
 return view()
@@ -234,7 +250,7 @@ export async function processConsent(origin:string,actor:string,version:number,r
     ...bundles.map(d=>"e2ee:initial-keys:"+digest(JSON.stringify([d.accountId,d.deviceId]))),legacyUploadWatermarkKey(canonical)]
   const [status,raw]=await db.eval(consentAtomic,keys,[actor,peer,String(version),own.deviceId,own.ed25519,own.curve25519,request.action,String(request.timestamp),
     "offerId" in request?request.offerId:"","ownRoster" in request?JSON.stringify(request.ownRoster):"[]",
-    "peerRoster" in request?JSON.stringify(request.peerRoster):"[]",String(CONSENT_TTL_MS),JSON.stringify(bundles),request.generation,request.action==="attest"?JSON.stringify(request.confirmations):"[]",experimentalRoomFor(origin,actor,peer,request.generation)]) as [number|string,unknown]
+    "peerRoster" in request?JSON.stringify(request.peerRoster):"[]",String(CONSENT_TTL_MS),JSON.stringify(bundles),request.generation,request.action==="attest"?JSON.stringify(request.confirmations):"[]",experimentalRoomFor(origin,actor,peer,request.generation),randomBytes(16).toString("hex")]) as [number|string,unknown]
   if(Number(status)!==1)return {status:Number(status),body:{}}
   return {status:1,body:consentStatusSchema.parse(typeof raw==="string"?JSON.parse(raw):raw)}
 }
