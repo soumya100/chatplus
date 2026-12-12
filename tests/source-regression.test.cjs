@@ -991,7 +991,7 @@ test("experimental session readiness requires native decryption and an encrypted
   const contract=read("src/lib/e2ee/session-readiness.ts");
   assert.match(browser,/machine\.encryptRoomEvent\(new sdk\.RoomId\(roomId\),SESSION_CHALLENGE_TYPE/);
   assert.match(browser,/device\.encryptToDeviceEvent\(SESSION_CHALLENGE_TYPE,\{\.\.\.metadata,ciphertext\}\)/);
-  assert.match(browser,/device\.encryptToDeviceEvent\(SESSION_RECEIPT_TYPE,secret\)/);
+  assert.match(browser,/device\.encryptToDeviceEvent\(SESSION_RECEIPT_TYPE,signedSessionReceiptSchema\.parse\(\{\.\.\.secret,confirmation\}\)\)/);
   assert.match(browser,/origin_server_ts:event\.proof\.createdAt,content:challenge\.ciphertext/);
   assert.doesNotMatch(browser,/origin_server_ts:event\.createdAt,content:challenge\.ciphertext/);
   assert.match(browser,/evidence\.commitment!==await sha256Text/);
@@ -1178,4 +1178,13 @@ test("inbound interrupted decryptions cannot be replayed or falsely acknowledged
   assert.match(browser,/generation,"discard",\{eventId:event\.eventId,fingerprint:event\.fingerprint\}/);
   assert.match(store,/item\.state~="pending" and item\.state~=terminal/);
   assert.match(store,/item\.fingerprint~=ARGV\[15\]/);
+});
+
+
+test("session readiness verifies a durable recipient signature before counting evidence",()=>{
+  const browser=read("src/lib/e2ee/browser-enrollment.ts");
+  assert.match(browser,/machine\.sign\(sessionConfirmationStatement\(location\.origin,target,accountId,proof\)\)/);
+  assert.match(browser,/confirmation\.recipientAuthVersion===event\.proof\.authVersion&&await verifiedSessionConfirmation/);
+  assert.match(browser,/crypto\.subtle\.verify\("Ed25519",key,decodeB64\(confirmation\.signature\)/);
+  assert.match(browser,/if\(await verifiedSessionConfirmation\(accountId,target,evidence,\{roomId,sessionId:marker\.sessionId,/);
 });

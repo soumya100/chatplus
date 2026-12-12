@@ -6,7 +6,7 @@ import { distributionStatement, validateDeviceQuery, validatePrekeyClaim, type D
 import {sasSessionIdentity,sasEffectiveExpiry,matchesSasComparison,sasComparisonBinding,extractSasEvent,sasRequestSchema,sasStatement,sasEventIdentity,validateSasPull,reconstructSasSend,sasQueueReceipt,type SasProof,type SasEvent,type QueuedSas} from "./sas-contract"
 import { consentRequestSchema,consentStatement,consentStatusSchema,type ConsentProof,type ConsentStatus } from "./consent-contract"
 import { experimentalMessageRequestSchema, experimentalMessageStatement, experimentalMessageIdentity, experimentalRoomInput, experimentalRoomContextSchema, megolmCiphertextSchema, testMessageContent, validateExperimentalHistory, reconstructExperimentalSend, EXPERIMENTAL_MESSAGE_RETENTION_MS, type ExperimentalMessageProof, type ExperimentalSend, type ExperimentalHistoryEvent } from "./message-contract"
-import { SESSION_CHALLENGE_TYPE,SESSION_RECEIPT_TYPE,SESSION_CHALLENGE_TTL_MS,sessionChallengeMetadata,sessionSecretSchema,sessionEvidenceSchema,sessionCommitmentInput,sameSession,validateSessionChallenge,sessionEvidenceCurrent,type SessionEvidence,type SessionSecret } from "./session-readiness"
+import { SESSION_CHALLENGE_TYPE,SESSION_RECEIPT_TYPE,SESSION_CHALLENGE_TTL_MS,sessionChallengeMetadata,sessionSecretSchema,sessionEvidenceSchema,sessionCommitmentInput,sameSession,validateSessionChallenge,sessionEvidenceCurrent,sessionConfirmationCurrent,sessionConfirmationStatement,sessionConfirmationSchema,signedSessionReceiptSchema,type SessionConfirmation,type SessionEvidence,type SessionSecret } from "./session-readiness"
 import { roomKeyRecoveryDecision,type RoomKeyPacketProgress,type RoomKeyBatchStage } from "./room-key-recovery"
 import { DEVICE_PROBE_TYPE, DEVICE_EVENT_RETENTION_MS, deviceProbeContent, deviceEventStatement, deviceEventIdentity, deviceEventRequestSchema, validateDeviceInbox, reconstructSendProof, olmEventContent, extractOlmEnvelope, validateRoomKeyPackets, validateTestRoomKey, type DeviceEventProof, type DeviceEnvelope, type QueuedDeviceEvent } from "./device-event-contract"
 
@@ -510,11 +510,20 @@ export async function receiveDeviceProbes(accountId: string, target: string, tar
             const payload=JSON.parse(opened.event)
             const secret=sessionSecretSchema.parse(payload.content)
             if(payload.type!==SESSION_CHALLENGE_TYPE||!sameSession(secret,challenge))throw new Error("Unexpected decrypted session challenge.")
-            const sealed=await device.encryptToDeviceEvent(SESSION_RECEIPT_TYPE,secret)
-            response={eventId:hex(crypto.getRandomValues(new Uint8Array(16))),createdAt:Date.now(),envelope:extractOlmEnvelope(JSON.parse(sealed),identity.curve25519,peer.curve25519)}
+            const sender={deviceId:peer.deviceId,ed25519:peer.ed25519,curve25519:peer.curve25519}
+            const recipient={deviceId:identity.deviceId,ed25519:identity.ed25519,curve25519:identity.curve25519}
+            const metadata=sessionChallengeMetadata.parse({challengeId:secret.challengeId,roomId:secret.roomId,sessionId:secret.sessionId,senderDeviceId:secret.senderDeviceId,recipientDeviceId:secret.recipientDeviceId,expiresAt:secret.expiresAt})
+            const proof={...metadata,generation,sender,recipient,commitment:await sha256Text(sessionCommitmentInput(location.origin,target,accountId,secret)),recipientAuthVersion:version,signedAt:Date.now()}
+            if(proof.signedAt<metadata.expiresAt){
+              const signature=(await machine.sign(sessionConfirmationStatement(location.origin,target,accountId,proof))).getSignature(new sdk.UserId("@u_"+scope+":chatplus.invalid"),new sdk.DeviceKeyId("ed25519:"+identity.deviceId))
+              if(!signature)throw new Error("Unable to sign session confirmation.")
+              const confirmation=sessionConfirmationSchema.parse({...proof,signature:signature.toBase64()})
+              const sealed=await device.encryptToDeviceEvent(SESSION_RECEIPT_TYPE,signedSessionReceiptSchema.parse({...secret,confirmation}))
+              response={eventId:hex(crypto.getRandomValues(new Uint8Array(16))),createdAt:Date.now(),envelope:extractOlmEnvelope(JSON.parse(sealed),identity.curve25519,peer.curve25519)}
+            }
           }
         } else if(decrypted.type===SESSION_RECEIPT_TYPE){
-          const value=sessionSecretSchema.parse(decrypted.content)
+          const {confirmation,...value}=signedSessionReceiptSchema.parse(decrypted.content)
           if(value.roomId!==expectedRoom||value.senderDeviceId!==identity.deviceId||value.recipientDeviceId!==peer.deviceId)throw new Error("Unexpected session receipt identity.")
           const marker=await journalRead<TestSessionMarker>(JSON.stringify(["test-session",scope,identity.deviceId,target,expectedRoom]))
           const receiptKey=sessionReadinessKey(scope,identity.deviceId,target,targetId,expectedRoom)
@@ -525,7 +534,11 @@ export async function receiveDeviceProbes(accountId: string, target: string, tar
           if(marker&&marker.expiresAt>Date.now()&&expected&&evidence&&sessionEvidenceCurrent(evidence,{roomId:expectedRoom,sessionId:marker.sessionId,senderDeviceId:identity.deviceId,recipient:expected})&&sameSession(evidence,value)){
             if(expected.ed25519!==peer.ed25519||expected.curve25519!==peer.curve25519||
               evidence.commitment!==await sha256Text(sessionCommitmentInput(location.origin,accountId,target,value)))throw new Error("Session receipt commitment mismatch.")
-            evidenceUpdates.push([receiptKey,{...evidence,confirmedAt:Date.now()}])
+            const candidate={...evidence,confirmedAt:Date.now(),confirmation}
+            const binding={roomId:expectedRoom,sessionId:marker.sessionId,senderDeviceId:identity.deviceId,sender:identity,recipient:expected,generation}
+            // Never promote a receipt from a different authenticated session,
+            // even if a previously encrypted response was retried.
+            if(confirmation.recipientAuthVersion===event.proof.authVersion&&await verifiedSessionConfirmation(accountId,target,candidate,binding))evidenceUpdates.push([receiptKey,candidate])
           }
         } else throw new Error("Unexpected decrypted device event; no acknowledgement sent.")
         receipt={fingerprint:event.fingerprint, expiresAt:event.expiresAt,...(response?{response}:{})}
@@ -823,6 +836,14 @@ const sessionReadinessKey=(scope:string,deviceId:string,target:string,targetId:s
 async function sha256Text(value:string){
   return hex(new Uint8Array(await crypto.subtle.digest("SHA-256",new TextEncoder().encode(value))))
 }
+async function verifiedSessionConfirmation(accountId:string,target:string,evidence:PendingSessionEvidence|undefined,binding:Parameters<typeof sessionConfirmationCurrent>[1]){
+  if(!evidence||!sessionConfirmationCurrent(evidence,binding)||!evidence.confirmation)return false
+  try{
+    const confirmation:SessionConfirmation=sessionConfirmationSchema.parse(evidence.confirmation)
+    const key=await crypto.subtle.importKey("raw",decodeB64(binding.recipient.ed25519),{name:"Ed25519"},false,["verify"])
+    return await crypto.subtle.verify("Ed25519",key,decodeB64(confirmation.signature),new TextEncoder().encode(sessionConfirmationStatement(location.origin,accountId,target,confirmation)))
+  }catch{return false}
+}
 
 // The random challenge is encrypted inside Megolm, then that ciphertext is
 // carried inside authenticated Olm. Only a hash commitment and encrypted
@@ -843,7 +864,9 @@ export async function challengeExperimentalSession(accountId:string,target:strin
     const key=sessionReadinessKey(scope,identity.deviceId,target,targetId,roomId)
     let evidence=await journalRead<PendingSessionEvidence>(key)
     if(evidence&&!sessionEvidenceCurrent(evidence,{roomId,sessionId:marker.sessionId,senderDeviceId:identity.deviceId,recipient}))evidence=undefined
-    if(evidence?.confirmedAt)return "This recipient has confirmed the current experimental session."
+    const binding={roomId,sessionId:marker.sessionId,senderDeviceId:identity.deviceId,sender:identity,recipient,generation}
+    if(await verifiedSessionConfirmation(accountId,target,evidence,binding))return "This recipient has confirmed the current experimental session."
+    if(evidence?.confirmedAt||evidence?.confirmation)evidence=undefined
     if(!evidence){
       const metadata=sessionChallengeMetadata.parse({challengeId:hex(crypto.getRandomValues(new Uint8Array(16))),roomId,sessionId:marker.sessionId,senderDeviceId:identity.deviceId,recipientDeviceId:targetId,expiresAt:Math.min(marker.expiresAt,Date.now()+SESSION_CHALLENGE_TTL_MS)})
       const value=sessionSecretSchema.parse({...metadata,secret:hex(crypto.getRandomValues(new Uint8Array(32)))})
@@ -856,6 +879,10 @@ export async function challengeExperimentalSession(accountId:string,target:strin
     }
     if(evidence.packet.envelope.senderKey!==identity.curve25519||evidence.packet.envelope.recipientKey!==recipient.curve25519)throw new Error("Stored challenge identity changed.")
     const reply=await eventRequest(machine,scope,accountId,version,identity,target,targetId,generation,"send",evidence.packet)
+    if(reply.state==="discarded"){
+      await journalWrite(key,undefined)
+      throw new Error("Peer discarded the interrupted challenge. Start a fresh challenge.")
+    }
     if(reply.state!=="pending"&&reply.state!=="acknowledged")throw new Error("Invalid challenge queue receipt.")
     return "Encrypted session challenge queued. The recipient must retrieve test events, then retrieve the response on this browser."
   })
@@ -873,8 +900,9 @@ export async function inspectExperimentalSessionReadiness(accountId:string,targe
     let confirmed=0
     for(const recipient of snapshot){
       const evidence=await journalRead<PendingSessionEvidence>(sessionReadinessKey(scope,identity.deviceId,target,recipient.deviceId,roomId))
-      if(evidence?.confirmedAt&&evidence.confirmedAt<=Date.now()&&evidence.confirmedAt<evidence.expiresAt&&sessionEvidenceCurrent(evidence,{roomId,sessionId:marker.sessionId,senderDeviceId:identity.deviceId,recipient}))confirmed++
+      if(await verifiedSessionConfirmation(accountId,target,evidence,{roomId,sessionId:marker.sessionId,senderDeviceId:identity.deviceId,sender:identity,recipient,generation:directory.context.generation}))confirmed++
     }
+    if(await experimentalRoomId(accountId,target)!==roomId)throw new Error("Friendship changed during readiness inspection.")
     return confirmed+" of "+snapshot.length+" recipient device(s) confirmed this experimental session. Real chat activation remains unavailable."
   })
   if(result===null)throw new Error("Register this browser first.")

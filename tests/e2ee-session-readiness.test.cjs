@@ -2,7 +2,7 @@ const test=require("node:test");
 const assert=require("node:assert/strict");
 const fs=require("node:fs");
 const ts=require("typescript");
-const {createHash}=require("node:crypto");
+const {createHash,generateKeyPairSync,sign,verify}=require("node:crypto");
 function load(path,overrides={}){
   const code=ts.transpileModule(fs.readFileSync(path,"utf8"),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText;
   const mod={exports:{}};
@@ -44,4 +44,30 @@ test("expired, rotated or changed-device evidence cannot confirm current session
   assert.equal(c.sessionEvidenceCurrent(evidence,{...expected,recipient:{...recipient,ed25519:key(7)}},now),false);
   assert.equal(c.sessionEvidenceCurrent(evidence,{...expected,senderDeviceId:"other-device"},now),false);
   assert.equal(c.sessionEvidenceSchema.safeParse({...evidence,secret:value.secret}).success,false);
+});
+
+
+test("readiness requires an exact signed recipient attestation, not just a local confirmation timestamp",()=>{
+  const {publicKey,privateKey}=generateKeyPairSync("ed25519");
+  const actualRecipient={...recipient,ed25519:Buffer.from(publicKey.export({format:"jwk"}).x,"base64url").toString("base64").replace(/=+$/,"")};
+  const actualSender={...sender,ed25519:key(8)};
+  const binding={roomId:meta.roomId,sessionId:meta.sessionId,senderDeviceId:sender.deviceId,sender:actualSender,recipient:actualRecipient,generation:"a".repeat(64)};
+  const unsigned={...meta,generation:binding.generation,sender:actualSender,recipient:actualRecipient,commitment:commitment(value),recipientAuthVersion:3,signedAt:now};
+  const statement=x=>c.sessionConfirmationStatement("https://fixture.example","alice","bob",x);
+  const signature=sign(null,Buffer.from(statement(unsigned)),privateKey).toString("base64").replace(/=+$/,"");
+  const confirmation=c.sessionConfirmationSchema.parse({...unsigned,signature});
+  const evidence=c.sessionEvidenceSchema.parse({...meta,recipient:actualRecipient,commitment:commitment(value),confirmedAt:now,confirmation});
+  assert.equal(c.sessionConfirmationCurrent(evidence,binding,now),true);
+  assert.equal(verify(null,Buffer.from(statement(confirmation)),publicKey,Buffer.from(signature,"base64")),true);
+  assert.equal(c.sessionConfirmationCurrent({...evidence,confirmation:undefined},binding,now),false);
+  for(const changed of [{...confirmation,generation:"b".repeat(64)},{...confirmation,commitment:"e".repeat(64)},{...confirmation,sender:{...actualSender,ed25519:key(9)}},{...confirmation,recipient:{...actualRecipient,curve25519:key(9)}},{...confirmation,signedAt:meta.expiresAt}]){
+    assert.equal(c.sessionConfirmationCurrent({...evidence,confirmation:changed},binding,now),false);
+    assert.equal(verify(null,Buffer.from(statement(changed)),publicKey,Buffer.from(signature,"base64")),false);
+  }
+  assert.equal(verify(null,Buffer.from(statement({...confirmation,recipientAuthVersion:4})),publicKey,Buffer.from(signature,"base64")),false);
+  assert.equal(c.sessionConfirmationCurrent(evidence,binding,meta.expiresAt),false);
+  assert.equal(c.sessionConfirmationCurrent({...evidence,confirmedAt:now+1},binding,now),false);
+  assert.equal(c.sessionConfirmationSchema.safeParse({...confirmation,secret:value.secret}).success,false);
+  assert.equal(c.signedSessionReceiptSchema.safeParse({...value,confirmation}).success,true);
+  assert.equal(c.signedSessionReceiptSchema.safeParse(value).success,false);
 });
