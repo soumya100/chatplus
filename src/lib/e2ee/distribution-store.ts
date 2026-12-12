@@ -3,6 +3,7 @@ import { db } from "../db"
 import { listRegisteredDevices } from "./device-store"
 import { matrixUserForAccount } from "./prekey-policy"
 import { verifyDistributionRequest, type DistributionRequest } from "./distribution-policy"
+import { friendshipGenerationKey } from "./friendship-generation"
 
 const digest = (value: string) => createHash("sha256").update(value).digest("hex")
 const registry = (account: string) => "e2ee:devices:" + digest(account)
@@ -30,11 +31,24 @@ if not ownRaw then return {0, "{}"} end
 local own = cjson.decode(ownRaw)
 if own.deviceId ~= ARGV[4] or own.ed25519 ~= ARGV[5] or own.curve25519 ~= ARGV[6] or (own.revokedAt and own.revokedAt ~= cjson.null) then return {0, "{}"} end
 if ARGV[7] ~= "query" and ARGV[7] ~= "claim" then return {0, "{}"} end
--- The signed timestamp was checked before EVAL. The replay marker outlives
--- its acceptance window and is created atomically with the claim.
+-- The last two arguments are signed freshness and friendship generation.
+-- The final explicit key is the generation; all bundle/claim offsets use
+-- the last device argument rather than the total argument count.
+local lastDevice=#ARGV-2
+if lastDevice<7 or lastDevice>17 then return {0,"{}"} end
+if ARGV[7]=="claim" and (lastDevice~=8 or #KEYS~=lastDevice+3) then return {0,"{}"} end
+if ARGV[7]=="query" and #KEYS~=lastDevice+1 then return {0,"{}"} end
+local generation=ARGV[#ARGV]
+if ARGV[1]==ARGV[2] then
+  if generation~="" then return {0,"{}"} end
+elseif (redis.call("GET",KEYS[#KEYS]) or "")~=generation then return {0,"{}"} end
+local clock=redis.call("TIME")
+local now=tonumber(clock[1])*1000+math.floor(tonumber(clock[2])/1000)
+local signedAt=tonumber(ARGV[#ARGV-1])
+if not signedAt or signedAt~=math.floor(signedAt) or math.abs(now-signedAt)>60000 then return {0,"{}"} end
 if not redis.call("SET", KEYS[7], "1", "EX", 180, "NX") then return {-1, "{}"} end
 local output = {}
-for i = 8, #ARGV do
+for i = 8, lastDevice do
   local id = ARGV[i]
   if id ~= ARGV[4] or ARGV[1] ~= ARGV[2] then
     local deviceRaw = redis.call("HGET", KEYS[4], id)
@@ -49,8 +63,8 @@ for i = 8, #ARGV do
         else
           local ids = {}
           local pool = bundle.one_time_keys or {}
-          if KEYS[#ARGV + 2] then
-            local refillRaw = redis.call("GET", KEYS[#ARGV + 2])
+          if KEYS[lastDevice + 2] then
+            local refillRaw = redis.call("GET", KEYS[lastDevice + 2])
             if refillRaw then
               for keyId, key in pairs(cjson.decode(refillRaw).one_time_keys or {}) do
                 if not pool[keyId] then pool[keyId] = key end
@@ -60,7 +74,7 @@ for i = 8, #ARGV do
           for keyId, _ in pairs(pool) do table.insert(ids, keyId) end
           table.sort(ids)
           for _, keyId in ipairs(ids) do
-            if redis.call("HSETNX", KEYS[#ARGV + 1], keyId, "1") == 1 then
+            if redis.call("HSETNX", KEYS[lastDevice + 1], keyId, "1") == 1 then
               output[id] = {[keyId] = pool[keyId]}
               break
             end
@@ -84,8 +98,9 @@ export async function distributeKeys(actor: string, authVersion: number, origin:
     "e2ee:distribution-nonce:" + digest(JSON.stringify([actor, own.deviceId, request.nonce])),
     ...ids.map(id => bundleKey(target, id))]
   if (request.action === "claim") keys.push(consumedKey(target, request.targetDeviceId), "e2ee:refill-keys:" + digest(JSON.stringify([target, request.targetDeviceId])))
+  keys.push(friendshipGenerationKey(actor,target))
   const [status, raw] = await db.eval(distributeKeysAtomic, keys,
-    [actor, target, String(authVersion), own.deviceId, own.ed25519, own.curve25519, request.action, ...ids]) as [number | string, unknown]
+    [actor, target, String(authVersion), own.deviceId, own.ed25519, own.curve25519, request.action, ...ids, String(request.timestamp), request.generation]) as [number | string, unknown]
   const payload = typeof raw === "string" ? JSON.parse(raw) : raw
   if (Number(status) !== 1) return { status: Number(status), body: {} }
   const matrixUser = matrixUserForAccount(origin, target)

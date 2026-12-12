@@ -8,6 +8,7 @@ const accountId = z.string().regex(/^[A-Za-z0-9_-]{1,128}$/)
 const proof = {
   senderDeviceId: deviceIdSchema,
   targetAccountId: accountId,
+  generation: z.union([z.literal(""),z.string().regex(/^[a-f0-9]{64}$/)]),
   timestamp: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
   nonce: z.string().regex(/^[a-f0-9]{64}$/),
   signature: z.string().regex(/^[A-Za-z0-9+/]{85}[AQgw]$/),

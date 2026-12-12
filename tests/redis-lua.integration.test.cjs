@@ -895,7 +895,8 @@ test("E2EE key distribution enforces mutual friendship, active signed identity, 
   await redis(["HSET",baseKeys[2],sender.deviceId,JSON.stringify(sender)]);
   await redis(["HSET",baseKeys[3],target.deviceId,JSON.stringify(target)]);
   await redis(["SET","bundle:bob",JSON.stringify(bundle)]);
-  const call = async (action,nonce) => (await evalLua(script,[...baseKeys,"nonce:"+nonce,"bundle:bob",...(action==="claim"?["claimed:bob"]:[])],[...args,action,target.deviceId])).split("\n");
+  const generationKey="friendship:distribution";
+  const call = async (action,nonce,generation="",timestamp=Date.now()) => (await evalLua(script,[...baseKeys,"nonce:"+nonce,"bundle:bob",...(action==="claim"?["claimed:bob","refill:bob"]:[]),generationKey],[...args,action,target.deviceId,String(timestamp),generation])).split("\n");
   assert.equal((await call("query","denied"))[0],"0");
   await redis(["SADD",baseKeys[4],"bob"]);
   assert.equal((await call("query","one-sided"))[0],"0");
@@ -904,19 +905,29 @@ test("E2EE key distribution enforces mutual friendship, active signed identity, 
   assert.equal(query[0],"1");
   assert.deepEqual(JSON.parse(query[1]),{[target.deviceId]:signed});
   assert.equal((await call("query","query"))[0],"-1");
-  const claims=await Promise.all([call("claim","claim1"),call("claim","claim2"),call("claim","claim3")]);
+  const generation="b".repeat(64);
+  await redis(["SET",generationKey,generation]);
+  for(const action of ["query","claim"]){
+    for(const [label,epoch,time] of [["old","",Date.now()],["past",generation,Date.now()-120000],["future",generation,Date.now()+120000]]){
+      const nonce=action+"-"+label;
+      assert.equal((await call(action,nonce,epoch,time))[0],"0");
+      assert.equal(await redis(["EXISTS","nonce:"+nonce]),"0");
+      assert.equal(await redis(["HLEN","claimed:bob"]),"0");
+    }
+  }
+  const claims=await Promise.all([call("claim","claim1",generation),call("claim","claim2",generation),call("claim","claim3",generation)]);
   const values=claims.flatMap(result=>Object.values(JSON.parse(result[1])).flatMap(record=>Object.keys(record)));
   assert.deepEqual(values.sort(),["signed_curve25519:a","signed_curve25519:b"]);
-  assert.equal((await call("claim","claim1"))[0],"-1");
-  assert.deepEqual(JSON.parse((await call("claim","exhausted"))[1]),{});
+  assert.equal((await call("claim","claim1",generation))[0],"-1");
+  assert.deepEqual(JSON.parse((await call("claim","exhausted",generation))[1]),{});
   assert.equal(await redis(["HLEN","claimed:bob"]),"2");
   await redis(["SET","refill:bob",JSON.stringify({one_time_keys:{"signed_curve25519:c":{key:"new-prekey"}}})]);
-  const replenished=(await evalLua(script,[...baseKeys,"nonce:refill","bundle:bob","claimed:bob","refill:bob"],[...args,"claim",target.deviceId])).split("\n");
+  const replenished=await call("claim","refill",generation);
   assert.deepEqual(JSON.parse(replenished[1]),{[target.deviceId]:{"signed_curve25519:c":{key:"new-prekey"}}});
   await redis(["HSET",baseKeys[3],target.deviceId,JSON.stringify({...target,revokedAt:Date.now()})]);
-  assert.deepEqual(JSON.parse((await call("query","revoked-target"))[1]),{});
+  assert.deepEqual(JSON.parse((await call("query","revoked-target",generation))[1]),{});
   await redis(["HSET",baseKeys[2],sender.deviceId,JSON.stringify({...sender,revokedAt:Date.now()})]);
-  assert.equal((await call("claim","revoked-sender"))[0],"0");
+  assert.equal((await call("claim","revoked-sender",generation))[0],"0");
 });
 
 test("E2EE initial upload retries never count already claimed prekeys as available", { skip: !enabled }, async () => {

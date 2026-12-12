@@ -15,11 +15,11 @@ const claimResponse = z.object({ one_time_keys: z.record(z.string(), z.record(id
 
 export type DistributionProof = {
   action: "query" | "claim"; senderDeviceId: string; targetAccountId: string;
-  targetDeviceId?: string; timestamp: number; nonce: string
+  targetDeviceId?: string; generation: string; timestamp: number; nonce: string
 }
 export function distributionStatement(origin: string, actor: string, authVersion: number, request: DistributionProof) {
-  return JSON.stringify(["chatplus-e2ee-key-distribution-v1", origin, actor, authVersion, request.action,
-    request.senderDeviceId, request.targetAccountId, request.targetDeviceId || "", request.timestamp, request.nonce])
+  return JSON.stringify(["chatplus-e2ee-key-distribution-v2", origin, actor, authVersion, request.action,
+    request.senderDeviceId, request.targetAccountId, request.targetDeviceId || "", request.generation, request.timestamp, request.nonce])
 }
 export function validateDeviceQuery(raw: unknown, user: string) {
   const result = queryResponse.parse(raw)

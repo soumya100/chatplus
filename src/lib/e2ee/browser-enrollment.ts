@@ -216,10 +216,10 @@ export async function publishBrowserInitialKeys(accountId: string) {
 type Machine = import("@matrix-org/matrix-sdk-crypto-wasm").OlmMachine
 export type PeerDevice = EnrollmentPublicIdentity & { comparison: ReturnType<typeof comparisonStatus> }
 
-async function signedDistribution(machine: Machine, scope: string, accountId: string, authVersion: number, senderDeviceId: string, targetAccountId: string, action: "query" | "claim", targetDeviceId?: string, signal?:AbortSignal): Promise<unknown> {
+async function signedDistribution(machine: Machine, scope: string, accountId: string, authVersion: number, senderDeviceId: string, targetAccountId: string, generation: string, action: "query" | "claim", targetDeviceId?: string, signal?:AbortSignal): Promise<unknown> {
   if (!Number.isSafeInteger(authVersion) || authVersion < 0 || !/^[A-Za-z0-9_-]{1,128}$/.test(targetAccountId) || targetAccountId === accountId) throw new Error("Invalid peer account or session.")
   const sdk = await import("@matrix-org/matrix-sdk-crypto-wasm")
-  const proof: DistributionProof = { action, senderDeviceId, targetAccountId, timestamp: Date.now(), nonce: hex(crypto.getRandomValues(new Uint8Array(32))), ...(targetDeviceId ? { targetDeviceId } : {}) }
+  const proof: DistributionProof = { action, senderDeviceId, targetAccountId, generation, timestamp: Date.now(), nonce: hex(crypto.getRandomValues(new Uint8Array(32))), ...(targetDeviceId ? { targetDeviceId } : {}) }
   const statement = distributionStatement(location.origin, accountId, authVersion, proof)
   const signature = (await machine.sign(statement)).getSignature(new sdk.UserId("@u_" + scope + ":chatplus.invalid"), new sdk.DeviceKeyId("ed25519:" + senderDeviceId))
   if (!signature) throw new Error("Unable to sign key request.")
@@ -234,7 +234,8 @@ async function queryPeer(machine: Machine, scope: string, identity: EnrollmentPu
   const sdk = await import("@matrix-org/matrix-sdk-crypto-wasm")
   const peerScope = await accountScope(target)
   const user = "@u_" + peerScope + ":chatplus.invalid"
-  const raw = await signedDistribution(machine, scope, accountId, authVersion, identity.deviceId, target, "query",undefined,signal)
+  const context=await experimentalRoomContext(accountId,target,signal)
+  const raw = await signedDistribution(machine, scope, accountId, authVersion, identity.deviceId, target, context.generation, "query",undefined,signal)
   signal?.throwIfAborted()
   const result = validateDeviceQuery(raw, user)
   const pending = machine.queryKeysForUsers([new sdk.UserId(user)])
@@ -249,7 +250,7 @@ async function queryPeer(machine: Machine, scope: string, identity: EnrollmentPu
     const entry = { deviceId, name: deviceId, ed25519: bundle.keys["ed25519:" + deviceId], curve25519: bundle.keys["curve25519:" + deviceId], revokedAt: null }
     devices.push({ ...entry, comparison: comparisonStatus(entry, pins.find(pin => pin.deviceId === deviceId)) })
   }
-  return { peerScope, user, devices, pins }
+  return { peerScope, user, devices, pins, context }
 }
 
 export async function inspectPeerDevices(accountId: string, target: string): Promise<PeerDevice[]> {
@@ -287,9 +288,10 @@ export async function preparePeerSessions(accountId: string, target: string) {
         Object.entries(requested).some(([id, algorithm]) => algorithm !== "signed_curve25519" || !peer.devices.some(device => device.deviceId === id))) throw new Error("SDK requested an unexpected or unverified device.")
     const claimed: Record<string, unknown> = Object.create(null)
     for (const id of Object.keys(requested)) {
-      const raw = await signedDistribution(machine, scope, accountId, version, identity.deviceId, target, "claim", id)
+      const raw = await signedDistribution(machine, scope, accountId, version, identity.deviceId, target, peer.context.generation, "claim", id)
       claimed[id] = validatePrekeyClaim(raw, peer.user, id)
     }
+    if(await experimentalRoomId(accountId,target)!==peer.context.roomId)throw new Error("Friendship changed during session preparation.")
     await machine.markRequestAsSent(pending.id, pending.type, JSON.stringify({ one_time_keys: { [peer.user]: claimed }, failures: {} }))
     // SDK can reject an invalid prekey signature without throwing. Re-check
     // missing sessions rather than reporting success on HTTP 200 alone.
@@ -408,7 +410,7 @@ async function matchedPeer(machine: Machine, scope: string, identity: Enrollment
   const sdk = await import("@matrix-org/matrix-sdk-crypto-wasm")
   const device = await machine.getDevice(new sdk.UserId(directory.user), new sdk.DeviceId(peer.deviceId))
   if (!device || device.ed25519Key?.toBase64() !== peer.ed25519 || device.curve25519Key?.toBase64() !== peer.curve25519) throw new Error("Compared SDK device is unavailable.")
-  return { peer, device, user: directory.user }
+  return { peer, device, user: directory.user, context:directory.context }
 }
 
 // Fixed diagnostic payload only. This uses the SDK's native Olm device-event
@@ -416,9 +418,9 @@ async function matchedPeer(machine: Machine, scope: string, identity: Enrollment
 // ciphertext before attempting delivery so an HTTP retry never re-encrypts.
 export async function sendDeviceProbe(accountId: string, target: string, targetId: string) {
   const result = await withRegisteredBrowser(accountId, async (scope, identity, _devices, machine, version) => {
-    const {peer, device} = await matchedPeer(machine, scope, identity, accountId, version, target, targetId)
+    const {peer, device, context} = await matchedPeer(machine, scope, identity, accountId, version, target, targetId)
     await pruneJournal()
-    const {generation}=await experimentalRoomContext(accountId,target)
+    const {generation}=context
     const key = JSON.stringify(["out", scope, identity.deviceId, target, targetId,generation])
     let pending = await journalRead<PendingProbe>(key)
     if (!pending) {
@@ -443,10 +445,10 @@ export async function sendDeviceProbe(accountId: string, target: string, targetI
 // leave a replay undecryptable; fail closed instead of acknowledging it.
 export async function receiveDeviceProbes(accountId: string, target: string, targetId: string) {
   const result = await withRegisteredBrowser(accountId, async (scope, identity, _devices, machine, version) => {
-    const {peer, user, device} = await matchedPeer(machine, scope, identity, accountId, version, target, targetId)
+    const {peer, user, device, context} = await matchedPeer(machine, scope, identity, accountId, version, target, targetId)
     const sdk = await import("@matrix-org/matrix-sdk-crypto-wasm")
     await pruneJournal()
-    const {generation,roomId:expectedRoom}=await experimentalRoomContext(accountId,target)
+    const {generation,roomId:expectedRoom}=context
     const raw = await eventRequest(machine, scope, accountId, version, identity, target, targetId, generation, "pull")
     const page = validateDeviceInbox(raw, accountId, identity, target, peer,generation)
     let count = 0
@@ -562,7 +564,7 @@ export async function shareExperimentalRoomKey(accountId: string, target: string
       if (!device.isLocallyTrusted()) throw new Error("SDK did not accept compared device trust.")
     }
     await pruneJournal()
-    const {roomId,generation}=await experimentalRoomContext(accountId,target)
+    const {roomId,generation}=directory.context
     const key = JSON.stringify(["test-room-out",scope,identity.deviceId,target,roomId])
     let batch = await journalRead<RoomKeyBatch>(key)
     if (batch && (batch.roomId !== roomId || JSON.stringify(batch.recipients) !== JSON.stringify(snapshot))) throw new Error("Pending test room-key recipient set changed. No further keys sent; allow the old batch to expire.")
@@ -635,7 +637,7 @@ export async function sendExperimentalMessage(accountId:string,target:string,tex
     if(!directory.devices.length||directory.devices.some(d=>d.comparison!=="matched")) throw new Error("Compare every peer device first.")
     const snapshot=recipientSnapshot(directory.devices)
     await pruneJournal()
-    const roomId=await experimentalRoomId(accountId,target)
+    const roomId=directory.context.roomId
     const key=JSON.stringify(["test-message-out",scope,identity.deviceId,target,roomId])
     let pending=await journalRead<PendingTestMessage>(key)
     if(pending&&text!==undefined) throw new Error("An encrypted message is pending. Use retry before composing another.")
@@ -676,7 +678,7 @@ export async function readExperimentalMessages(accountId:string,target:string,si
   const result=await withRegisteredBrowser(accountId,async(scope,identity,_devices,machine,version)=>{
     const sdk=await import("@matrix-org/matrix-sdk-crypto-wasm")
     const directory=await queryPeer(machine,scope,identity,accountId,version,target,signal)
-    const roomId=await experimentalRoomId(accountId,target,signal)
+    const roomId=directory.context.roomId
     const ownUser="@u_"+scope+":chatplus.invalid"
     const views:TestMessageView[]=[]
     const seen=new Set<string>()
@@ -773,7 +775,7 @@ export async function challengeExperimentalSession(accountId:string,target:strin
     if(!directory.devices.length||directory.devices.some(d=>d.comparison!=="matched"))throw new Error("Compare all current peer devices.")
     const snapshot=recipientSnapshot(directory.devices)
     const recipient=snapshot.find(d=>d.deviceId===targetId)
-    const {roomId,generation}=await experimentalRoomContext(accountId,target)
+    const {roomId,generation}=directory.context
     const marker=await journalRead<TestSessionMarker>(JSON.stringify(["test-session",scope,identity.deviceId,target,roomId]))
     if(!recipient||!marker||marker.expiresAt<=Date.now()||JSON.stringify(marker.recipients)!==JSON.stringify(snapshot))throw new Error("Rotate and exchange the test room key for current devices first.")
     const device=await machine.getDevice(new sdk.UserId(directory.user),new sdk.DeviceId(targetId))
@@ -806,7 +808,7 @@ export async function inspectExperimentalSessionReadiness(accountId:string,targe
   const result=await withRegisteredBrowser(accountId,async(scope,identity,_devices,machine,version)=>{
     const directory=await queryPeer(machine,scope,identity,accountId,version,target)
     const snapshot=recipientSnapshot(directory.devices)
-    const roomId=await experimentalRoomId(accountId,target)
+    const roomId=directory.context.roomId
     const marker=await journalRead<TestSessionMarker>(JSON.stringify(["test-session",scope,identity.deviceId,target,roomId]))
     if(!marker||marker.expiresAt<=Date.now()||!snapshot.length||directory.devices.some(d=>d.comparison!=="matched")||JSON.stringify(marker.recipients)!==JSON.stringify(snapshot))return "No current compared experimental session. Exchange a new test room key."
     let confirmed=0

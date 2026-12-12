@@ -16,16 +16,19 @@ test("distribution proof binds origin, sender, session, target, action and nonce
   const {publicKey,privateKey}=generateKeyPairSync("ed25519");
   const key=Buffer.from(publicKey.export({format:"jwk"}).x,"base64url").toString("base64").replace(/=+$/,"");
   const now=Date.now(),origin="https://fixture.example";
-  const request={action:"claim",senderDeviceId:"sender-device",targetAccountId:"bob",targetDeviceId:"target-device",timestamp:now,nonce:"a".repeat(64)};
+  const request={action:"claim",senderDeviceId:"sender-device",targetAccountId:"bob",targetDeviceId:"target-device",generation:"",timestamp:now,nonce:"a".repeat(64)};
   const signature=sign(null,Buffer.from(distributionStatement(origin,"alice",2,request)),privateKey).toString("base64").replace(/=+$/,"");
   const signed=distributionRequestSchema.parse({...request,signature});
   assert.equal(verifyDistributionRequest(origin,"alice",2,signed,key,now),true);
-  for(const changed of [{...signed,targetAccountId:"other"},{...signed,targetDeviceId:"other-device"},{...signed,senderDeviceId:"other-device"},{...signed,nonce:"b".repeat(64)},{...signed,timestamp:now-1}]) assert.equal(verifyDistributionRequest(origin,"alice",2,changed,key,now),false);
+  for(const changed of [{...signed,generation:"a".repeat(64)},{...signed,targetAccountId:"other"},{...signed,targetDeviceId:"other-device"},{...signed,senderDeviceId:"other-device"},{...signed,nonce:"b".repeat(64)},{...signed,timestamp:now-1}]) assert.equal(verifyDistributionRequest(origin,"alice",2,changed,key,now),false);
   assert.equal(verifyDistributionRequest(origin,"alice",3,signed,key,now),false);
   assert.equal(verifyDistributionRequest(origin,"other",2,signed,key,now),false);
   assert.equal(verifyDistributionRequest("https://other.example","alice",2,signed,key,now),false);
   assert.equal(verifyDistributionRequest(origin,"alice",2,signed,key,now+60001),false);
   assert.equal(distributionRequestSchema.safeParse({...signed,privateKey:"invalid"}).success,false);
+  assert.equal(distributionRequestSchema.safeParse({...signed,generation:"invalid"}).success,false);
+  const {generation,...unbound}=signed;
+  assert.equal(distributionRequestSchema.safeParse(unbound).success,false);
 });
 
 
