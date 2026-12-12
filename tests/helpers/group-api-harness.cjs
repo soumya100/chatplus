@@ -538,6 +538,22 @@ if (script.includes("issue-password-reset-token-v1")) {
       if(job){if(keys[4])srem(keys[4]+":refs",keys[0]+"|"+message.id);zadd(keys[3],{score:Number(now),member:job});}
       zrem(keys[0],raw);zrem(keys[1],index);return 1;
     }
+    if(script.includes("chatplus-legacy-upload-window-v1")){
+      if(keyExists(keys[0]))return -1;
+      const [actor,mode,peer,epoch,email]=args;
+      const account=(key,id)=>{const a=parse(readRaw(key));return a&&a.id===id&&a.suspendedAt==null?a:null;};
+      if(mode==="direct"){
+        if(keys.length!==7||actor===peer||!sismember(keys[2],peer)||!sismember(keys[3],actor)||(readRaw(keys[4])||"")!==epoch||!account(keys[5],actor)||!account(keys[6],peer))return -3;
+      }else if(mode==="member"||mode==="moderator"){
+        const g=parse(readRaw(keys[2])),a=account(keys[4],actor),generation=g?.membershipGeneration===undefined?0:g.membershipGeneration;
+        if(keys.length!==5||g?.id!==peer||!a||!Number.isSafeInteger(generation)||generation<0||generation!==Number(epoch)||(mode==="member"?!sismember(keys[3],actor):(!email||a.email!==email)))return -3;
+      }else return -3;
+      const raw=readRaw(keys[1]),prior=Number(raw||0);
+      if(raw!=null&&(!/^\d+$/.test(String(raw))||!Number.isSafeInteger(prior)))return -2;
+      const deadline=Date.now()+3600000;
+      if(deadline>prior)writeRaw(keys[1],String(deadline));
+      return deadline;
+    }
     if (script.includes("chatplus-legacy-orphan-register-v1")) {
       const state=readRaw(keys[1]),owner=readRaw(keys[1]+":owner");
       if(args[2]&&owner&&owner!==args[2])return -1;

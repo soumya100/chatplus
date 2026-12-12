@@ -1072,7 +1072,7 @@ test("E2EE consent requires both distinct participants and exact rosters, expire
   const pub=d=>({deviceId:d.deviceId,ed25519:d.ed25519,curve25519:d.curve25519});
   async function call(action,nonce,actor="alice",id=offer,time=now){
     const peer=actor==="alice"?"bob":"alice",own=actor==="alice"?a:b,other=actor==="alice"?b:a;
-    const keys=["user:"+actor,"user:"+peer,"registry:"+actor,"registry:"+peer,"friends:"+actor,"friends:"+peer,"nonce:"+nonce,"consent:fixture","policy:fixture","friendship:fixture","chat:a--b:messages","chat:b--a:messages","chat:a--b:outbox","chat:b--a:outbox","bundle:alice","bundle:bob"];
+    const keys=["user:"+actor,"user:"+peer,"registry:"+actor,"registry:"+peer,"friends:"+actor,"friends:"+peer,"nonce:"+nonce,"consent:fixture","policy:fixture","friendship:fixture","chat:a--b:messages","chat:b--a:messages","chat:a--b:outbox","chat:b--a:outbox","bundle:alice","bundle:bob","upload:watermark"];
     const args=[actor,peer,actor==="alice"?"2":"3",own.deviceId,own.ed25519,own.curve25519,action,String(time),id,JSON.stringify([pub(own)]),JSON.stringify([pub(other)]),String(ttl),JSON.stringify([{accountId:"alice",deviceId:a.deviceId,matrixUser:"@alice:test"},{accountId:"bob",deviceId:b.deviceId,matrixUser:"@bob:test"}])];
     const [status,body]=(await evalLua(script,keys,args)).split("\n");return [Number(status),JSON.parse(body)];
   }
@@ -1084,15 +1084,21 @@ test("E2EE consent requires both distinct participants and exact rosters, expire
   assert.equal((await call("accept","accept","bob"))[0],-1);
   const pending=(await call("status","agreed"))[1];
   assert.equal(pending.activationAllowed,false);
-  assert.deepEqual(pending.readiness,{mutualConsent:true,publishedDeviceKeys:false,legacyHistoryEmpty:true,legacyOutboxEmpty:true});
+  assert.deepEqual(pending.readiness,{mutualConsent:true,publishedDeviceKeys:false,legacyHistoryEmpty:true,legacyOutboxEmpty:true,legacyUploadWindowClear:true});
   const bundle=(user,d)=>JSON.stringify({device_keys:{user_id:user,device_id:d.deviceId,keys:{["ed25519:"+d.deviceId]:d.ed25519,["curve25519:"+d.deviceId]:d.curve25519}}});
   await redis(["SET","bundle:alice",bundle("@alice:test",a)]);
   await redis(["SET","bundle:bob",bundle("@bob:test",{...b,curve25519:"wrong"})]);
   assert.equal((await call("status","wrong-bundle"))[1].readiness.publishedDeviceKeys,false);
   await redis(["SET","bundle:bob",bundle("@bob:test",b)]);
   const ready=(await call("status","published"))[1];
-  assert.deepEqual(ready.readiness,{mutualConsent:true,publishedDeviceKeys:true,legacyHistoryEmpty:true,legacyOutboxEmpty:true});
+  assert.deepEqual(ready.readiness,{mutualConsent:true,publishedDeviceKeys:true,legacyHistoryEmpty:true,legacyOutboxEmpty:true,legacyUploadWindowClear:true});
   assert.equal(ready.activationAllowed,false);
+  await redis(["SET","upload:watermark",String(Date.now()+3600000)]);
+  assert.equal((await call("status","upload-window"))[1].readiness.legacyUploadWindowClear,false);
+  await redis(["SET","upload:watermark","bad"]);
+  assert.equal((await call("status","invalid-window"))[1].readiness.legacyUploadWindowClear,false);
+  await redis(["SET","upload:watermark","1"]);
+  assert.equal((await call("status","expired-window"))[1].readiness.legacyUploadWindowClear,true);
   await redis(["ZADD","chat:b--a:messages","1","legacy fixture"]);
   await redis(["ZADD","chat:a--b:outbox","1","pending fixture"]);
   const blocked=(await call("status","legacy-data","bob"))[1];
@@ -1294,4 +1300,25 @@ test("Redis standalone creation rejects retired identities and corrupt indexes b
   assert.equal(await redis(["GET",keys[0]]),raw);
   assert.equal(await redis(["SCARD",keys[1]]),"2");
   assert.equal(await evalLua(script,keys,args),"0");
+});
+
+
+test("Redis legacy upload watermark is monotonic and serialized with policy and reciprocal access",{skip:!enabled},async()=>{
+  await redis(["FLUSHDB"]);
+  const script=lua("src/app/api/upload/route.ts","atomicReserveLegacyUpload");
+  const keys=["policy","watermark","friends:a","friends:b","generation","user:a","user:b"];
+  const args=["a","direct","b","g1",""];
+  const call=async()=>Number(await evalLua(script,keys,args));
+  await redis(["SET","user:a",'{"id":"a"}']);await redis(["SET","user:b",'{"id":"b"}']);
+  await redis(["SET","generation","g1"]);await redis(["SADD","friends:a","b"]);
+  assert.equal(await call(),-3);
+  await redis(["SADD","friends:b","a"]);await redis(["SET","policy","reserved"]);
+  assert.equal(await call(),-1);assert.equal(await redis(["EXISTS","watermark"]),"0");
+  await redis(["DEL","policy"]);
+  const until=await call();assert.ok(until>Date.now());assert.equal(Number(await redis(["GET","watermark"])),until);
+  assert.equal(await redis(["TTL","watermark"]),"-1");
+  const future=Date.now()+7200000;await redis(["SET","watermark",String(future)]);
+  assert.ok(await call()>Date.now());assert.equal(Number(await redis(["GET","watermark"])),future);
+  await redis(["SET","generation","g2"]);assert.equal(await call(),-3);
+  assert.equal(Number(await redis(["GET","watermark"])),future);
 });

@@ -375,10 +375,11 @@ function SessionEncryptionDeviceSettings({sessionIdentity}:{sessionIdentity:stri
                 ["Published keys for all agreed devices",consent.readiness.publishedDeviceKeys],
                 ["No legacy history in either chat ID",consent.readiness.legacyHistoryEmpty],
                 ["No pending legacy delivery",consent.readiness.legacyOutboxEmpty],
+                ["No tracked unexpired legacy upload token",consent.readiness.legacyUploadWindowClear],
               ] as const).map(([label,passed])=><div key={label} className="flex justify-between gap-2 text-xs">
                 <span>{label}</span><span className={passed?"font-medium text-emerald-700 dark:text-emerald-300":"font-medium text-amber-700 dark:text-amber-300"}>{passed?"Pass":"Pending"}</span>
               </div>)}
-              <p className="text-xs text-slate-500 dark:text-zinc-400">Checks are a snapshot, not permission to activate encryption. Published keys do not prove session readiness or key receipt. Real chat activation is unavailable.</p>
+              <p className="text-xs text-slate-500 dark:text-zinc-400">Checks are a snapshot, not permission to activate encryption. Published keys do not prove session readiness or key receipt. The upload window excludes pre-upgrade tokens and does not prove in-flight uploads have drained. Real chat activation is unavailable.</p>
             </div>}
             <button type="button" disabled={busy} onClick={()=>void consentAction("status")} className="min-h-[44px] rounded-xl border px-3 text-sm font-medium disabled:opacity-50">Refresh consent status</button>
             {consent && !consent.plaintextBlocked && (consent.state==="none" || (consent.state==="offered" && !consent.proposedByMe)) && <>

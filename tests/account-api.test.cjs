@@ -557,3 +557,32 @@ test("pusher denies reciprocal revocation and reserved group subscriptions",asyn
   for(const prefix of ["private-chat__","presence-chat__"])assert.equal((await pusherCall({socket_id:"s1",channel_name:prefix+"group--g1"})).status,403);
   assert.equal(h.pusherAuthCalls.length,0);
 });
+
+
+test("legacy upload reservation atomically checks policy and membership and tracks both direct aliases",async()=>{
+  const {conversationPolicyKey,legacyUploadWatermarkKey}=h.loadRoute("src/lib/e2ee/conversation-policy.ts");
+  const token=chatId=>upload.POST(h.request({type:"blob.generate-client-token",payload:{pathname:"fixture.png",clientPayload:JSON.stringify({version:1,chatId})}}));
+  const key=legacyUploadWatermarkKey("owner--member");
+  assert.equal(key,legacyUploadWatermarkKey("member--owner"));
+  for(const scenario of ["policy","revoked","malformed","allowed"]){
+    h.reset();h.seedSet("user:owner:friends",["member"]);h.seedSet("user:member:friends",["owner"]);
+    if(scenario==="malformed")h.seedKv(key,"bad");
+    h.setScriptRaceHook(script=>{
+      if(!script.includes("chatplus-legacy-upload-window-v1"))return;
+      if(scenario==="policy")h.seedKv(conversationPolicyKey("owner--member"),"reserved");
+      if(scenario==="revoked")h.seedSet("user:member:friends",[]);
+    });
+    const response=await token("member--owner");
+    assert.equal(response.status,{policy:409,revoked:403,malformed:503,allowed:200}[scenario]);
+    if(scenario==="allowed"){
+      assert.equal(Number(h.getKv(key)),h.uploadConfigs[0].validUntil);
+      assert.ok(h.uploadConfigs[0].validUntil>Date.now());
+      const future=Date.now()+7200000;h.seedKv(key,String(future));
+      assert.equal((await token("owner--member")).status,200);
+      assert.equal(Number(h.getKv(key)),future);
+    }else{
+      assert.equal(h.uploadConfigs.length,0);
+      assert.equal(h.getKv(key),scenario==="malformed"?"bad":null);
+    }
+  }
+});

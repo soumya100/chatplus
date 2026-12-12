@@ -2,7 +2,7 @@ import {createHash} from "node:crypto"
 import {db} from "../db"
 import {listRegisteredDevices} from "./device-store"
 import {friendshipGenerationKey} from "./friendship-generation"
-import {conversationPolicyKey} from "./conversation-policy"
+import {conversationPolicyKey,legacyUploadWatermarkKey} from "./conversation-policy"
 import {CONSENT_TTL_MS,consentStatusSchema,type ConsentRequest} from "./consent-contract"
 import {verifyConsent} from "./consent-policy"
 import {matrixUserForAccount} from "./prekey-policy"
@@ -82,6 +82,7 @@ end
 local function allPublished()
   if not current or current.state~="agreed" then return false end
   local index=cjson.decode(ARGV[13])
+  if #KEYS~=15+#index then return false end
   local function published(account,roster)
     for _,d in ipairs(roster) do
       local match=nil
@@ -104,11 +105,24 @@ local function allPublished()
   end
   return published(current.proposedBy,current.proposerRoster) and published(current.proposedTo,current.peerRoster)
 end
+-- Final key is the upload-token watermark, after explicit bundle keys.
+-- A missing marker only means no tracked issuance; never proof of quiescence.
+local function uploadWindowClear()
+  local index=cjson.decode(ARGV[13])
+  if #KEYS~=15+#index then return false end
+  local raw=redis.call("GET",KEYS[#KEYS])
+  if not raw then return true end
+  if not string.match(raw,"^%d+$") then return false end
+  local deadline=tonumber(raw)
+  if not deadline or deadline>9007199254740991 then return false end
+  local clock=redis.call("TIME")
+  return deadline<=tonumber(clock[1])*1000+math.floor(tonumber(clock[2])/1000)
+end
 local function view()
   local result={state="none",activationAllowed=false,encryptionActive=false,plaintextBlocked=redis.call("EXISTS",KEYS[9])==1,
     readiness={mutualConsent=current~=nil and current.state=="agreed",publishedDeviceKeys=allPublished(),
       legacyHistoryEmpty=redis.call("ZCARD",KEYS[11])==0 and redis.call("ZCARD",KEYS[12])==0,
-      legacyOutboxEmpty=redis.call("ZCARD",KEYS[13])==0 and redis.call("ZCARD",KEYS[14])==0}}
+      legacyOutboxEmpty=redis.call("ZCARD",KEYS[13])==0 and redis.call("ZCARD",KEYS[14])==0,legacyUploadWindowClear=uploadWindowClear()}}
   if current then
     result.state=current.state
     result.offerId=current.offerId
@@ -161,7 +175,7 @@ export async function processConsent(origin:string,actor:string,version:number,r
     "e2ee:consent-nonce:"+digest(JSON.stringify([actor,own.deviceId,request.nonce])),
     "e2ee:conversation-consent:"+digest(JSON.stringify([origin,...[actor,peer].sort()])),conversationPolicyKey([actor,peer].sort().join("--")),friendshipGenerationKey(actor,peer),
     `chat:${canonical}:messages`,`chat:${reverse}:messages`,`chat:${canonical}:delivery:outbox`,`chat:${reverse}:delivery:outbox`,
-    ...bundles.map(d=>"e2ee:initial-keys:"+digest(JSON.stringify([d.accountId,d.deviceId])))]
+    ...bundles.map(d=>"e2ee:initial-keys:"+digest(JSON.stringify([d.accountId,d.deviceId]))),legacyUploadWatermarkKey(canonical)]
   const [status,raw]=await db.eval(consentAtomic,keys,[actor,peer,String(version),own.deviceId,own.ed25519,own.curve25519,request.action,String(Date.now()),
     "offerId" in request?request.offerId:"","ownRoster" in request?JSON.stringify(request.ownRoster):"[]",
     "peerRoster" in request?JSON.stringify(request.peerRoster):"[]",String(CONSENT_TTL_MS),JSON.stringify(bundles)]) as [number|string,unknown]

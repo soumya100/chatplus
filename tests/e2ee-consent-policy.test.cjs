@@ -32,7 +32,7 @@ test("consent proof binds account, exact offer, action, roster and session",()=>
 
 
 test("readiness flags never authorize activation even when every server check passes",()=>{
-  const response={state:"agreed",offerId:"a".repeat(32),expiresAt:Date.now()+1000,proposedByMe:true,activationAllowed:false,encryptionActive:false,plaintextBlocked:false,readiness:{mutualConsent:true,publishedDeviceKeys:true,legacyHistoryEmpty:true,legacyOutboxEmpty:true}};
+  const response={state:"agreed",offerId:"a".repeat(32),expiresAt:Date.now()+1000,proposedByMe:true,activationAllowed:false,encryptionActive:false,plaintextBlocked:false,readiness:{mutualConsent:true,publishedDeviceKeys:true,legacyHistoryEmpty:true,legacyOutboxEmpty:true,legacyUploadWindowClear:true}};
   assert.equal(c.consentStatusSchema.parse(response).activationAllowed,false);
   assert.equal(c.consentStatusSchema.safeParse({...response,activationAllowed:true}).success,false);
   assert.equal(c.consentStatusSchema.safeParse({...response,encryptionActive:true}).success,false);

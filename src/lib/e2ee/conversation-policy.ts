@@ -12,3 +12,9 @@ export function conversationPolicyKey(chatId: string): string {
 }
 
 export const PLAINTEXT_POLICY_ERROR = "Conversation requires encrypted messaging; plaintext writes are disabled."
+
+// A conservative high-water mark for issued legacy Blob tokens, shared by
+// both direct-chat aliases. Expiry does not prove provider uploads drained.
+export function legacyUploadWatermarkKey(chatId:string){
+    return conversationPolicyKey(chatId)+":legacy-upload-valid-until"
+}
