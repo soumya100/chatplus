@@ -26,7 +26,8 @@ export const sasEventSchema=z.discriminatedUnion("type",[
   z.object({type:z.literal("m.key.verification.cancel"),content:z.object({...base,code:z.string().regex(/^m\.[a-z_]{1,40}$/),reason:z.string().min(1).max(160)}).strict()}).strict(),
 ])
 export type SasEvent=z.infer<typeof sasEventSchema>
-const proof={deviceId:device,peerAccountId:account,peerDeviceId:device,timestamp:ms,nonce:z.string().regex(/^[a-f0-9]{64}$/),signature:z.string().regex(/^[A-Za-z0-9+/]{85}[AQgw]$/)}
+const generationSchema=z.union([z.literal(""),z.string().regex(/^[a-f0-9]{64}$/)])
+const proof={deviceId:device,peerAccountId:account,peerDeviceId:device,generation:generationSchema,timestamp:ms,nonce:z.string().regex(/^[a-f0-9]{64}$/),signature:z.string().regex(/^[A-Za-z0-9+/]{85}[AQgw]$/)}
 export const sasRequestSchema=z.discriminatedUnion("action",[
   z.object({...proof,action:z.literal("send"),flowId:flow,eventId,event:sasEventSchema}).strict(),
   z.object({...proof,action:z.literal("pull"),flowId:flow.optional()}).strict(),
@@ -44,10 +45,10 @@ export function canonicalSas(value:unknown):string{
   return JSON.stringify(value)
 }
 export function sasStatement(origin:string,actor:string,version:number,request:SasProof){
-  return canonicalSas(["chatplus-e2ee-sas-transport-v1",origin,actor,version,request.deviceId,request.peerAccountId,request.peerDeviceId,request.action,request.timestamp,request.nonce,request.flowId||"",request.eventId||"",request.event||null])
+  return canonicalSas(["chatplus-e2ee-sas-transport-v2",origin,actor,version,request.deviceId,request.peerAccountId,request.peerDeviceId,request.generation,request.action,request.timestamp,request.nonce,request.flowId||"",request.eventId||"",request.event||null])
 }
 export function sasEventIdentity(origin:string,actor:string,request:SasSend){
-  return canonicalSas(["chatplus-e2ee-sas-event-v1",origin,actor,request.deviceId,request.peerAccountId,request.peerDeviceId,request.flowId,request.eventId,request.event])
+  return canonicalSas(["chatplus-e2ee-sas-event-v2",origin,actor,request.deviceId,request.peerAccountId,request.peerDeviceId,request.generation,request.flowId,request.eventId,request.event])
 }
 export function validateSasEvent(event:SasEvent,flowId:string,senderId:string){
   return event.content.transaction_id===flowId&&(!("from_device" in event.content)||event.content.from_device===senderId)
@@ -65,19 +66,19 @@ export function extractSasEvent(request:{event_type:string;body:string},user:str
 }
 
 
-const queuedSas=z.object({flowId:flow,eventId,event:sasEventSchema,senderAccountId:account,senderDeviceId:device,recipientAccountId:account,recipientDeviceId:device,queuedAt:ms,fingerprint:z.string().regex(/^[a-f0-9]{64}$/),proof:z.object({authVersion:z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),timestamp:ms,nonce:proof.nonce,signature:proof.signature}).strict()}).strict()
+const queuedSas=z.object({flowId:flow,eventId,event:sasEventSchema,senderAccountId:account,senderDeviceId:device,recipientAccountId:account,recipientDeviceId:device,generation:generationSchema,queuedAt:ms,fingerprint:z.string().regex(/^[a-f0-9]{64}$/),proof:z.object({authVersion:z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),timestamp:ms,nonce:proof.nonce,signature:proof.signature}).strict()}).strict()
 export type QueuedSas=z.infer<typeof queuedSas>
 const pullSchema=z.discriminatedUnion("active",[
   z.object({active:z.literal(false),events:z.tuple([])}).strict(),
   z.object({active:z.literal(true),flowId:flow,expiresAt:ms,events:z.array(queuedSas).max(32)}).strict(),
 ])
-export function validateSasPull(raw:unknown,actor:string,ownId:string,peer:string,peerId:string,now=Date.now()){
+export function validateSasPull(raw:unknown,actor:string,ownId:string,peer:string,peerId:string,generation:string,now=Date.now()){
   const result=pullSchema.parse(raw)
   if(!result.active)return result
   if(result.expiresAt<=now||result.expiresAt>now+SAS_TTL_MS+60_000)throw Error("Invalid SAS expiry.")
   const ids=new Set<string>()
   for(const item of result.events){
-    if(ids.has(item.eventId)||item.flowId!==result.flowId||item.senderAccountId!==peer||item.senderDeviceId!==peerId||item.recipientAccountId!==actor||item.recipientDeviceId!==ownId||
+    if(item.generation!==generation||ids.has(item.eventId)||item.flowId!==result.flowId||item.senderAccountId!==peer||item.senderDeviceId!==peerId||item.recipientAccountId!==actor||item.recipientDeviceId!==ownId||
       !validateSasEvent(item.event,item.flowId,peerId)||item.queuedAt>now+60_000||Math.abs(item.queuedAt-item.proof.timestamp)>60_000||
       item.queuedAt>=result.expiresAt)throw Error("Unexpected SAS inbox record.")
     ids.add(item.eventId)
@@ -85,7 +86,7 @@ export function validateSasPull(raw:unknown,actor:string,ownId:string,peer:strin
   return result
 }
 export function reconstructSasSend(item:QueuedSas):SasSend{
-  return {action:"send",deviceId:item.senderDeviceId,peerAccountId:item.recipientAccountId,peerDeviceId:item.recipientDeviceId,flowId:item.flowId,eventId:item.eventId,event:item.event,timestamp:item.proof.timestamp,nonce:item.proof.nonce,signature:item.proof.signature}
+  return {action:"send",deviceId:item.senderDeviceId,peerAccountId:item.recipientAccountId,peerDeviceId:item.recipientDeviceId,generation:item.generation,flowId:item.flowId,eventId:item.eventId,event:item.event,timestamp:item.proof.timestamp,nonce:item.proof.nonce,signature:item.proof.signature}
 }
 export const sasQueueReceipt=z.object({state:z.enum(["pending","acknowledged"]),flowId:flow,eventId}).strict()
 

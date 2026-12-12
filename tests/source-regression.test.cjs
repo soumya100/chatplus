@@ -1032,7 +1032,7 @@ test("SAS controller aborts on close, bounds network waits and guards native tra
   const dialog=read("src/components/security/ExperimentalSasDialog.tsx");
   assert.match(browser,/AbortSignal\.any\(\[aborter\.signal,AbortSignal\.timeout\(15_000\)\]\)/);
   assert.match(browser,/const close=\(\)=>\{closed=true;finishRequested=true;stop\(\);if\(!running\)release\(\)\}/);
-  assert.match(browser,/await verifyIncoming\(item\)\s+ensureLive\(\)\s+await machine\.receiveSyncChanges/);
+  assert.match(browser,/await verifyIncoming\(item\)\s+if\(await experimentalRoomId\(accountId,target,bounded\(\)\)!==initial\.context\.roomId\)throw Error\([^\n]+\)\s+ensureLive\(\)\s+await machine\.receiveSyncChanges/);
   assert.match(browser,/ensureLive\(\)\s+const requests=await session\.confirm\(\)/);
   assert.match(browser,/if\(result\.phase==="done"\|\|result\.phase==="cancelled"\)close\(\)/);
   assert.match(dialog,/active\?openExperimentalSas\(accountId,peer,deviceId,lifecycle\.signal\):null/);

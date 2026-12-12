@@ -849,6 +849,7 @@ export function openExperimentalSas(accountId:string,target:string,targetId:stri
       aborter.signal.throwIfAborted()
       const peer=initial.devices.find(d=>d.deviceId===targetId)
       if(!peer||peer.comparison==="changed"||peer.comparison==="revoked")throw Error("Peer identity unavailable or changed.")
+      const generation=initial.context.generation
       let flowId="",expiresAt=0,closed=false,running=false,finishRequested=false
       let release!:()=>void
       const lifetime=new Promise<void>(done=>{release=done})
@@ -872,6 +873,7 @@ export function openExperimentalSas(accountId:string,target:string,targetId:stri
           !Array.isArray(account.devices)||!account.devices.some((d:RemoteDevice)=>d.deviceId===identity.deviceId&&d.ed25519===identity.ed25519&&d.curve25519===identity.curve25519&&d.revokedAt===null))throw Error("Verification account or device changed.")
         const directory=await queryPeer(machine,scope,identity,accountId,version,target,bounded())
         ensureLive()
+        if(directory.context.generation!==generation)throw Error("Friendship changed during verification.")
         const found=directory.devices.find(d=>d.deviceId===targetId)
         if(!found||found.ed25519!==peer.ed25519||found.curve25519!==peer.curve25519||found.comparison==="changed"||found.comparison==="revoked")throw Error("Verification peer keys changed.")
         const device=await machine.getDevice(new sdk.UserId(initial.user),new sdk.DeviceId(targetId))
@@ -880,7 +882,7 @@ export function openExperimentalSas(accountId:string,target:string,targetId:stri
       }
       async function transport(action:"send"|"pull"|"ack",fields:{flowId?:string;eventId?:string;event?:SasEvent}={}){
         ensureLive()
-        const proof:SasProof={action,deviceId:identity.deviceId,peerAccountId:target,peerDeviceId:targetId,timestamp:Date.now(),nonce:hex(crypto.getRandomValues(new Uint8Array(32))),...fields}
+        const proof:SasProof={action,deviceId:identity.deviceId,peerAccountId:target,peerDeviceId:targetId,generation,timestamp:Date.now(),nonce:hex(crypto.getRandomValues(new Uint8Array(32))),...fields}
         const signature=(await machine.sign(sasStatement(location.origin,accountId,version,proof))).getSignature(new sdk.UserId("@u_"+scope+":chatplus.invalid"),new sdk.DeviceKeyId("ed25519:"+identity.deviceId))
         if(!signature)throw Error("Cannot sign verification request.")
         ensureLive()
@@ -928,7 +930,7 @@ export function openExperimentalSas(accountId:string,target:string,targetId:stri
         }
       }
       async function pull(){
-        const page=validateSasPull(await transport("pull",flowId?{flowId}:{}),accountId,identity.deviceId,target,targetId)
+        const page=validateSasPull(await transport("pull",flowId?{flowId}:{}),accountId,identity.deviceId,target,targetId,generation)
         if(!page.active){
           if(flowId)throw Error("Verification transaction expired or invalidated.")
           return
@@ -953,6 +955,7 @@ export function openExperimentalSas(accountId:string,target:string,targetId:stri
         updateExpiry(page.expiresAt)
         for(const item of page.events){
           await verifyIncoming(item)
+          if(await experimentalRoomId(accountId,target,bounded())!==initial.context.roomId)throw Error("Friendship changed before importing verification.")
           ensureLive()
           await machine.receiveSyncChanges(JSON.stringify([{sender:initial.user,type:item.event.type,content:item.event.content}]),new sdk.DeviceLists(),new Map())
           const request=req()
@@ -1009,6 +1012,7 @@ export function openExperimentalSas(accountId:string,target:string,targetId:stri
             await send(session.accept())
           }else if(action==="confirm"){
             if(state.phase!=="compare"||!matchesSasComparison(state,comparedBinding)||!session||expiresAt<=Date.now())throw Error("Compare the current symbols before confirming.")
+            if(await experimentalRoomId(accountId,target,bounded())!==initial.context.roomId)throw Error("Friendship changed before verification confirmation.")
             ensureLive()
             const requests=await session.confirm()
             if(requests.some(packet=>!(packet instanceof sdk.ToDeviceRequest)))throw Error("Unexpected native verification upload.")

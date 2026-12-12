@@ -29,14 +29,17 @@ test("SAS signed transport binds exact origin, account, device, session, event a
   const own={deviceId:"alice-device",ed25519:Buffer.from(publicKey.export({format:"jwk"}).x,"base64url").toString("base64").replace(/=+$/,""),curve25519:key(1),revokedAt:null};
   const peer={deviceId:"bob-device",ed25519:key(2),curve25519:key(3),revokedAt:null};
   const origin="https://fixture.example";
-  const proof={action:"send",deviceId:own.deviceId,peerAccountId:"bob",peerDeviceId:peer.deviceId,timestamp:now,nonce:"a".repeat(64),flowId,eventId:"b".repeat(32),event};
+  const proof={action:"send",deviceId:own.deviceId,peerAccountId:"bob",peerDeviceId:peer.deviceId,generation:"",timestamp:now,nonce:"a".repeat(64),flowId,eventId:"b".repeat(32),event};
   const signature=sign(null,Buffer.from(c.sasStatement(origin,"alice",2,proof)),privateKey).toString("base64").replace(/=+$/,"");
   const request=c.sasRequestSchema.parse({...proof,signature});
   assert.equal(p.verifySasRequest(origin,"alice",2,request,own,peer,now),true);
-  for(const changed of [{...request,flowId:"c".repeat(32)},{...request,eventId:"c".repeat(32)},{...request,nonce:"b".repeat(64)},{...request,event:{...event,content:{...event.content,timestamp:now+1}}},{...request,peerAccountId:"other"}])assert.equal(p.verifySasRequest(origin,"alice",2,changed,own,peer,now),false);
+  for(const changed of [{...request,generation:"a".repeat(64)},{...request,flowId:"c".repeat(32)},{...request,eventId:"c".repeat(32)},{...request,nonce:"b".repeat(64)},{...request,event:{...event,content:{...event.content,timestamp:now+1}}},{...request,peerAccountId:"other"}])assert.equal(p.verifySasRequest(origin,"alice",2,changed,own,peer,now),false);
   assert.equal(p.verifySasRequest(origin,"alice",3,request,own,peer,now),false);
   assert.equal(p.verifySasRequest(origin,"alice",2,request,own,{...peer,revokedAt:now},now),false);
   assert.equal(p.verifySasRequest(origin,"alice",2,request,own,peer,now+60001),false);
+  assert.equal(c.sasRequestSchema.safeParse({...request,generation:"bad"}).success,false);
+  const {generation,...unbound}=request;
+  assert.equal(c.sasRequestSchema.safeParse(unbound).success,false);
   assert.equal(c.sasEventIdentity(origin,"alice",request),c.sasEventIdentity(origin,"alice",{...request,nonce:"c".repeat(64),timestamp:now+1}));
 });
 
@@ -61,18 +64,20 @@ test("native SAS accept omits the start-only method field and keeps all negotiat
 
 
 test("SAS client validates exact inbound device identities and transaction lifetime",()=>{
-  const item={flowId,eventId:"c".repeat(32),event,senderAccountId:"alice",senderDeviceId:"alice-device",recipientAccountId:"bob",recipientDeviceId:"bob-device",queuedAt:now,fingerprint:"d".repeat(64),proof:{authVersion:2,timestamp:now,nonce:"e".repeat(64),signature:"A".repeat(86)}};
+  const item={flowId,eventId:"c".repeat(32),event,senderAccountId:"alice",senderDeviceId:"alice-device",recipientAccountId:"bob",recipientDeviceId:"bob-device",generation:"",queuedAt:now,fingerprint:"d".repeat(64),proof:{authVersion:2,timestamp:now,nonce:"e".repeat(64),signature:"A".repeat(86)}};
   const page={active:true,flowId,expiresAt:now+600000,events:[item]};
-  assert.deepEqual(c.validateSasPull(page,"bob","bob-device","alice","alice-device",now),page);
-  for(const changed of [{...page,expiresAt:now},{...page,events:[item,item]},{...page,events:[{...item,recipientDeviceId:"other-device"}]},{...page,events:[{...item,flowId:"b".repeat(32)}]},{...page,events:[{...item,queuedAt:now+120000}]}])assert.throws(()=>c.validateSasPull(changed,"bob","bob-device","alice","alice-device",now));
+  assert.deepEqual(c.validateSasPull(page,"bob","bob-device","alice","alice-device","",now),page);
+  for(const changed of [{...page,expiresAt:now},{...page,events:[item,item]},{...page,events:[{...item,recipientDeviceId:"other-device"}]},{...page,events:[{...item,flowId:"b".repeat(32)}]},{...page,events:[{...item,queuedAt:now+120000}]}])assert.throws(()=>c.validateSasPull(changed,"bob","bob-device","alice","alice-device","",now));
+  assert.throws(()=>c.validateSasPull(page,"bob","bob-device","alice","alice-device","b".repeat(64),now));
   const reconstructed=c.reconstructSasSend(item);
+  assert.equal(reconstructed.generation,"");
   assert.equal(reconstructed.deviceId,item.senderDeviceId);
   assert.equal(reconstructed.peerDeviceId,item.recipientDeviceId);
 });
 
 
 test("live SAS pull can bind the expected transaction without changing idle pull",()=>{
-  const base={action:"pull",deviceId:"alice-device",peerAccountId:"bob",peerDeviceId:"bob-device",timestamp:now,nonce:"a".repeat(64),signature:"A".repeat(86)};
+  const base={action:"pull",deviceId:"alice-device",peerAccountId:"bob",peerDeviceId:"bob-device",generation:"",timestamp:now,nonce:"a".repeat(64),signature:"A".repeat(86)};
   const idle=c.sasRequestSchema.parse(base);
   const live=c.sasRequestSchema.parse({...base,flowId});
   assert.notEqual(c.sasStatement("https://fixture.example","alice",2,idle),c.sasStatement("https://fixture.example","alice",2,live));

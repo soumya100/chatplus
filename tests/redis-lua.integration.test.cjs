@@ -1246,11 +1246,12 @@ test("SAS inbox is pair scoped, nonce protected, idempotent and invalidated by f
   await redis(["SADD","friends:alice","bob"]);
   await redis(["SADD","friends:bob","alice"]);
   const now=Date.now(),flow="flow1";
-  async function call(action,nonce,actor="alice",id="one",type="request",tx=flow,time=now,fingerprint="fingerprint-one"){
+  let currentGeneration="";
+  async function call(action,nonce,actor="alice",id="one",type="request",tx=flow,time=now,fingerprint="fingerprint-one",generation=currentGeneration){
     const peer=actor==="alice"?"bob":"alice",own=actor==="alice"?a:b,other=actor==="alice"?b:a;
     const keys=["user:"+actor,"user:"+peer,"registry:"+actor,"registry:"+peer,"friends:"+actor,"friends:"+peer,"nonce:"+nonce,"sas:fixture","generation","sas:used:"+tx];
-    const record={flowId:tx,eventId:id,senderAccountId:actor,senderDeviceId:own.deviceId,recipientAccountId:peer,recipientDeviceId:other.deviceId,fingerprint,event:{type:"m.key.verification."+type,content:{transaction_id:tx,from_device:own.deviceId,timestamp:now}}};
-    const [status,body]=(await evalLua(script,keys,[actor,peer,actor==="alice"?"2":"3",own.deviceId,own.ed25519,own.curve25519,other.deviceId,other.ed25519,other.curve25519,action,String(time),tx,id,JSON.stringify(record),"600000"])).split("\n");
+    const record={flowId:tx,eventId:id,senderAccountId:actor,senderDeviceId:own.deviceId,recipientAccountId:peer,recipientDeviceId:other.deviceId,generation,proof:{timestamp:time},fingerprint,event:{type:"m.key.verification."+type,content:{transaction_id:tx,from_device:own.deviceId,timestamp:now}}};
+    const [status,body]=(await evalLua(script,keys,[actor,peer,actor==="alice"?"2":"3",own.deviceId,own.ed25519,own.curve25519,other.deviceId,other.ed25519,other.curve25519,action,String(time),tx,id,JSON.stringify(record),"600000",generation])).split("\n");
     return [Number(status),JSON.parse(body)];
   }
   assert.equal((await call("send","wrong-start","alice","one","start"))[0],-3);
@@ -1268,7 +1269,21 @@ test("SAS inbox is pair scoped, nonce protected, idempotent and invalidated by f
   assert.equal((await call("send","ack-retry"))[1].state,"acknowledged");
   assert.equal((await call("send","ready","bob","two","ready"))[1].state,"pending");
   assert.equal((await call("pull","reverse"))[1].events[0].senderAccountId,"bob");
-  await redis(["SET","generation","new-generation"]);
+  currentGeneration="a".repeat(64);
+  await redis(["SET","generation",currentGeneration]);
+  const priorFlow=await redis(["GET","sas:fixture"]);
+  for(const action of ["send","pull","ack"]){
+    const nonce="old-generation-"+action;
+    assert.equal((await call(action,nonce,"alice","one","request",flow,now,"fingerprint-one",""))[0],0);
+    assert.equal(await redis(["EXISTS","nonce:"+nonce]),"0");
+    assert.equal(await redis(["GET","sas:fixture"]),priorFlow);
+  }
+  for(const time of [Date.now()-120000,Date.now()+120000]){
+    const nonce="stale-clock-"+time;
+    assert.equal((await call("pull",nonce,"alice","one","request",flow,time))[0],0);
+    assert.equal(await redis(["EXISTS","nonce:"+nonce]),"0");
+    assert.equal(await redis(["GET","sas:fixture"]),priorFlow);
+  }
   assert.equal((await call("pull","generation-changed"))[1].active,false);
   assert.equal((await call("send","stale-ready","bob","three","ready"))[0],-3);
   assert.equal((await call("send","recreate-invalidated","alice","one","request",flow))[0],-2);
@@ -1301,7 +1316,10 @@ test("SAS inbox is pair scoped, nonce protected, idempotent and invalidated by f
   }
   assert.equal((await call("send","reopen-old","alice","new","request","flow2"))[0],-2);
   assert.equal((await call("send","after-complete","bob","new4","request","flow4"))[1].state,"pending");
-  assert.equal((await call("pull","expired","bob","new","request","flow4",now+600001))[1].active,false);
+  const expiredFlow=JSON.parse(await redis(["GET","sas:fixture"]));
+  expiredFlow.expiresAt=Date.now()-1;
+  await redis(["SET","sas:fixture",JSON.stringify(expiredFlow),"KEEPTTL"]);
+  assert.equal((await call("pull","expired","bob","new","request","flow4"))[1].active,false);
   assert.equal((await call("send","new-auth-flow","alice","new5","request","flow5"))[1].state,"pending");
   await redis(["SET","user:bob",JSON.stringify({id:"bob",auth:{sessionVersion:4}})]);
   assert.equal((await call("pull","old-auth-bob","bob","new","request","flow5"))[0],0);

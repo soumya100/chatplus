@@ -34,11 +34,24 @@ end
 if not matches(KEYS[3],ARGV[4],ARGV[5],ARGV[6]) or not matches(KEYS[4],ARGV[7],ARGV[8],ARGV[9]) then return {0,"{}"} end
 local action=ARGV[10]
 if action~="send" and action~="pull" and action~="ack" then return {0,"{}"} end
-if not redis.call("SET",KEYS[7],"1","EX",180,"NX") then return {-1,"{}"} end
-local now=tonumber(ARGV[11])
+-- Check the signed generation and authoritative clock before any mutation.
+local generation=redis.call("GET",KEYS[9]) or ""
+if generation~=ARGV[16] then return {0,"{}"} end
+local clock=redis.call("TIME")
+local now=tonumber(clock[1])*1000+math.floor(tonumber(clock[2])/1000)
+local signedAt=tonumber(ARGV[11])
+if not signedAt or signedAt~=math.floor(signedAt) or math.abs(now-signedAt)>60000 then return {0,"{}"} end
 local flowId=ARGV[12]
 local eventId=ARGV[13]
-local generation=redis.call("GET",KEYS[9]) or "legacy"
+local record=nil
+if action=="send" then
+  record=cjson.decode(ARGV[14])
+  if record.generation~=generation or type(record.proof)~="table" or record.proof.timestamp~=signedAt then return {0,"{}"} end
+  if record.flowId~=flowId or record.eventId~=eventId or record.senderAccountId~=actor or record.senderDeviceId~=ARGV[4] or record.recipientAccountId~=peer or record.recipientDeviceId~=ARGV[7] or record.event.content.transaction_id~=flowId then return {0,"{}"} end
+  if record.event.content.from_device and record.event.content.from_device~=ARGV[4] then return {0,"{}"} end
+  record.queuedAt=now
+end
+if not redis.call("SET",KEYS[7],"1","EX",180,"NX") then return {-1,"{}"} end
 local raw=redis.call("GET",KEYS[8])
 local flow=raw and cjson.decode(raw) or nil
 if flow then
@@ -86,9 +99,6 @@ if action=="ack" then
   end
   return {-3,"{}"}
 end
-local record=cjson.decode(ARGV[14])
-if record.flowId~=flowId or record.eventId~=eventId or record.senderAccountId~=actor or record.senderDeviceId~=ARGV[4] or record.recipientAccountId~=peer or record.recipientDeviceId~=ARGV[7] or record.event.content.transaction_id~=flowId then return {0,"{}"} end
-if record.event.content.from_device and record.event.content.from_device~=ARGV[4] then return {0,"{}"} end
 if flow and flow.flowId~=flowId and drained() and record.event.type=="m.key.verification.request" then
   flow=nil
 end
@@ -150,16 +160,15 @@ export async function processSasRequest(origin:string,actor:string,version:numbe
   const peer=peerDevices.find(d=>d.deviceId===request.peerDeviceId)
   if(!own||!peer||!verifySasRequest(origin,actor,version,request,own,peer))return {status:0,body:{}}
   const pair=[ [actor,own.deviceId],[peerAccount,peer.deviceId] ].sort((a,b)=>a[0]<b[0]?-1:a[0]>b[0]?1:0)
-  const now=Date.now()
   const record=request.action==="send"?{flowId:request.flowId,eventId:request.eventId,event:request.event,
-    senderAccountId:actor,senderDeviceId:own.deviceId,recipientAccountId:peerAccount,recipientDeviceId:peer.deviceId,queuedAt:now,
+    senderAccountId:actor,senderDeviceId:own.deviceId,recipientAccountId:peerAccount,recipientDeviceId:peer.deviceId,generation:request.generation,
     fingerprint:digest(sasEventIdentity(origin,actor,request)),proof:{authVersion:version,timestamp:request.timestamp,nonce:request.nonce,signature:request.signature}}:{}
   const keys=["user:"+actor,"user:"+peerAccount,registry(actor),registry(peerAccount),"user:"+actor+":friends","user:"+peerAccount+":friends",
     "e2ee:sas-nonce:"+digest(JSON.stringify([actor,own.deviceId,request.nonce])),
     "e2ee:sas-flow:"+digest(JSON.stringify([origin,pair])),friendshipGenerationKey(actor,peerAccount),
     "e2ee:sas-flow-used:"+digest(JSON.stringify([origin,pair,"flowId" in request?request.flowId:""]))]
-  const [status,raw]=await db.eval(sasAtomic,keys,[actor,peerAccount,String(version),own.deviceId,own.ed25519,own.curve25519,peer.deviceId,peer.ed25519,peer.curve25519,request.action,String(now),
-    "flowId" in request?request.flowId:"","eventId" in request?request.eventId:"",JSON.stringify(record),String(SAS_TTL_MS)]) as [number|string,unknown]
+  const [status,raw]=await db.eval(sasAtomic,keys,[actor,peerAccount,String(version),own.deviceId,own.ed25519,own.curve25519,peer.deviceId,peer.ed25519,peer.curve25519,request.action,String(request.timestamp),
+    "flowId" in request?request.flowId:"","eventId" in request?request.eventId:"",JSON.stringify(record),String(SAS_TTL_MS),request.generation]) as [number|string,unknown]
   const body=typeof raw==="string"?JSON.parse(raw):raw
   if(Number(status)===1&&request.action==="pull"){
     if(!body||typeof body!=="object")throw Error("Invalid SAS queue response.")
