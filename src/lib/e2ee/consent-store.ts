@@ -115,6 +115,8 @@ end
 local function uploadWindowClear()
   local index=cjson.decode(ARGV[13])
   if #KEYS~=15+#index then return false end
+  -- Issuance evidence is durable; token expiry cannot establish quiescence.
+  if redis.call("EXISTS",KEYS[#KEYS]..":issued")==1 then return false end
   local raw=redis.call("GET",KEYS[#KEYS])
   if not raw then return true end
   if not string.match(raw,"^%d+$") then return false end
