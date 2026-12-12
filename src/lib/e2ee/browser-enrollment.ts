@@ -8,7 +8,7 @@ import { consentRequestSchema,consentStatement,consentStatusSchema,type ConsentP
 import { experimentalMessageRequestSchema, experimentalMessageStatement, experimentalMessageIdentity, experimentalRoomInput, experimentalRoomContextSchema, megolmCiphertextSchema, testMessageContent, validateExperimentalHistory, reconstructExperimentalSend, EXPERIMENTAL_MESSAGE_RETENTION_MS, type ExperimentalMessageProof, type ExperimentalSend, type ExperimentalHistoryEvent } from "./message-contract"
 import { SESSION_CHALLENGE_TYPE,SESSION_RECEIPT_TYPE,SESSION_CHALLENGE_TTL_MS,sessionChallengeMetadata,sessionSecretSchema,sessionEvidenceSchema,sessionCommitmentInput,sameSession,validateSessionChallenge,sessionEvidenceCurrent,sessionConfirmationCurrent,sessionConfirmationStatement,sessionConfirmationSchema,signedSessionReceiptSchema,type SessionConfirmation,type SessionEvidence,type SessionSecret } from "./session-readiness"
 import { roomKeyRecoveryDecision,type RoomKeyPacketProgress,type RoomKeyBatchStage } from "./room-key-recovery"
-import { DEVICE_PROBE_TYPE, DEVICE_EVENT_RETENTION_MS, deviceProbeContent, deviceEventStatement, deviceEventIdentity, deviceEventRequestSchema, validateDeviceInbox, reconstructSendProof, olmEventContent, extractOlmEnvelope, validateRoomKeyPackets, validateTestRoomKey, type DeviceEventProof, type DeviceEnvelope, type QueuedDeviceEvent } from "./device-event-contract"
+import { DEVICE_PROBE_TYPE, DEVICE_EVENT_RETENTION_MS, deviceProbeContent, deviceEventStatement, deviceEventIdentity, deviceEventRequestSchema, validateDeviceInbox, reconstructSendProof, olmEventContent, extractOlmEnvelope, validateMultiAccountRoomKeyPackets, validateTestRoomKey, type DeviceEventProof, type DeviceEnvelope, type QueuedDeviceEvent } from "./device-event-contract"
 
 type LocalDevice = { scope: string; deviceId: string; storeSecret: string }
 type RemoteDevice = EnrollmentPublicIdentity & { revokedAt: number | null }
@@ -431,11 +431,11 @@ async function pruneJournal() {
     })
   } finally { db.close() }
 }
-async function eventRequest(machine: Machine, scope: string, actor: string, version: number, own: EnrollmentPublicIdentity, target: string, peerId: string, generation: string, action: "send" | "pull" | "ack" | "discard", payload?: {eventId: string; createdAt?: number; envelope?: DeviceEnvelope; fingerprint?:string}) {
+async function eventRequest(machine: Machine, scope: string, actor: string, version: number, own: EnrollmentPublicIdentity, target: string, peerId: string, generation: string, action: "send" | "pull" | "ack" | "discard", payload?: {eventId: string; createdAt?: number; envelope?: DeviceEnvelope; fingerprint?:string},conversationAccountId?:string) {
   if (!Number.isSafeInteger(version) || version < 0) throw new Error("Invalid device session.")
   const sdk = await import("@matrix-org/matrix-sdk-crypto-wasm")
   const proof: DeviceEventProof = { action, deviceId: own.deviceId, peerAccountId: target, peerDeviceId: peerId, generation,
-    timestamp: Date.now(), nonce: hex(crypto.getRandomValues(new Uint8Array(32))), ...payload }
+    timestamp: Date.now(), nonce: hex(crypto.getRandomValues(new Uint8Array(32))), ...payload,...(conversationAccountId?{conversationAccountId}:{}) }
   const signature = (await machine.sign(deviceEventStatement(location.origin, actor, version, proof))).getSignature(new sdk.UserId("@u_" + scope + ":chatplus.invalid"), new sdk.DeviceKeyId("ed25519:" + own.deviceId))
   if (!signature) throw new Error("Unable to sign device event.")
   const signed = deviceEventRequestSchema.parse({ ...proof, signature: signature.toBase64() })
@@ -518,21 +518,23 @@ export async function sendDeviceProbe(accountId: string, target: string, targetI
 // successful SDK decryption and content/identity validation, before the ACK.
 // SDK state and the journal are separate stores: a crash between them can
 // leave a replay undecryptable; fail closed instead of acknowledging it.
-export async function receiveDeviceProbes(accountId: string, target: string, targetId: string, recoverInterrupted=false) {
+export async function receiveDeviceProbes(accountId: string, target: string, targetId: string, recoverInterrupted=false,conversationAccountId?:string) {
   const result = await withRegisteredBrowser(accountId, async (scope, identity, _devices, machine, version) => {
     const {peer, user, device, context} = await matchedDiagnosticDevice(machine,scope,identity,_devices,accountId,version,target,targetId)
     const sibling=target===accountId
+    if(conversationAccountId&&(!sibling||conversationAccountId===accountId))throw new Error("Invalid sibling conversation scope.")
+    const scopedContext=conversationAccountId?await experimentalRoomContext(accountId,conversationAccountId):context
     const sdk = await import("@matrix-org/matrix-sdk-crypto-wasm")
     await pruneJournal()
-    const {generation,roomId:expectedRoom}=context
-    const raw = await eventRequest(machine, scope, accountId, version, identity, target, targetId, generation, "pull")
-    const page = validateDeviceInbox(raw, accountId, identity, target, peer,generation)
+    const {generation,roomId:expectedRoom}=scopedContext
+    const raw = await eventRequest(machine, scope, accountId, version, identity, target, targetId, generation, "pull",undefined,conversationAccountId)
+    const page = validateDeviceInbox(raw, accountId, identity, target, peer,generation,Date.now(),conversationAccountId)
     let count = 0
     for (const event of page.events) {
       await verifyIncomingProbe(event, peer)
-      if(!sibling&&await experimentalRoomId(accountId,target)!==expectedRoom)throw new Error("Experimental room changed.")
-      const key = JSON.stringify(["in", scope, identity.deviceId, target, targetId,generation,event.eventId])
-      const intentKey=JSON.stringify(["in-processing",scope,identity.deviceId,target,targetId,generation,event.eventId])
+      if((!sibling||conversationAccountId)&&await experimentalRoomId(accountId,conversationAccountId||target)!==expectedRoom)throw new Error("Experimental room changed.")
+      const key = JSON.stringify(["in", scope, identity.deviceId, target, targetId,generation,event.eventId,...(conversationAccountId?[conversationAccountId]:[])])
+      const intentKey=JSON.stringify(["in-processing",scope,identity.deviceId,target,targetId,generation,event.eventId,...(conversationAccountId?[conversationAccountId]:[])])
       let receipt = await journalRead<ProbeReceipt>(key)
       const intent=await journalRead<InboundIntent>(intentKey)
       if ((receipt && receipt.fingerprint !== event.fingerprint)||(intent&&(intent.fingerprint!==event.fingerprint||intent.state!=="processing"||intent.expiresAt!==event.expiresAt))) throw new Error("Conflicting device event identity.")
@@ -540,15 +542,15 @@ export async function receiveDeviceProbes(accountId: string, target: string, tar
         // Recovery is explicit and limited to the first locally recorded
         // ambiguous event. Never discard an unattempted or completed event.
         if(receipt||!intent)continue
-        const markerKey=JSON.stringify(["test-session",scope,identity.deviceId,target,expectedRoom])
-        if(!sibling){
-          await readinessMaintenance(machine,scope,accountId,version,identity,target,generation,"invalidate")
+        const markerKey=JSON.stringify(["test-session",scope,identity.deviceId,conversationAccountId||target,expectedRoom])
+        if(!sibling||conversationAccountId){
+          await readinessMaintenance(machine,scope,accountId,version,identity,conversationAccountId||target,generation,"invalidate")
           await journalWrite(markerKey,undefined)
         }
-        const discarded=await eventRequest(machine,scope,accountId,version,identity,target,targetId,generation,"discard",{eventId:event.eventId,fingerprint:event.fingerprint})
+        const discarded=await eventRequest(machine,scope,accountId,version,identity,target,targetId,generation,"discard",{eventId:event.eventId,fingerprint:event.fingerprint},conversationAccountId)
         if(discarded.state!=="discarded")throw new Error("Invalid interrupted event recovery receipt.")
         await journalWrite(intentKey,undefined)
-        return sibling?"Interrupted sibling diagnostic discarded, not acknowledged. Send a fresh diagnostic.":"Interrupted test event discarded, not acknowledged. Ask the peer to exchange a fresh test room key and repeat session challenges."
+        return sibling&&!conversationAccountId?"Interrupted sibling diagnostic discarded, not acknowledged. Send a fresh diagnostic.":"Interrupted test event discarded, not acknowledged. Ask the peer to exchange a fresh test room key and repeat session challenges."
       }
       if(!receipt&&intent)throw new Error("Interrupted native decryption. Recover the interrupted test event explicitly; it was not acknowledged.")
       if (!receipt) {
@@ -563,7 +565,8 @@ export async function receiveDeviceProbes(accountId: string, target: string, tar
         if (decrypted.sender !== user) throw new Error("Unexpected decrypted sender; no acknowledgement sent.")
         // Sibling diagnostics are not yet a conversation-scoped room-key
         // import path. Never acknowledge arbitrary sibling event types.
-        if(sibling&&decrypted.type!==DEVICE_PROBE_TYPE)throw new Error("Unsupported sibling event; no acknowledgement sent.")
+        if(sibling&&!conversationAccountId&&decrypted.type!==DEVICE_PROBE_TYPE)throw new Error("Unsupported sibling event; no acknowledgement sent.")
+        if(conversationAccountId&&decrypted.type!=="m.room_key")throw new Error("Unsupported scoped sibling event; no acknowledgement sent.")
         let response:PendingProbe|undefined
         if (decrypted.type === DEVICE_PROBE_TYPE) {
           const content = deviceProbeContent.safeParse(decrypted.content)
@@ -626,7 +629,7 @@ export async function receiveDeviceProbes(accountId: string, target: string, tar
         const queued=await eventRequest(machine,scope,accountId,version,identity,target,targetId,generation,"send",response)
         if(queued.state!=="pending"&&queued.state!=="acknowledged")throw new Error("Invalid encrypted receipt queue response.")
       }
-      const ack = await eventRequest(machine, scope, accountId, version, identity, target, targetId, generation, "ack", {eventId:event.eventId})
+      const ack = await eventRequest(machine, scope, accountId, version, identity, target, targetId, generation, "ack", {eventId:event.eventId},conversationAccountId)
       if (ack.state !== "acknowledged") throw new Error("Invalid device acknowledgement.")
       count++
     }
@@ -657,7 +660,8 @@ type RoomKeyBatch = {
   createdAt: number
   roomId: string
   recipients: {deviceId:string; ed25519:string; curve25519:string}[]
-  packets: {requestId:string; progress:RoomKeyPacketProgress; recipients: (PendingProbe & {deviceId:string})[]}[]
+  ownRecipients?:{deviceId:string;ed25519:string;curve25519:string}[]
+  packets: {requestId:string; progress:RoomKeyPacketProgress; recipients: (PendingProbe & {deviceId:string;user?:string})[]}[]
 }
 
 function recipientSnapshot(devices: PeerDevice[]) {
@@ -681,6 +685,27 @@ export async function shareExperimentalRoomKey(accountId: string, target: string
       await device.setLocalTrust(sdk.LocalTrust.Verified)
       if (!device.isLocallyTrusted()) throw new Error("SDK did not accept compared device trust.")
     }
+    const ownUser="@u_"+scope+":chatplus.invalid"
+    const active=_devices.filter(d=>d.revokedAt===null)
+    const ownPins=await readPins(scope,identity.deviceId)
+    const ownDevices:PeerDevice[]=active.filter(d=>d.deviceId!==identity.deviceId).map(d=>({...d,comparison:comparisonStatus(d,ownPins.find(p=>p.deviceId===d.deviceId))}))
+    if(ownDevices.some(d=>d.comparison!=="matched"))throw new Error("Compare all sibling devices before exchanging a test room key.")
+    const ownSnapshot=recipientSnapshot(ownDevices)
+    if(ownSnapshot.length){
+      const ownDirectory=validateOwnDeviceDirectory(await signedDistribution(machine,scope,accountId,version,identity.deviceId,accountId,"","query"),ownUser,active)
+      const query=machine.queryKeysForUsers([new sdk.UserId(ownUser)])
+      if(!query.id)throw new Error("Missing native own-device query.")
+      await machine.markRequestAsSent(query.id,query.type,JSON.stringify(ownDirectory))
+      const cached=(await machine.getUserDevices(new sdk.UserId(ownUser))).devices().filter(d=>d.deviceId.toString()!==identity.deviceId)
+      if(cached.length!==ownSnapshot.length)throw new Error("Native sibling roster differs from current registry.")
+      for(const d of cached){
+        const expected=ownSnapshot.find(e=>e.deviceId===d.deviceId.toString())
+        if(!expected||d.ed25519Key?.toBase64()!==expected.ed25519||d.curve25519Key?.toBase64()!==expected.curve25519)throw new Error("Unexpected native sibling identity.")
+        await d.setLocalTrust(sdk.LocalTrust.Verified)
+        if(!d.isLocallyTrusted())throw new Error("Native sibling trust failed.")
+      }
+    }
+    const users=[new sdk.UserId(directory.user),...(ownSnapshot.length?[new sdk.UserId(ownUser)]:[])]
     await pruneJournal()
     const {roomId,generation}=directory.context
     const key = JSON.stringify(["test-room-out",scope,identity.deviceId,target,roomId])
@@ -696,9 +721,9 @@ export async function shareExperimentalRoomKey(accountId: string, target: string
       await journalUpdate([[key,undefined],[markerKey,undefined]])
       batch=undefined
     }
-    if (batch && (batch.roomId !== roomId || JSON.stringify(batch.recipients) !== JSON.stringify(snapshot))) throw new Error("Pending test room-key recipient set changed. Recover the exchange to rotate for the current devices.")
+    if (batch && (batch.roomId !== roomId || JSON.stringify(batch.recipients) !== JSON.stringify(snapshot)||JSON.stringify(batch.ownRecipients||[])!==JSON.stringify(ownSnapshot))) throw new Error("Pending test room-key recipient set changed. Recover the exchange to rotate for the current devices.")
     if (!batch) {
-      if (await machine.getMissingSessions([new sdk.UserId(directory.user)])) throw new Error("Prepare peer sessions before exchanging a test room key.")
+      if (await machine.getMissingSessions(users)) throw new Error("Prepare peer and sibling sessions before exchanging a test room key.")
       const room = new sdk.RoomId(roomId)
       if(decision!=="restart")await readinessMaintenance(machine,scope,accountId,version,identity,target,generation,"invalidate")
       await journalWrite(markerKey,undefined)
@@ -707,11 +732,11 @@ export async function shareExperimentalRoomKey(accountId: string, target: string
       settings.historyVisibility = sdk.HistoryVisibility.Joined
       settings.sharingStrategy = sdk.CollectStrategy.onlyTrustedDevices()
       settings.rotationPeriodMessages = BigInt(100)
-      const requests = await machine.shareRoomKey(room,[new sdk.UserId(directory.user)],settings)
+      const requests = await machine.shareRoomKey(room,users,settings)
       if (requests.some(request => request.type !== sdk.RequestType.ToDevice)) throw new Error("Unexpected SDK request type.")
-      const packets = validateRoomKeyPackets(requests,directory.user,identity.curve25519,snapshot)
+      const packets = validateMultiAccountRoomKeyPackets(requests,identity.curve25519,[...snapshot.map(d=>({...d,user:directory.user})),...ownSnapshot.map(d=>({...d,user:ownUser}))])
       const createdAt = Date.now()
-      batch = {version:2,stage:"sending",createdAt,roomId,recipients:snapshot,packets:packets.map(packet=>({requestId:packet.requestId,progress:"queued",
+      batch = {version:2,stage:"sending",createdAt,roomId,recipients:snapshot,ownRecipients:ownSnapshot,packets:packets.map(packet=>({requestId:packet.requestId,progress:"queued",
         recipients:packet.recipients.map(recipient=>({...recipient,createdAt,eventId:hex(crypto.getRandomValues(new Uint8Array(16)))}))}))}
       await journalWrite(key,batch)
     }
@@ -719,10 +744,13 @@ export async function shareExperimentalRoomKey(accountId: string, target: string
       if(packet.progress==="marked")continue
       if(packet.progress!=="queued")throw new Error("Ambiguous native room-key delivery. Recover the exchange explicitly.")
       for (const recipient of packet.recipients) {
-        const expected = snapshot.find(item=>item.deviceId===recipient.deviceId)
+        const packetUser=recipient.user||directory.user
+        const ownPacket=packetUser===ownUser
+        if(!ownPacket&&packetUser!==directory.user)throw new Error("Unexpected stored room-key user.")
+        const expected = (ownPacket?ownSnapshot:snapshot).find(item=>item.deviceId===recipient.deviceId)
         if (!expected || recipient.envelope.senderKey!==identity.curve25519 || recipient.envelope.recipientKey!==expected.curve25519) throw new Error("Stored room-key recipient identity changed.")
         const {eventId,createdAt,envelope}=recipient
-        const reply=await eventRequest(machine,scope,accountId,version,identity,target,recipient.deviceId,generation,"send",{eventId,createdAt,envelope})
+        const reply=await eventRequest(machine,scope,accountId,version,identity,ownPacket?accountId:target,recipient.deviceId,generation,"send",{eventId,createdAt,envelope},ownPacket?target:undefined)
         if (reply.state!=="pending" && reply.state!=="acknowledged") throw new Error("Invalid room-key queue receipt.")
       }
       // The server accepted every intended packet. This is not recipient
@@ -746,7 +774,7 @@ export async function shareExperimentalRoomKey(accountId: string, target: string
     if(await experimentalRoomId(accountId,target)!==roomId)throw new Error("Friendship changed during room-key finalization.")
     // Publish the marker and retire the batch in one local transaction.
     await journalUpdate([[markerKey,{sessionId:marker.session_id,recipients:snapshot,expiresAt:Date.now()+3600000}],[key,undefined]])
-    return "Rotated experimental room key queued for " + snapshot.length + " compared device(s). Recipient import is not confirmed; chat encryption remains inactive."
+    return "Rotated experimental room key queued for " + (snapshot.length+ownSnapshot.length) + " compared device(s). Recipient import is not confirmed; chat encryption remains inactive."
   })
   if (result === null) throw new Error("Register this browser first.")
   return result

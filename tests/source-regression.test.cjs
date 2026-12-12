@@ -1175,7 +1175,7 @@ test("inbound interrupted decryptions cannot be replayed or falsely acknowledged
   assert.match(browser,/if\(!receipt&&intent\)throw new Error/);
   assert.match(browser,/await journalWrite\(intentKey,\{fingerprint:event\.fingerprint,expiresAt:event\.expiresAt,state:"processing"\}\)[\s\S]*?await machine\.receiveSyncChangesMsc4186/);
   assert.match(browser,/if\(receipt\|\|!intent\)continue/);
-  assert.match(browser,/generation,"discard",\{eventId:event\.eventId,fingerprint:event\.fingerprint\}/);
+  assert.match(browser,/generation,"discard",\{eventId:event\.eventId,fingerprint:event\.fingerprint\},conversationAccountId/);
   assert.match(store,/item\.state~="pending" and item\.state~=terminal/);
   assert.match(store,/item\.fingerprint~=ARGV\[15\]/);
 });
@@ -1205,6 +1205,6 @@ test("sibling diagnostics require independent identity comparison and cannot ack
   const store=read("src/lib/e2ee/device-event-store.ts");
   assert.match(browser,/if\(target!==accountId\)return matchedPeer/);
   assert.match(browser,/comparisonStatus\(sibling,pins\.find/);
-  assert.match(browser,/if\(sibling&&decrypted\.type!==DEVICE_PROBE_TYPE\)throw/);
-  assert.match(store,/if ARGV\[4\]==ARGV\[7\] or ARGV\[14\]~="" then return/);
+  assert.match(browser,/if\(sibling&&!conversationAccountId&&decrypted\.type!==DEVICE_PROBE_TYPE\)throw/);
+  assert.match(store,/if ARGV\[4\]==ARGV\[7\] then return/);
 });

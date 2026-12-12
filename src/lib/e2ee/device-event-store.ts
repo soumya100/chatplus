@@ -23,9 +23,22 @@ if a.id ~= ARGV[1] or b.id ~= ARGV[2] or
    tonumber((a.auth or {}).sessionVersion or 0) ~= tonumber(ARGV[3]) then return {0,"{}"} end
 -- Sibling transport is scoped to two distinct devices of the same active
 -- account. Cross-account transport still requires mutual friendship/epoch.
+local conversation=ARGV[16] or ""
 if ARGV[1]==ARGV[2] then
-  if ARGV[4]==ARGV[7] or ARGV[14]~="" then return {0,"{}"} end
+  if ARGV[4]==ARGV[7] then return {0,"{}"} end
+  if conversation=="" then
+    if ARGV[14]~="" then return {0,"{}"} end
+  else
+    if conversation==ARGV[1] or #KEYS~=12 then return {0,"{}"} end
+    local friendRaw=redis.call("GET",KEYS[10])
+    if not friendRaw then return {0,"{}"} end
+    local friend=cjson.decode(friendRaw)
+    if friend.id~=conversation or (friend.suspendedAt and friend.suspendedAt~=cjson.null) or
+      redis.call("SISMEMBER",KEYS[11],conversation)~=1 or redis.call("SISMEMBER",KEYS[12],ARGV[1])~=1 or
+      (redis.call("GET",KEYS[9]) or "")~=ARGV[14] then return {0,"{}"} end
+  end
 else
+  if conversation~="" then return {0,"{}"} end
   if redis.call("SISMEMBER", KEYS[5], ARGV[2]) ~= 1 or redis.call("SISMEMBER", KEYS[6], ARGV[1]) ~= 1 then return {0,"{}"} end
   if (redis.call("GET",KEYS[9]) or "") ~= ARGV[14] then return {0,"{}"} end
 end
@@ -50,7 +63,7 @@ if action=="send" then
   local created=tonumber(record.proof.createdAt)
   if not created or created~=math.floor(created) or created<=0 or created>now or
      record.proof.timestamp~=signedAt or tonumber(record.expiresAt)~=created+604800000 or
-     tonumber(record.expiresAt)<=now or record.generation~=ARGV[14] or
+     tonumber(record.expiresAt)<=now or (record.conversationAccountId or "")~=conversation or record.generation~=ARGV[14] or
      record.senderAccountId~=ARGV[1] or record.senderDeviceId~=ARGV[4] or
      record.recipientAccountId~=ARGV[2] or record.recipientDeviceId~=ARGV[7] or
      record.envelope.senderKey~=ARGV[6] or record.envelope.recipientKey~=ARGV[9] then return {0,"{}"} end
@@ -70,7 +83,7 @@ for i=1,#items,2 do
     history = history + 1
     if item.state == "pending" then
       pending = pending + 1
-      if action == "pull" and item.generation == ARGV[14] and item.senderAccountId == ARGV[2] and item.senderDeviceId == ARGV[7] and item.recipientAccountId == ARGV[1] and item.recipientDeviceId == ARGV[4] and item.envelope.senderKey == ARGV[9] and item.envelope.recipientKey == ARGV[6] then
+      if action == "pull" and (item.conversationAccountId or "")==conversation and item.generation == ARGV[14] and item.senderAccountId == ARGV[2] and item.senderDeviceId == ARGV[7] and item.recipientAccountId == ARGV[1] and item.recipientDeviceId == ARGV[4] and item.envelope.senderKey == ARGV[9] and item.envelope.recipientKey == ARGV[6] then
         table.insert(visible, item)
       end
     end
@@ -87,7 +100,7 @@ local existingRaw = redis.call("HGET", KEYS[8], eventKey)
 if action == "ack" or action == "discard" then
   if not existingRaw then return {-3,"{}"} end
   local item = cjson.decode(existingRaw)
-  if item.generation ~= ARGV[14] or item.senderAccountId ~= ARGV[2] or item.senderDeviceId ~= ARGV[7] or item.recipientAccountId ~= ARGV[1] or item.recipientDeviceId ~= ARGV[4] then return {0,"{}"} end
+  if (item.conversationAccountId or "")~=conversation or item.generation ~= ARGV[14] or item.senderAccountId ~= ARGV[2] or item.senderDeviceId ~= ARGV[7] or item.recipientAccountId ~= ARGV[1] or item.recipientDeviceId ~= ARGV[4] then return {0,"{}"} end
   local terminal="acknowledged"
   if action=="discard" then
     if item.fingerprint~=ARGV[15] then return {-2,"{}"} end
@@ -107,7 +120,7 @@ end
 -- The signed send was validated before mutating nonce or inbox state.
 if existingRaw then
   local existing = cjson.decode(existingRaw)
-  if existing.generation ~= ARGV[14] or existing.fingerprint ~= record.fingerprint then return {-2,"{}"} end
+  if (existing.conversationAccountId or "")~=conversation or existing.generation ~= ARGV[14] or existing.fingerprint ~= record.fingerprint then return {-2,"{}"} end
   return {1,cjson.encode({state=existing.state})}
 end
 if pending >= 64 or history >= 512 then return {-4,"{}"} end
@@ -128,21 +141,22 @@ export async function processDeviceEvent(actor: string, authVersion: number, ori
   const recipientAccount = sending ? peerAccount : actor
   const recipientDevice = sending ? peer.deviceId : own.deviceId
   const id = "eventId" in request ? request.eventId : ""
-  const eventKey = digest(JSON.stringify([senderAccount, senderDevice, recipientAccount, recipientDevice, request.generation, id]))
+  const eventKey = digest(JSON.stringify(request.conversationAccountId?["scoped",senderAccount,senderDevice,recipientAccount,recipientDevice,request.conversationAccountId,request.generation,id]:[senderAccount, senderDevice, recipientAccount, recipientDevice, request.generation, id]))
   const record = request.action === "send" ? {
     eventId: request.eventId, senderAccountId: actor, senderDeviceId: own.deviceId,
     recipientAccountId: peerAccount, recipientDeviceId: peer.deviceId, state: "pending",
-    generation: request.generation, expiresAt: request.createdAt + DEVICE_EVENT_RETENTION_MS,
+    generation: request.generation,...(request.conversationAccountId?{conversationAccountId:request.conversationAccountId}:{}), expiresAt: request.createdAt + DEVICE_EVENT_RETENTION_MS,
     fingerprint: digest(deviceEventIdentity(origin, actor, request)), envelope: request.envelope,
     proof: { authVersion, timestamp: request.timestamp, nonce: request.nonce, signature: request.signature, createdAt: request.createdAt },
   } : {}
   const keys = ["user:" + actor, "user:" + peerAccount, registry(actor), registry(peerAccount),
     "user:" + actor + ":friends", "user:" + peerAccount + ":friends",
     "e2ee:device-event-nonce:" + digest(JSON.stringify([actor, own.deviceId, request.nonce])),
-    "e2ee:device-inbox:" + digest(JSON.stringify([recipientAccount, recipientDevice])), friendshipGenerationKey(actor,peerAccount)]
+    "e2ee:device-inbox:" + digest(JSON.stringify([recipientAccount, recipientDevice])), friendshipGenerationKey(actor,request.conversationAccountId||peerAccount)]
+  if(request.conversationAccountId)keys.push("user:"+request.conversationAccountId,"user:"+actor+":friends","user:"+request.conversationAccountId+":friends")
   const [status, raw] = await db.eval(deviceEventAtomic, keys,
     [actor, peerAccount, String(authVersion), own.deviceId, own.ed25519, own.curve25519,
-      peer.deviceId, peer.ed25519, peer.curve25519, request.action, String(request.timestamp), eventKey, JSON.stringify(record), request.generation, request.action==="discard"?request.fingerprint:""]) as [number | string, unknown]
+      peer.deviceId, peer.ed25519, peer.curve25519, request.action, String(request.timestamp), eventKey, JSON.stringify(record), request.generation, request.action==="discard"?request.fingerprint:"",request.conversationAccountId||""]) as [number | string, unknown]
   const body = typeof raw === "string" ? JSON.parse(raw) : raw
   if (Number(status) === 1 && request.action === "pull") {
     // Redis cjson encodes an empty Lua table as {} rather than [].

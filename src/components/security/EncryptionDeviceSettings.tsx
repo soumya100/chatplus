@@ -228,14 +228,14 @@ function SessionEncryptionDeviceSettings({sessionIdentity}:{sessionIdentity:stri
     finally{setBusy(false)}
   }
 
-  async function deviceDiagnostic(deviceId: string, action: "send" | "receive" | "recover",ownAccount=false) {
+  async function deviceDiagnostic(deviceId: string, action: "send" | "receive" | "recover",ownAccount=false,scoped=false) {
     const target=ownAccount?accountId:peer
     if (!deviceEventsEnabled || busy || !accountId || !target) return
     setBusy(true)
     setError("")
     setMessage("")
     try {
-      setMessage(await (action === "send" ? sendDeviceProbe(accountId, target, deviceId) : receiveDeviceProbes(accountId, target, deviceId, action==="recover")))
+      setMessage(await (action === "send" ? sendDeviceProbe(accountId, target, deviceId) : receiveDeviceProbes(accountId, target, deviceId, action==="recover",scoped?peer:undefined)))
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Encrypted diagnostic failed.")
     } finally { setBusy(false) }
@@ -446,6 +446,7 @@ function SessionEncryptionDeviceSettings({sessionIdentity}:{sessionIdentity:stri
             {deviceEventsEnabled&&localIdentity&&localIdentity.deviceId!==device.deviceId&&comparisons[device.deviceId]==="matched"&&<div className="basis-full flex flex-wrap gap-2">
               <button type="button" disabled={busy} onClick={()=>void deviceDiagnostic(device.deviceId,"send",true)} className="min-h-[44px] rounded-xl border px-3 text-xs font-semibold disabled:opacity-50">Send own-device diagnostic</button>
               <button type="button" disabled={busy} onClick={()=>void deviceDiagnostic(device.deviceId,"receive",true)} className="min-h-[44px] rounded-xl border px-3 text-xs font-semibold disabled:opacity-50">Retrieve own-device diagnostics</button>
+              {peer&&experimentalMessagesEnabled&&<><button type="button" disabled={busy} onClick={()=>void deviceDiagnostic(device.deviceId,"receive",true,true)} className="min-h-[44px] rounded-xl border px-3 text-xs font-semibold disabled:opacity-50">Retrieve selected conversation keys</button><button type="button" disabled={busy} onClick={()=>void deviceDiagnostic(device.deviceId,"recover",true,true)} className="min-h-[44px] rounded-xl border px-3 text-xs font-semibold disabled:opacity-50">Discard interrupted conversation key</button></>}
               <button type="button" disabled={busy} onClick={()=>void deviceDiagnostic(device.deviceId,"recover",true)} className="min-h-[44px] rounded-xl border px-3 text-xs font-semibold disabled:opacity-50">Discard interrupted diagnostic</button>
             </div>}
             <button type="button" aria-label={"Revoke encryption device " + device.name} disabled={busy || !!pending || !!comparing || !!forgetting} onClick={() => setPending(device)} className="min-h-[44px] rounded-xl border border-rose-200 px-3 text-xs font-semibold text-rose-700 disabled:opacity-50 dark:border-rose-900 dark:text-rose-300">Revoke</button>

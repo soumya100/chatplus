@@ -1542,3 +1542,33 @@ test("sibling device transport isolates recipient inboxes, denies self delivery 
   await redis(["HSET","registry:alice",b.deviceId,JSON.stringify({...b,revokedAt:now})]);
   assert.equal((await call("pull","revoked",b,a))[0],0);
 });
+
+
+test("scoped sibling room-key transport enforces conversation friendship and isolates scope",{skip:!enabled},async()=>{
+  await redis(["FLUSHDB"]);
+  const script=lua("src/lib/e2ee/device-event-store.ts","deviceEventAtomic");
+  const a={deviceId:"current-device",ed25519:"a-ed",curve25519:"a-curve",revokedAt:null},b={deviceId:"sibling-device",ed25519:"b-ed",curve25519:"b-curve",revokedAt:null};
+  const now=Date.now(),generation="a".repeat(64);
+  await redis(["SET","user:alice",JSON.stringify({id:"alice",auth:{sessionVersion:2}})]);
+  await redis(["SET","user:bob",JSON.stringify({id:"bob"})]);
+  await redis(["SET","generation",generation]);
+  for(const d of [a,b])await redis(["HSET","registry:alice",d.deviceId,JSON.stringify(d)]);
+  const record={eventId:"fixture-event",senderAccountId:"alice",senderDeviceId:a.deviceId,recipientAccountId:"alice",recipientDeviceId:b.deviceId,state:"pending",generation,conversationAccountId:"bob",expiresAt:now+604800000,fingerprint:"fixture-fingerprint",envelope:{senderKey:a.curve25519,recipientKey:b.curve25519,body:"ciphertext"},proof:{createdAt:now,timestamp:now}};
+  async function call(action,nonce,own,other,scope="bob",epoch=generation){
+    const keys=["user:alice","user:alice","registry:alice","registry:alice","friends:alice","friends:alice","nonce:"+nonce,"inbox:b","generation",...(scope?["user:"+scope,"friends:alice","friends:"+scope]:[])];
+    const args=["alice","alice","2",own.deviceId,own.ed25519,own.curve25519,other.deviceId,other.ed25519,other.curve25519,action,String(now),"event:1",JSON.stringify(record),epoch,"",scope];
+    const [status,body]=(await evalLua(script,keys,args)).split("\n");
+    return [Number(status),JSON.parse(body)];
+  }
+  assert.equal((await call("send","denied",a,b))[0],0);
+  await redis(["SADD","friends:alice","bob"]);
+  await redis(["SADD","friends:bob","alice"]);
+  assert.equal((await call("send","stale",a,b,"bob",""))[0],0);
+  assert.equal(await redis(["EXISTS","nonce:stale"]),"0");
+  assert.deepEqual(await call("send","send",a,b),[1,{state:"pending"}]);
+  assert.deepEqual((await call("pull","diagnostic",b,a,"",""))[1].events,{});
+  assert.equal((await call("ack","unscoped-ack",b,a,"",""))[0],0);
+  assert.equal((await call("pull","scoped",b,a))[1].events[0].conversationAccountId,"bob");
+  await redis(["SREM","friends:bob","alice"]);
+  assert.equal((await call("ack","removed",b,a))[0],0);
+});

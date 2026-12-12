@@ -99,3 +99,28 @@ test("same-account encrypted device events require distinct active sibling ident
   assert.throws(()=>contract.validateDeviceInbox({events:[],hasMore:false},"alice",own,"alice",own,"",now));
   assert.throws(()=>contract.validateDeviceInbox({events:[],hasMore:false},"alice",own,"alice",peer,"b".repeat(64),now));
 });
+
+
+test("conversation-scoped sibling proof binds the conversation and rejects cross-account use",()=>{
+  const {publicKey,privateKey}=generateKeyPairSync("ed25519");
+  const key=n=>Buffer.alloc(32,n).toString("base64").replace(/=+$/,"");
+  const own={deviceId:"current-device",ed25519:Buffer.from(publicKey.export({format:"jwk"}).x,"base64url").toString("base64").replace(/=+$/,""),curve25519:key(1),revokedAt:null};
+  const peer={deviceId:"sibling-device",ed25519:key(2),curve25519:key(3),revokedAt:null};
+  const origin="https://fixture.example",now=Date.now();
+  const base={action:"pull",deviceId:own.deviceId,peerAccountId:"alice",peerDeviceId:peer.deviceId,conversationAccountId:"bob",generation:"b".repeat(64),timestamp:now,nonce:"a".repeat(64)};
+  const signed=req=>contract.deviceEventRequestSchema.parse({...req,signature:sign(null,Buffer.from(contract.deviceEventStatement(origin,"alice",2,req)),privateKey).toString("base64").replace(/=+$/,"")});
+  assert.equal(policy.verifyDeviceEventRequest(origin,"alice",2,signed(base),own,peer,now),true);
+  assert.equal(policy.verifyDeviceEventRequest(origin,"alice",2,{...signed(base),conversationAccountId:"charlie"},own,peer,now),false);
+  assert.equal(policy.verifyDeviceEventRequest(origin,"alice",2,signed({...base,peerAccountId:"bob"}),own,peer,now),false);
+  assert.equal(policy.verifyDeviceEventRequest(origin,"alice",2,signed({...base,conversationAccountId:"alice"}),own,peer,now),false);
+});
+test("multi-account room-key fanout covers exactly each account-qualified device",()=>{
+  const key=n=>Buffer.alloc(32,n).toString("base64").replace(/=+$/,""),sender=key(1);
+  const expected=[{user:"@a:test",deviceId:"same-device",curve25519:key(2)},{user:"@b:test",deviceId:"same-device",curve25519:key(3)}];
+  const envelope=d=>({algorithm:"m.olm.v1.curve25519-aes-sha2",sender_key:sender,ciphertext:{[d.curve25519]:{type:0,body:"Y2lwaGVydGV4dA"}}});
+  const messages=Object.fromEntries(expected.map(d=>[d.user,{[d.deviceId]:envelope(d)}]));
+  const make=m=>({id:"request",event_type:"m.room.encrypted",body:JSON.stringify({messages:m})});
+  assert.equal(contract.validateMultiAccountRoomKeyPackets([make(messages)],sender,expected)[0].recipients.length,2);
+  assert.throws(()=>contract.validateMultiAccountRoomKeyPackets([make({"@a:test":messages["@a:test"]})],sender,expected));
+  assert.throws(()=>contract.validateMultiAccountRoomKeyPackets([make({...messages,"@outsider:test":messages["@b:test"]})],sender,expected));
+});
