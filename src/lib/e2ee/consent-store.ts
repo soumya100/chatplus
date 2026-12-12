@@ -120,8 +120,7 @@ local function uploadWindowClear()
   if not string.match(raw,"^%d+$") then return false end
   local deadline=tonumber(raw)
   if not deadline or deadline>9007199254740991 then return false end
-  local clock=redis.call("TIME")
-  return deadline<=tonumber(clock[1])*1000+math.floor(tonumber(clock[2])/1000)
+  return deadline<=now
 end
 local function view()
   local result={state="none",activationAllowed=false,encryptionActive=false,plaintextBlocked=redis.call("EXISTS",KEYS[9])==1,
