@@ -42,6 +42,9 @@ if raw and (not string.match(raw,"^%d+$") or not prior or prior<0 or prior>90071
 local time=redis.call("TIME")
 local deadline=tonumber(time[1])*1000+math.floor(tonumber(time[2])/1000)+3600000
 if deadline>prior then redis.call("SET",KEYS[2],string.format("%.0f",deadline)) end
+-- Durable evidence of issuance: expiry alone cannot prove provider quiescence.
+-- Never clear this marker from a completion callback: tokens may be reused.
+redis.call("SET",KEYS[2]..":issued","1")
 return deadline
 `
 
