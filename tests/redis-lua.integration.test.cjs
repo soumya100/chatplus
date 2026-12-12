@@ -1326,6 +1326,10 @@ test("Redis legacy upload watermark is monotonic and serialized with policy and 
   await redis(["DEL","policy"]);
   const until=await call();assert.ok(until>Date.now());assert.equal(Number(await redis(["GET","watermark"])),until);
   assert.equal(await redis(["TTL","watermark"]),"-1");
+  assert.equal(await redis(["GET","watermark:issued"]),"1");
+  assert.equal(await redis(["TTL","watermark:issued"]),"-1");
+  await redis(["SET","watermark","1"]);
+  assert.equal(await redis(["GET","watermark:issued"]),"1");
   const future=Date.now()+7200000;await redis(["SET","watermark",String(future)]);
   assert.ok(await call()>Date.now());assert.equal(Number(await redis(["GET","watermark"])),future);
   await redis(["SET","generation","g2"]);assert.equal(await call(),-3);
