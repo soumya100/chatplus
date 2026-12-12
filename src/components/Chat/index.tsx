@@ -14,6 +14,8 @@ import dynamic from 'next/dynamic'
 import PinnedMessagesBanner from './PinnedMessagesBanner'
 import { useRouter } from 'next/navigation'
 import { enqueueOfflineMessage, listOfflineMessages, removeOfflineMessage } from '@/lib/offline-message-queue'
+import { fetchChatEncryptionStatus, requireLegacyMode, type ChatEncryptionStatus } from '@/lib/e2ee/chat-status-contract'
+import Link from 'next/link'
 
 // The group dialogs are only ever mounted after a user action, so they load
 // lazily and keep their markup out of the first-load chat chunk.
@@ -21,6 +23,7 @@ const AddGroupMembersModal = dynamic(() => import('./AddGroupMembersModal'), { s
 const GroupSettingsModal = dynamic(() => import('./GroupSettingsModal'), { ssr: false })
 const GroupFeaturesPanel = dynamic(() => import('./GroupFeaturesPanel'), { ssr: false })
 const GroupMembersManager = dynamic(() => import('./GroupMembersManager'), { ssr: false })
+const ExperimentalConversation = dynamic(() => import('./ExperimentalConversation'), { ssr: false })
 
 interface ChatProps {
   chatPartner: User
@@ -29,15 +32,18 @@ interface ChatProps {
   chatId: string
   sessionImg: string
   initialGroup?: Group
+  initialPolicy?: 'legacy' | 'reserved'
+  beforePlaintextSend?: () => Promise<void>
 }
 
-const Chat: FC<ChatProps> = ({
+const LegacyChat: FC<ChatProps> = ({
   chatPartner,
   initialMessages,
   sessionId,
   chatId,
   sessionImg,
   initialGroup,
+  beforePlaintextSend,
 }) => {
   const router = useRouter()
   const isGroupChat = chatId.startsWith('group--')
@@ -69,6 +75,8 @@ const Chat: FC<ChatProps> = ({
     try {
       const queued = await listOfflineMessages(chatId)
       for (const record of queued) {
+        // Security status failure must not discard a legacy draft or replay it.
+        if (beforePlaintextSend) await beforePlaintextSend()
         try {
           const response = await axios.post<Message>('/api/message/send', record.payload)
           await removeOfflineMessage(record.id)
@@ -96,7 +104,7 @@ const Chat: FC<ChatProps> = ({
     } finally {
       flushingOfflineQueueRef.current = false
     }
-  }, [chatId])
+  }, [chatId, beforePlaintextSend])
 
   const jumpToPinnedMessage = (messageId: string) => {
     const element = document.getElementById(`message-${messageId}`)
@@ -294,6 +302,7 @@ const Chat: FC<ChatProps> = ({
 
   // Optimistic message sending handler
   const handleSendMessage = async (text: string, mediaPayload: any = {}, requestId?: string) => {
+    if (beforePlaintextSend) await beforePlaintextSend()
     const tempId = requestId || `temp-${Date.now()}-${nanoid(6)}`
     const optimisticMessage: Message = {
       id: tempId,
@@ -353,6 +362,9 @@ const Chat: FC<ChatProps> = ({
 
   // Retry sending an errored message
   const handleRetryMessage = async (failedMsg: Message) => {
+    if (beforePlaintextSend) {
+      try { await beforePlaintextSend() } catch { toast.error('Conversation security status blocks plaintext retry.'); return }
+    }
     setMessages((prev) =>
       prev.map((msg) => (msg.id === failedMsg.id ? { ...msg, status: 'sending' } : msg))
     )
@@ -529,6 +541,7 @@ const Chat: FC<ChatProps> = ({
         chatPartner={chatPartner.name}
         chatId={chatId}
         onSendMessage={handleSendMessage}
+        beforePlaintextSend={beforePlaintextSend}
         replyingTo={replyingTo}
         onCancelReply={() => setReplyingTo(null)}
       />
@@ -592,4 +605,70 @@ const Chat: FC<ChatProps> = ({
   )
 }
 
+// This wrapper owns the mode decision. Never mount legacy history, actions,
+// upload controls or offline replay while reserved/unknown. The experimental
+// panel is explicitly separate and cannot dispatch legacy message actions.
+function DirectConversation(props:ChatProps){
+  const {chatId,sessionId,chatPartner,initialPolicy}=props
+  const [status,setStatus]=useState<ChatEncryptionStatus|null>(null)
+  const [unavailable,setUnavailable]=useState(false)
+  const [experiment,setExperiment]=useState(false)
+  const reserved=useRef(initialPolicy==="reserved")
+  const requestSequence=useRef(0)
+  const refresh=useCallback(async(signal?:AbortSignal)=>{
+    const sequence=++requestSequence.current
+    try{
+      const next=await fetchChatEncryptionStatus(chatId,signal)
+      if(signal?.aborted||sequence!==requestSequence.current)return null
+      if(next.mode==="reserved")reserved.current=true
+      const safe=reserved.current?{...next,mode:"reserved" as const,experimentAvailable:false}:next
+      setStatus(safe)
+      setUnavailable(false)
+      return safe
+    }catch{
+      if(!signal?.aborted&&sequence===requestSequence.current){setUnavailable(true);setStatus(null)}
+      return null
+    }
+  },[chatId])
+  useEffect(()=>{
+    const controller=new AbortController()
+    const update=()=>{if(document.visibilityState==="visible")void refresh(controller.signal)}
+    void refresh(controller.signal)
+    const timer=window.setInterval(update,30000)
+    window.addEventListener("focus",update)
+    window.addEventListener("online",update)
+    document.addEventListener("visibilitychange",update)
+    return ()=>{
+      controller.abort()
+      window.clearInterval(timer)
+      window.removeEventListener("focus",update)
+      window.removeEventListener("online",update)
+      document.removeEventListener("visibilitychange",update)
+    }
+  },[refresh])
+  const beforePlaintextSend=useCallback(async()=>{
+    const next=await refresh()
+    if(!next||reserved.current)throw new Error("Conversation security status blocks plaintext transmission.")
+    requireLegacyMode(next)
+  },[refresh])
+  if(reserved.current||!status||unavailable)return <section className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 px-6 text-center" aria-label="Conversation security status">
+    <p className="text-sm font-semibold">{reserved.current?"Conversation reserved for encryption":unavailable?"Conversation security status unavailable":"Checking conversation security"}</p>
+    <p className="max-w-md text-xs text-gray-500 dark:text-gray-400">{reserved.current?"Plaintext messaging and legacy history are disabled here. Encrypted chat activation is not available.":"Messaging is paused until the current security status can be verified. Existing queued messages are retained."}</p>
+    <button type="button" onClick={()=>void refresh()} className="min-h-[44px] rounded-xl border px-4 text-sm font-semibold">Check security status</button>
+  </section>
+  return <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+    <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-gray-200 bg-white px-4 py-2 text-xs dark:border-zinc-800 dark:bg-zinc-900" aria-label="Conversation encryption status">
+      <span className="font-medium text-gray-600 dark:text-gray-300">Not end-to-end encrypted</span>
+      {status.experimentAvailable&&<div className="flex flex-wrap items-center gap-3">
+        <Link href="/dashboard/security" className="font-medium text-indigo-600 dark:text-indigo-300">Prepare encryption</Link>
+        <button type="button" onClick={()=>setExperiment(v=>!v)} className="min-h-[36px] rounded-lg border px-3 font-semibold">{experiment?"Return to legacy chat":"Open encrypted test conversation"}</button>
+      </div>}
+    </div>
+    {experiment&&status.experimentAvailable?
+      <ExperimentalConversation key={chatId} accountId={sessionId} peerId={chatPartner.id} peerName={chatPartner.name}/>:
+      <LegacyChat {...props} beforePlaintextSend={beforePlaintextSend}/>}
+  </div>
+}
+
+const Chat:FC<ChatProps>=props=>props.chatId.startsWith("group--")?<LegacyChat {...props}/>:<DirectConversation key={JSON.stringify([props.sessionId,props.chatId])} {...props}/>
 export default Chat

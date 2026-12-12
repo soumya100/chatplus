@@ -52,11 +52,11 @@ test("Redis Lua integration: group mutation checks CAS and atomically updates me
   await redis(["SADD", removedUserGroups, "g1"]);
   await redis(["SET", features, "{}"]);
 
-  const stale = await evalLua(script, [groupKey, memberSet, actorGroups, messages, features, removedUserGroups],
+  const stale = await evalLua(script, [groupKey, memberSet, actorGroups, messages, features, removedUserGroups,"groups","policy:group","archive:group","retired:groups","outbox:group","retired:identity"],
     [JSON.stringify({ old: true }), "remove", after, "owner", "g1", '["member"]', event, "false"]);
   assert.equal(stale, "0", "stale writers must not commit");
 
-  const committed = await evalLua(script, [groupKey, memberSet, actorGroups, messages, features, removedUserGroups],
+  const committed = await evalLua(script, [groupKey, memberSet, actorGroups, messages, features, removedUserGroups,"groups","policy:group","archive:group","retired:groups","outbox:group","retired:identity"],
     [before, "remove", after, "owner", "g1", '["member"]', event, "false"]);
   assert.equal(committed, "1");
   assert.equal(await redis(["GET", groupKey]), after);
@@ -82,13 +82,17 @@ test("Redis Lua integration: final-member deletion removes group, feature, messa
   await redis(["SET", features, '{"polls":[]}']);
   await redis(["ZADD", messages, "1", '{"id":"m1"}']);
 
-  const result = await evalLua(script, [groupKey, members, userGroups, messages, features, globalGroups],
-    ['{"id":"g-empty","memberIds":["owner"]}', "leave", "", "owner", "g-empty", '["owner"]', "", "true"]);
+  const result = await evalLua(script, [groupKey, members, userGroups, messages, features, globalGroups,"policy:group","archive:group","retired:groups","outbox:group","retired:identity"],
+    ['{"id":"g-empty","memberIds":["owner"]}', "leave", "", "owner", "g-empty", '["owner"]', "", "true","","","false","2000"]);
   assert.equal(result, "1");
   assert.equal(await redis(["EXISTS", groupKey]), "0");
   assert.equal(await redis(["EXISTS", members]), "0");
   assert.equal(await redis(["EXISTS", features]), "0");
   assert.equal(await redis(["EXISTS", messages]), "0");
+  assert.equal(await redis(["ZCARD","archive:group"]),"1");
+  assert.equal(await redis(["ZSCORE","retired:groups","g-empty"]),"2000");
+  assert.equal(await redis(["GET","retired:identity"]),"retired-v1");
+  assert.equal(await redis(["TTL","retired:identity"]),"-1");
   assert.equal(await redis(["SISMEMBER", userGroups, "g-empty"]), "0");
   assert.equal(await redis(["SISMEMBER", globalGroups, "g-empty"]), "0", "global SuperAdmin group index is cleaned up atomically");
 });
@@ -96,6 +100,8 @@ test("Redis Lua integration: final-member deletion removes group, feature, messa
 test("Redis Lua integration: poll voting atomically replaces a prior choice and rejects invalid options", { skip: !enabled }, async () => {
   const script = lua("src/app/api/group/[groupId]/features/route.ts", "atomicFeatureUpdate");
   await redis(["FLUSHDB"]);
+  const groupRaw=JSON.stringify({id:"g1",memberIds:["owner","member"]});
+  await redis(["SET","group:g1",groupRaw]);
   const key = "group:g1:features";
   const initial = {
     polls: [{ id: "p1", closed: false, multiple: false, options: [
@@ -106,7 +112,7 @@ test("Redis Lua integration: poll voting atomically replaces a prior choice and 
   };
   await redis(["SET", key, JSON.stringify(initial)]);
 
-  const vote = await evalLua(script, [key], ["member", "votePoll", '{"pollId":"p1","optionIds":["b","b"]}']);
+  const vote = await evalLua(script, [key,"chat:group--g1:messages","chat:expiring","policy:g1","group:g1"], ["member", "votePoll", '{"pollId":"p1","optionIds":["b","b"]}',"",groupRaw,"chat:group--g1:messages"]);
   const parsed = JSON.parse(vote);
   assert.deepEqual(parsed.result.options.map(option => option.votes), [[], ["member"]]);
   const storedAfterVote = JSON.parse(await redis(["GET", key]));
@@ -115,7 +121,7 @@ test("Redis Lua integration: poll voting atomically replaces a prior choice and 
   assert.deepEqual(storedAfterVote.announcements, []);
 
   const unchanged = await redis(["GET", key]);
-  const invalid = JSON.parse(await evalLua(script, [key], ["outsider", "votePoll", '{"pollId":"p1","optionIds":["not-an-option"]}']));
+  const invalid = JSON.parse(await evalLua(script, [key,"chat:group--g1:messages","chat:expiring","policy:g1","group:g1"], ["outsider", "votePoll", '{"pollId":"p1","optionIds":["not-an-option"]}',"",groupRaw,"chat:group--g1:messages"]));
   assert.equal(invalid.error, "Invalid poll selection");
   assert.equal(await redis(["GET", key]), unchanged, "invalid vote must not mutate stored feature data");
 });
@@ -123,6 +129,8 @@ test("Redis Lua integration: poll voting atomically replaces a prior choice and 
 test("Redis Lua integration: event time-slot voting is atomic, member-isolated, deduplicated and fail-closed", { skip: !enabled }, async () => {
   const script = lua("src/app/api/group/[groupId]/features/route.ts", "atomicFeatureUpdate");
   await redis(["FLUSHDB"]);
+  const groupRaw=JSON.stringify({id:"g1",memberIds:["owner","member"]});
+  await redis(["SET","group:g1",groupRaw]);
   const key = "group:g1:features";
   await redis(["SET", key, JSON.stringify({
     polls: [],
@@ -134,8 +142,8 @@ test("Redis Lua integration: event time-slot voting is atomic, member-isolated, 
     announcements: []
   })]);
 
-  const vote = (userId, optionIds) => evalLua(script, [key], [
-    userId, "voteEvent", JSON.stringify({ eventId: "event-1", optionIds })
+  const vote = (userId, optionIds) => evalLua(script, [key,"chat:group--g1:messages","chat:expiring","policy:g1","group:g1"], [
+    userId, "voteEvent", JSON.stringify({ eventId: "event-1", optionIds }),"",groupRaw,"chat:group--g1:messages"
   ]);
 
   const [memberA, memberB] = await Promise.all([
@@ -161,8 +169,8 @@ test("Redis Lua integration: event time-slot voting is atomic, member-isolated, 
   assert.equal(invalid.error, "Invalid event time selection");
   assert.equal(await redis(["GET", key]), beforeInvalid, "invalid votes must not mutate persisted event data");
 
-  const missing = JSON.parse(await evalLua(script, [key], [
-    "member-a", "voteEvent", JSON.stringify({ eventId: "missing", optionIds: ["slot-a"] })
+  const missing = JSON.parse(await evalLua(script, [key,"chat:group--g1:messages","chat:expiring","policy:g1","group:g1"], [
+    "member-a", "voteEvent", JSON.stringify({ eventId: "missing", optionIds: ["slot-a"] }),"",groupRaw,"chat:group--g1:messages"
   ]));
   assert.equal(missing.error, "Event not found");
   assert.equal(await redis(["GET", key]), beforeInvalid, "unknown events must not mutate persisted data");
@@ -171,6 +179,8 @@ test("Redis Lua integration: event time-slot voting is atomic, member-isolated, 
 test("Redis Lua integration: creating a group feature atomically writes its inbox message and expiry index", { skip: !enabled }, async () => {
   const script = lua("src/app/api/group/[groupId]/features/route.ts", "atomicFeatureUpdate");
   await redis(["FLUSHDB"]);
+  const groupRaw=JSON.stringify({id:"g1",memberIds:["owner","member"]});
+  await redis(["SET","group:g1",groupRaw]);
   const featureKey = "group:g1:features";
   const messageKey = "chat:group--g1:messages";
   const expiryKey = "chat:expiring";
@@ -194,7 +204,7 @@ test("Redis Lua integration: creating a group feature atomically writes its inbo
     featureId: "poll-1"
   });
 
-  const result = JSON.parse(await evalLua(script, [featureKey, messageKey, expiryKey], ["owner", "createPoll", payload, message]));
+  const result = JSON.parse(await evalLua(script, [featureKey, messageKey, expiryKey,"policy:g1","group:g1"], ["owner", "createPoll", payload, message,groupRaw,messageKey]));
   assert.equal(result.result.id, "poll-1");
   assert.equal(await redis(["ZRANGE", messageKey, "0", "-1"]), message, "inbox message is committed with the feature");
   const expiryRows = JSON.parse(await redis(["ZRANGE", expiryKey, "0", "-1"]));
@@ -206,23 +216,25 @@ test("Redis Lua integration: creating a group feature atomically writes its inbo
 test("Redis Lua integration: pinning rejects system/deleted messages and updates valid sorted-set entries", { skip: !enabled }, async () => {
   const script = lua("src/app/api/group/[groupId]/pin/route.ts", "atomicPinUpdate");
   await redis(["FLUSHDB"]);
+  const groupRaw=JSON.stringify({id:"g1",memberIds:["owner","member"]});
+  await redis(["SET","group:g1",groupRaw]);
   const key = "chat:group--g1:messages";
   const normal = JSON.stringify({ id: "m1", senderId: "member", timestamp: 42, text: "hello" });
   const system = JSON.stringify({ id: "sys", senderId: "system", timestamp: 43, text: "join" });
   const deleted = JSON.stringify({ id: "gone", senderId: "member", timestamp: 44, isDeleted: true, text: "gone" });
   await redis(["ZADD", key, "42", normal, "43", system, "44", deleted]);
 
-  const pinned = JSON.parse(await evalLua(script, [key], ["m1", "true", "100", "owner"]));
+  const pinned = JSON.parse(await evalLua(script, [key,"policy:g1","group:g1"], ["m1", "true", "100", "owner",groupRaw]));
   assert.equal(pinned.isPinned, true);
   assert.equal(pinned.pinnedAt, 100);
   assert.equal(pinned.pinnedBy, "owner");
 
-  const systemResult = JSON.parse(await evalLua(script, [key], ["sys", "true", "101", "owner"]));
-  const deletedResult = JSON.parse(await evalLua(script, [key], ["gone", "true", "102", "owner"]));
+  const systemResult = JSON.parse(await evalLua(script, [key,"policy:g1","group:g1"], ["sys", "true", "101", "owner",groupRaw]));
+  const deletedResult = JSON.parse(await evalLua(script, [key,"policy:g1","group:g1"], ["gone", "true", "102", "owner",groupRaw]));
   assert.equal(systemResult.error, "Message cannot be pinned");
   assert.equal(deletedResult.error, "Message cannot be pinned");
 
-  const unpinned = JSON.parse(await evalLua(script, [key], ["m1", "false", "103", "owner"]));
+  const unpinned = JSON.parse(await evalLua(script, [key,"policy:g1","group:g1"], ["m1", "false", "103", "owner",groupRaw]));
   assert.equal(unpinned.isPinned, false);
   assert.equal(unpinned.pinnedAt, undefined);
 });
@@ -246,14 +258,14 @@ test("Redis Lua integration: member add compare-and-sets both the group and the 
   await redis(["SADD", "user:owner:groups", "g-add"]);
 
   // A stale group document returns 0 and must not commit anything.
-  const staleGroup = await evalLua(script, [groupKey, members, messages],
+  const staleGroup = await evalLua(script, [groupKey, members, messages,"policy:g-add",communityKey,"user:new-member:groups","user:new-member:communities"],
     [JSON.stringify({ stale: true }), "addMembers", after, "owner", "g-add", '["new-member"]',
       systemMessage, "false", communityKey, communityAfter, "c-add", communityBefore]);
   assert.equal(staleGroup, "0");
   assert.equal(await redis(["GET", groupKey]), before, "a stale group must not commit");
 
   // A stale community document returns 2 and must not commit the group either.
-  const staleCommunity = await evalLua(script, [groupKey, members, messages],
+  const staleCommunity = await evalLua(script, [groupKey, members, messages,"policy:g-add",communityKey,"user:new-member:groups","user:new-member:communities"],
     [before, "addMembers", after, "owner", "g-add", '["new-member"]',
       systemMessage, "false", communityKey, communityAfter, "c-add", JSON.stringify({ id: "c-add", memberIds: ["stale"] })]);
   assert.equal(staleCommunity, "2");
@@ -262,7 +274,7 @@ test("Redis Lua integration: member add compare-and-sets both the group and the 
   assert.equal(await redis(["SISMEMBER", members, "new-member"]), "0");
 
   // Fresh documents return 1 and commit every write atomically.
-  const committed = await evalLua(script, [groupKey, members, messages],
+  const committed = await evalLua(script, [groupKey, members, messages,"policy:g-add",communityKey,"user:new-member:groups","user:new-member:communities"],
     [before, "addMembers", after, "owner", "g-add", '["new-member"]',
       systemMessage, "false", communityKey, communityAfter, "c-add", communityBefore]);
   assert.equal(committed, "1");
@@ -288,7 +300,7 @@ test("Redis Lua integration: community broadcast checks linkage, deduplicates an
     const message = JSON.stringify({ id: "a1-"+id, text: "Release", timestamp: 100 });
     return { chatId: "group--"+id, unreadKeys: [9], notificationKeys: [10], notification: message, expected: JSON.stringify({ id, communityId: "c1" }), timestamp: 100, message, outbox: JSON.stringify({event:"incoming-message",payload:JSON.parse(message)}) };
   });
-  keys.push("user:member:unread", "user:member:community-notifications");
+  keys.push("user:member:unread", "user:member:community-notifications","policy:g1","policy:g2");
   await redis(["SET", key, before]);
   await redis(["SET", keys[2], deliveries[0].expected]);
   await redis(["SET", keys[5], JSON.stringify({id:"g2",communityId:"other"})]);
@@ -297,6 +309,12 @@ test("Redis Lua integration: community broadcast checks linkage, deduplicates an
   assert.equal(await redis(["GET", key]), before);
   assert.equal(await redis(["ZCARD", keys[3]]), "0");
   await redis(["SET", keys[5], deliveries[1].expected]);
+  await redis(["SET","policy:g2","reserved"]);
+  assert.equal(await evalLua(script,keys,args),"-2");
+  assert.equal(await redis(["GET",key]),before);
+  assert.equal(await redis(["ZCARD",keys[3]]),"0");
+  assert.equal(await redis(["EXISTS",dedupe]),"0");
+  await redis(["DEL","policy:g2"]);
   await redis(["SET", keys[6], "wrong-type"]);
   assert.equal(await evalLua(script, keys, args), "-1");
   assert.equal(await redis(["GET", key]), before);
@@ -356,6 +374,7 @@ test("Redis Lua integration: maximum community broadcast preserves 5100 recipien
     const [unread,notification] = indexes.get(id);
     delivery.unreadKeys.push(unread); delivery.notificationKeys.push(notification);
   }
+  keys.push(...ids.map(id=>"policy:"+id));
   await redis(["SET",key,before]);
   await Promise.all(deliveries.map((delivery,i)=>redis(["SET",keys[2+i*3],delivery.expected])));
   const args = [before,after,JSON.stringify(deliveries),announcement];
@@ -410,7 +429,7 @@ test("Redis Lua integration: community creation checks every selected group and 
   const community = JSON.stringify({ id: "c1", ownerId: "owner", memberIds: ["owner", "member"], groupIds: ["g1"], announcements: [] });
   await redis(["SET", groupKey, beforeGroup]);
 
-  const committed = await evalLua(script, [communityKey, globalCommunities, groupKey, ownerIndex, memberIndex], [
+  const committed = await evalLua(script, [communityKey, globalCommunities, groupKey, ownerIndex, memberIndex,"policy:g1"], [
     community, JSON.stringify([beforeGroup]), JSON.stringify([afterGroup]), JSON.stringify(["owner", "member"]),
   ]);
   assert.equal(committed, "1");
@@ -420,7 +439,7 @@ test("Redis Lua integration: community creation checks every selected group and 
   assert.equal(await redis(["SISMEMBER", ownerIndex, "c1"]), "1");
   assert.equal(await redis(["SISMEMBER", memberIndex, "c1"]), "1");
 
-  const stale = await evalLua(script, ["community:c2", globalCommunities, groupKey, "user:owner:communities"], [
+  const stale = await evalLua(script, ["community:c2", globalCommunities, groupKey, "user:owner:communities","policy:g1"], [
     JSON.stringify({ id: "c2" }), JSON.stringify([beforeGroup]), JSON.stringify([JSON.stringify({ id: "g1", communityId: "c2" })]), JSON.stringify(["owner"]),
   ]);
   assert.equal(stale, "0", "a stale selected-group version cannot create a competing community");
@@ -465,8 +484,8 @@ test("Redis Lua integration: community group creation atomically updates communi
   const group = JSON.stringify({ id: "g1", communityId: "c1", creatorId: "owner", memberIds: ["owner", "member"] });
   await redis(["SET", communityKey, beforeCommunity]);
 
-  const result = await evalLua(script, [communityKey, groupKey, "groups", memberSet, ownerGroupIndex, memberGroupIndex, ownerCommunityIndex], [
-    beforeCommunity, afterCommunity, group, JSON.stringify(["owner", "member"]), "g1", "c1",
+  const result = await evalLua(script, [communityKey, groupKey, "groups", memberSet, ownerGroupIndex, memberGroupIndex, ownerCommunityIndex,"retired:g1","history:g1","outbox:g1","archive:g1","features:g1","policy:g1"], [
+    beforeCommunity, afterCommunity, group, JSON.stringify(["owner", "member"]), "g1", "c1","1",
   ]);
   assert.equal(result, "1");
   assert.equal(await redis(["GET", communityKey]), afterCommunity);
@@ -477,8 +496,8 @@ test("Redis Lua integration: community group creation atomically updates communi
   assert.equal(await redis(["SISMEMBER", memberGroupIndex, "g1"]), "1");
   assert.equal(await redis(["SISMEMBER", ownerCommunityIndex, "c1"]), "1");
 
-  const stale = await evalLua(script, [communityKey, "group:g2", "groups", "group:g2:members", "user:owner:groups", ownerCommunityIndex], [
-    JSON.stringify({ id: "stale" }), afterCommunity, JSON.stringify({ id: "g2" }), JSON.stringify(["owner"]), "g2", "c1",
+  const stale = await evalLua(script, [communityKey, "group:g2", "groups", "group:g2:members", "user:owner:groups", ownerCommunityIndex,"retired:g2","history:g2","outbox:g2","archive:g2","features:g2","policy:g1","policy:g2"], [
+    JSON.stringify({ id: "stale" }), afterCommunity, JSON.stringify({ id: "g2" }), JSON.stringify(["owner"]), "g2", "c1","2",
   ]);
   assert.equal(stale, "0", "a stale community revision must not create a detached group");
   assert.equal(await redis(["EXISTS", "group:g2"]), "0");
@@ -504,9 +523,9 @@ test("Redis Lua integration: deleting the last member unlinks its group from the
   await redis(["SADD", globalGroupsKey, "g1"]);
   await redis(["SET", communityKey, community]);
 
-  const result = await evalLua(script, [groupKey, membersKey, actorGroupsKey, messagesKey, featuresKey, actorGroupsKey, communityKey, globalGroupsKey], [
+  const result = await evalLua(script, [groupKey, membersKey, actorGroupsKey, messagesKey, featuresKey, actorGroupsKey, communityKey, globalGroupsKey,"policy:group","archive:group","retired:groups","outbox:group","retired:identity"], [
     group, "leave", "", "owner", "g1", JSON.stringify(["owner"]), "", "true",
-    community, updatedCommunity, "true",
+    community, updatedCommunity, "true","2000",
   ]);
   assert.equal(result, "1");
   assert.equal(await redis(["EXISTS", groupKey]), "0");
@@ -662,6 +681,7 @@ test("Redis Lua integration: community poll and event fanout share votes and fai
     keys.push("group:"+id,"chat:group--"+id+":messages","chat:group--"+id+":delivery:outbox");
     return {expected,timestamp:100,message,outbox:JSON.stringify({event:"incoming-message",payload:JSON.parse(message)})};
   });
+  keys.push("policy:g1","policy:g2");
   await redis(["SET",keys[2],deliveries[0].expected]);
   await redis(["SET",keys[5],JSON.stringify({id:"g2",communityId:"other"})]);
   const poll = {id:"poll1",question:"Choose?",multiple:false,options:[{id:"a",label:"A",votes:[]},{id:"b",label:"B",votes:[]}]};
@@ -669,9 +689,17 @@ test("Redis Lua integration: community poll and event fanout share votes and fai
   assert.equal((await create()).error,"Community changed");
   assert.equal(await redis(["EXISTS",keys[0]]),"0");
   await redis(["SET",keys[5],deliveries[1].expected]);
+  await redis(["SET","policy:g2","reserved"]);
+  assert.equal((await create()).error,"PLAINTEXT_POLICY_BLOCKED");
+  assert.equal(await redis(["EXISTS",keys[0]]),"0");
+  assert.equal(await redis(["ZCARD",keys[3]]),"0");
+  await redis(["DEL","policy:g2"]);
   assert.equal((await create()).result.id,"poll1");
   for (const i of [3,4,6,7]) assert.equal(await redis(["ZCARD",keys[i]]),"1");
-  const update = (user,action,payload) => evalLua(script,keys.slice(0,2),[user,action,JSON.stringify(payload),"[]",community]).then(JSON.parse);
+  const update = (user,action,payload) => evalLua(script,[...keys.slice(0,2),"policy:g1","policy:g2"],[user,action,JSON.stringify(payload),"[]",community]).then(JSON.parse);
+  await redis(["SET","policy:g1","reserved"]);
+  assert.equal((await update("member","votePoll",{pollId:"poll1",optionIds:["a"]})).error,"PLAINTEXT_POLICY_BLOCKED");
+  await redis(["DEL","policy:g1"]);
   await update("member","votePoll",{pollId:"poll1",optionIds:["a"]});
   const changed = await update("member","votePoll",{pollId:"poll1",optionIds:["b"]});
   assert.deepEqual(changed.result.options.map(o=>o.votes),[[],["member"]]);
@@ -690,7 +718,7 @@ test("Redis Lua integration: community feature creation commits notifications an
   await redis(["FLUSHDB"]);
   const community = JSON.stringify({id:"c1",groupIds:["g1"],memberIds:["owner","member"]});
   const group = JSON.stringify({id:"g1",communityId:"c1",memberIds:["owner","member"]});
-  const keys = ["community:c1:features","community:c1","group:g1","chat:group--g1:messages","chat:group--g1:delivery:outbox","user:member:unread","user:member:community-notifications","community:c1:feature-request:owner:req1"];
+  const keys = ["community:c1:features","community:c1","group:g1","chat:group--g1:messages","chat:group--g1:delivery:outbox","user:member:unread","user:member:community-notifications","community:c1:feature-request:owner:req1","policy:g1"];
   const poll = {id:"poll1",question:"Choose?",multiple:false,options:[{id:"a",label:"A",votes:[]},{id:"b",label:"B",votes:[]}]};
   const message = JSON.stringify({id:"m1",featureId:"poll1",communityId:"c1",timestamp:100});
   const deliveries = [{chatId:"group--g1",expected:group,timestamp:100,message,outbox:message,notification:message,unreadKeys:[6],notificationKeys:[7]}];
@@ -722,13 +750,18 @@ test("Redis Lua integration: attachment claim is atomic with community broadcast
   const next=JSON.stringify({...JSON.parse(community),announcements:[JSON.parse(announcement)]});
   const message=JSON.stringify({id:"m1",receiverId:"group--g1",mediaUrl:"/api/community/c1/announcements?attachment=a1"});
   const deliveries=[{expected:group,chatId:"group--g1",timestamp:100,message,outbox:message}];
-  const keys=["community:c1","community:c1:broadcast:owner:req","group:g1","chat:group--g1:messages","chat:group--g1:delivery:outbox","community:c1:attachment:a1","media:orphans","community:attachment-expiry"];
+  const keys=["community:c1","community:c1:broadcast:owner:req","group:g1","chat:group--g1:messages","chat:group--g1:delivery:outbox","community:c1:attachment:a1","media:orphans","community:attachment-expiry","policy:g1"];
   const args=[community,next,JSON.stringify(deliveries),announcement,JSON.stringify(attachment),"6","7","8"];
   await redis(["SET",keys[0],community]); await redis(["SET",keys[2],group]);
   assert.equal(await evalLua(script,keys,args),"-1");
   assert.equal(await redis(["GET",keys[0]]),community);
   assert.equal(await redis(["ZCARD",keys[3]]),"0");
   await redis(["ZADD",keys[6],"100",attachment.blobUrl]);
+  await redis(["SET","policy:g1","reserved"]);
+  assert.equal(await evalLua(script,keys,args),"-2");
+  assert.equal(await redis(["ZCARD",keys[6]]),"1");
+  assert.equal(await redis(["EXISTS",keys[5]]),"0");
+  await redis(["DEL","policy:g1"]);
   await redis(["SET",keys[7],"bad"]);
   assert.equal(await evalLua(script,keys,args),"-1");
   assert.equal(await redis(["EXISTS",keys[5]]),"0");
@@ -802,4 +835,627 @@ test("Redis passkeys: atomic challenge consumption rejects concurrent reuse", { 
   const values = await Promise.all([evalLua(script, [key], []), evalLua(script, [key], [])]);
   assert.equal(values.filter(value => value === challenge).length, 1);
   assert.equal(await redis(["EXISTS", key]), "0");
+});
+
+
+test("E2EE device registry atomically consumes proof challenges, rejects duplicates and stale sessions, and retains revocation", { skip: !enabled }, async () => {
+  await redis(["FLUSHDB"]);
+  const register = lua("src/lib/e2ee/device-store.ts", "registerDeviceAtomic");
+  const revoke = lua("src/lib/e2ee/device-store.ts", "revokeDeviceAtomic");
+  const account = "user:fixture", registry = "e2ee:devices:fixture", challengeKey = "e2ee:challenge:fixture";
+  const now = Date.now(), origin = "https://fixture.example";
+  const device = { deviceId: "fixture-device", name: "Fixture", ed25519: "public-signing", curve25519: "public-exchange" };
+  const challenge = { userId: "fixture", authVersion: 2, origin, challengeId: "fixture-challenge", expiresAt: now + 120000, device };
+  const record = { ...device, createdAt: now, revokedAt: null, trust: "unverified" };
+  const args = ["fixture", "2", challenge.challengeId, origin, String(now), JSON.stringify(record), "64", "10"];
+  await redis(["SET", account, JSON.stringify({ id: "fixture", auth: { sessionVersion: 3 } })]);
+  await redis(["SET", challengeKey, JSON.stringify(challenge)]);
+  assert.equal(await evalLua(register, [challengeKey, registry, account], args), "0");
+  await redis(["SET", account, JSON.stringify({ id: "fixture", auth: { sessionVersion: 2 } })]);
+  const results = await Promise.all([evalLua(register, [challengeKey, registry, account], args), evalLua(register, [challengeKey, registry, account], args)]);
+  assert.deepEqual(results.sort(), ["0", "1"]);
+  assert.equal(await redis(["EXISTS", challengeKey]), "0");
+  assert.equal(await evalLua(revoke, [registry, account], ["other", "2", device.deviceId, String(now)]), "0");
+  assert.equal(await evalLua(revoke, [registry, account], ["fixture", "2", device.deviceId, String(now)]), "1");
+  assert.equal(JSON.parse(await redis(["HGET", registry, device.deviceId])).revokedAt, now);
+  await redis(["SET", challengeKey, JSON.stringify(challenge)]);
+  assert.equal(await evalLua(register, [challengeKey, registry, account], args), "-1");
+  assert.equal(JSON.parse(await redis(["HGET", registry, device.deviceId])).revokedAt, now);
+});
+
+
+test("E2EE initial key publication is atomic, immutable, idempotent and rejects revoked devices", { skip: !enabled }, async () => {
+  await redis(["FLUSHDB"]);
+  const script = lua("src/lib/e2ee/prekey-store.ts", "publishInitialKeysAtomic");
+  const account = "user:fixture", registry = "e2ee:devices:fixture", key = "e2ee:initial-keys:fixture";
+  const device = { deviceId: "fixture-device", ed25519: "signing", curve25519: "exchange", revokedAt: null };
+  const args = ["fixture", "2", device.deviceId, device.ed25519, device.curve25519, '{"signed":"bundle"}'];
+  await redis(["SET", account, JSON.stringify({ id: "fixture", auth: { sessionVersion: 2 } })]);
+  await redis(["HSET", registry, device.deviceId, JSON.stringify(device)]);
+  assert.deepEqual(await Promise.all([evalLua(script,[account,registry,key,"e2ee:claimed-prekeys:fixture"],args),evalLua(script,[account,registry,key,"e2ee:claimed-prekeys:fixture"],args)]), ["1","1"]);
+  assert.equal(await evalLua(script,[account,registry,key,"e2ee:claimed-prekeys:fixture"],[...args.slice(0,5),'{"other":"bundle"}']), "-1");
+  assert.equal(await evalLua(script,[account,registry,key,"e2ee:claimed-prekeys:fixture"],["fixture","3",...args.slice(2)]), "0");
+  await redis(["HSET",registry,device.deviceId,JSON.stringify({...device,revokedAt:Date.now()})]);
+  assert.equal(await evalLua(script,[account,registry,key,"e2ee:claimed-prekeys:fixture"],args), "0");
+  assert.equal(await redis(["GET",key]),args[5]);
+});
+
+
+test("E2EE key distribution enforces mutual friendship, active signed identity, replay and atomic single-use claims", { skip: !enabled }, async () => {
+  await redis(["FLUSHDB"]);
+  const script = lua("src/lib/e2ee/distribution-store.ts", "distributeKeysAtomic");
+  const sender = { deviceId:"sender-device", ed25519:"sender-signing", curve25519:"sender-exchange", revokedAt:null };
+  const target = { deviceId:"target-device", ed25519:"target-signing", curve25519:"target-exchange", revokedAt:null };
+  const signed = { device_id: target.deviceId, keys: { ["ed25519:"+target.deviceId]:target.ed25519, ["curve25519:"+target.deviceId]:target.curve25519 } };
+  const bundle = { device_keys:signed, one_time_keys:{"signed_curve25519:a":{key:"prekey-a"}, "signed_curve25519:b":{key:"prekey-b"}}, fallback_keys:{"signed_curve25519:f":{key:"fallback"}} };
+  const baseKeys=["user:alice","user:bob","registry:alice","registry:bob","user:alice:friends","user:bob:friends"];
+  const args=["alice","bob","2",sender.deviceId,sender.ed25519,sender.curve25519];
+  await redis(["SET",baseKeys[0],JSON.stringify({id:"alice",auth:{sessionVersion:2}})]);
+  await redis(["SET",baseKeys[1],JSON.stringify({id:"bob"})]);
+  await redis(["HSET",baseKeys[2],sender.deviceId,JSON.stringify(sender)]);
+  await redis(["HSET",baseKeys[3],target.deviceId,JSON.stringify(target)]);
+  await redis(["SET","bundle:bob",JSON.stringify(bundle)]);
+  const generationKey="friendship:distribution";
+  const call = async (action,nonce,generation="",timestamp=Date.now()) => (await evalLua(script,[...baseKeys,"nonce:"+nonce,"bundle:bob",...(action==="claim"?["claimed:bob","refill:bob"]:[]),generationKey],[...args,action,target.deviceId,String(timestamp),generation])).split("\n");
+  assert.equal((await call("query","denied"))[0],"0");
+  await redis(["SADD",baseKeys[4],"bob"]);
+  assert.equal((await call("query","one-sided"))[0],"0");
+  await redis(["SADD",baseKeys[5],"alice"]);
+  const query=await call("query","query");
+  assert.equal(query[0],"1");
+  assert.deepEqual(JSON.parse(query[1]),{[target.deviceId]:signed});
+  assert.equal((await call("query","query"))[0],"-1");
+  const generation="b".repeat(64);
+  await redis(["SET",generationKey,generation]);
+  for(const action of ["query","claim"]){
+    for(const [label,epoch,time] of [["old","",Date.now()],["past",generation,Date.now()-120000],["future",generation,Date.now()+120000]]){
+      const nonce=action+"-"+label;
+      assert.equal((await call(action,nonce,epoch,time))[0],"0");
+      assert.equal(await redis(["EXISTS","nonce:"+nonce]),"0");
+      assert.equal(await redis(["HLEN","claimed:bob"]),"0");
+    }
+  }
+  const claims=await Promise.all([call("claim","claim1",generation),call("claim","claim2",generation),call("claim","claim3",generation)]);
+  const values=claims.flatMap(result=>Object.values(JSON.parse(result[1])).flatMap(record=>Object.keys(record)));
+  assert.deepEqual(values.sort(),["signed_curve25519:a","signed_curve25519:b"]);
+  assert.equal((await call("claim","claim1",generation))[0],"-1");
+  assert.deepEqual(JSON.parse((await call("claim","exhausted",generation))[1]),{});
+  assert.equal(await redis(["HLEN","claimed:bob"]),"2");
+  await redis(["SET","refill:bob",JSON.stringify({one_time_keys:{"signed_curve25519:c":{key:"new-prekey"}}})]);
+  const replenished=await call("claim","refill",generation);
+  assert.deepEqual(JSON.parse(replenished[1]),{[target.deviceId]:{"signed_curve25519:c":{key:"new-prekey"}}});
+  await redis(["HSET",baseKeys[3],target.deviceId,JSON.stringify({...target,revokedAt:Date.now()})]);
+  assert.deepEqual(JSON.parse((await call("query","revoked-target",generation))[1]),{});
+  await redis(["HSET",baseKeys[2],sender.deviceId,JSON.stringify({...sender,revokedAt:Date.now()})]);
+  assert.equal((await call("claim","revoked-sender",generation))[0],"0");
+});
+
+test("E2EE initial upload retries never count already claimed prekeys as available", { skip: !enabled }, async () => {
+  await redis(["FLUSHDB"]);
+  const script = lua("src/lib/e2ee/prekey-store.ts", "publishInitialKeysAtomic");
+  const account="user:fixture", registry="registry:fixture", key="bundle:fixture", consumed="claimed:fixture";
+  const device={deviceId:"fixture-device",ed25519:"signing",curve25519:"exchange",revokedAt:null};
+  const bundle=JSON.stringify({one_time_keys:{a:{key:"a"},b:{key:"b"}}});
+  const args=["fixture","2",device.deviceId,device.ed25519,device.curve25519,bundle];
+  await redis(["SET",account,JSON.stringify({id:"fixture",auth:{sessionVersion:2}})]);
+  await redis(["HSET",registry,device.deviceId,JSON.stringify(device)]);
+  assert.equal(await evalLua(script,[account,registry,key,consumed],args),"3");
+  await redis(["HSET",consumed,"a","1"]);
+  assert.equal(await evalLua(script,[account,registry,key,consumed],args),"2");
+  await redis(["HSET",consumed,"b","1"]);
+  assert.equal(await evalLua(script,[account,registry,key,consumed],args),"1");
+});
+
+
+test("E2EE replenishment preserves initial keys, rejects identity reuse, counts only unclaimed keys and enforces revocation", { skip: !enabled }, async () => {
+  await redis(["FLUSHDB"]);
+  const script = lua("src/lib/e2ee/prekey-store.ts", "replenishKeysAtomic");
+  const keys=["user:fixture","registry:fixture","bundle:fixture","claimed:fixture","refill:fixture"];
+  const device={deviceId:"fixture-device",ed25519:"signing",curve25519:"exchange",revokedAt:null};
+  const initial={one_time_keys:{a:{key:"a"}},fallback_keys:{f:{key:"fallback"}}};
+  await redis(["SET",keys[0],JSON.stringify({id:"fixture",auth:{sessionVersion:2}})]);
+  await redis(["HSET",keys[1],device.deviceId,JSON.stringify(device)]);
+  const base=["fixture","2",device.deviceId];
+  const count=()=>evalLua(script,keys,[...base,"count"]);
+  const refill=(upload)=>evalLua(script,keys,[...base,"refill",device.ed25519,device.curve25519,JSON.stringify(upload)]);
+  assert.equal(await count(),"-3");
+  await redis(["SET",keys[2],JSON.stringify(initial)]);
+  assert.equal(await count(),"2");
+  await redis(["HSET",keys[3],"a","1"]);
+  assert.equal(await count(),"1");
+  const next={one_time_keys:{b:{key:"b"},c:{key:"c"}}};
+  assert.deepEqual(await Promise.all([refill(next),refill(next)]),["3","3"]);
+  assert.equal(await redis(["GET",keys[2]]),JSON.stringify(initial));
+  assert.equal(await refill({one_time_keys:{b:{key:"changed"}}}),"-1");
+  assert.equal(await refill({one_time_keys:{d:{key:"a"}}}),"-1");
+  assert.equal(await refill({one_time_keys:{d:{key:"fallback"}}}),"-1");
+  await redis(["HSET",keys[3],"b","1"]);
+  assert.equal(await refill(next),"2");
+  assert.equal(await count(),"2");
+  await redis(["HSET",keys[1],device.deviceId,JSON.stringify({...device,revokedAt:Date.now()})]);
+  assert.equal(await refill({one_time_keys:{d:{key:"d"}}}),"0");
+  assert.equal(await count(),"0");
+});
+
+
+test("E2EE device inbox scopes delivery, preserves pending events until acknowledgement, deduplicates retries and rejects revoked devices", { skip: !enabled }, async () => {
+  await redis(["FLUSHDB"]);
+  const script=lua("src/lib/e2ee/device-event-store.ts","deviceEventAtomic");
+  const a={deviceId:"alice-device",ed25519:"sign-a",curve25519:"curve-a",revokedAt:null};
+  const b={deviceId:"bob-device",ed25519:"sign-b",curve25519:"curve-b",revokedAt:null};
+  const now=Date.now(), inbox="inbox:bob";
+  await redis(["SET","user:alice",JSON.stringify({id:"alice",auth:{sessionVersion:2}})]);
+  await redis(["SET","user:bob",JSON.stringify({id:"bob",auth:{sessionVersion:3}})]);
+  await redis(["HSET","registry:alice",a.deviceId,JSON.stringify(a)]);
+  await redis(["HSET","registry:bob",b.deviceId,JSON.stringify(b)]);
+  const record={eventId:"fixture-event",senderAccountId:"alice",senderDeviceId:a.deviceId,recipientAccountId:"bob",recipientDeviceId:b.deviceId,state:"pending",generation:"",queuedAt:now,expiresAt:now+604800000,fingerprint:"fixture-fingerprint",envelope:{senderKey:a.curve25519,recipientKey:b.curve25519,body:"ciphertext-only"},proof:{signature:"signature",createdAt:now,timestamp:now}};
+  async function call(action, nonce, payload=record, key="event:1", time=now, version,generation="",fingerprint="") {
+    const sending=action==="send", actor=sending?"alice":"bob", peer=sending?"bob":"alice", own=sending?a:b, other=sending?b:a;
+    const keys=["user:"+actor,"user:"+peer,"registry:"+actor,"registry:"+peer,"friends:"+actor,"friends:"+peer,"nonce:"+nonce,inbox,"friendship:device-event"];
+    const args=[actor,peer,String(version??(sending?2:3)),own.deviceId,own.ed25519,own.curve25519,other.deviceId,other.ed25519,other.curve25519,action,String(time),key,JSON.stringify(payload),generation,fingerprint];
+    const [status,body]=(await evalLua(script,keys,args)).split("\n");
+    return [Number(status),JSON.parse(body)];
+  }
+  assert.equal((await call("send","denied"))[0],0);
+  await redis(["SADD","friends:alice","bob"]);
+  await redis(["SADD","friends:bob","alice"]);
+  assert.equal((await call("send","stale",record,"event:1",now,4))[0],0);
+  const sends=await Promise.all([call("send","send-a"),call("send","send-b")]);
+  assert.deepEqual(sends,[[1,{state:"pending"}],[1,{state:"pending"}]]);
+  assert.equal(await redis(["HLEN",inbox]),"1");
+  assert.equal((await call("send","send-a"))[0],-1);
+  assert.equal((await call("send","changed",{...record,fingerprint:"different"}))[0],-2);
+  assert.equal((await call("pull","pull-1"))[1].events[0].envelope.body,"ciphertext-only");
+  assert.equal((await call("pull","pull-2"))[1].events.length,1);
+  assert.equal((await call("ack","wrong-id",record,"missing"))[0],-3);
+  assert.deepEqual(await call("ack","ack-1"),[1,{state:"acknowledged"}]);
+  assert.deepEqual(await call("ack","ack-2"),[1,{state:"acknowledged"}]);
+  assert.deepEqual(await call("send","retry"),[1,{state:"acknowledged"}]);
+  const saved=JSON.parse(await redis(["HGET",inbox,"event:1"]));
+  assert.equal(saved.envelope,undefined);
+  assert.equal(saved.proof,undefined);
+  assert.deepEqual((await call("pull","after-ack"))[1].events,{});
+  assert.equal((await call("send","expired",record,"event:2",now+600001))[0],0);
+  assert.equal(await redis(["EXISTS","nonce:expired"]),"0");
+  assert.equal((await call("send","pending-old",record,"event:old"))[0],1);
+  const generation="a".repeat(64);
+  await redis(["SET","friendship:device-event",generation]);
+  for(const action of ["send","pull","ack"]){
+    assert.equal((await call(action,"stale-epoch-"+action,record,"event:old"))[0],0);
+    assert.equal(await redis(["EXISTS","nonce:stale-epoch-"+action]),"0");
+  }
+  assert.deepEqual((await call("pull","new-epoch-empty",record,"event:old",now,undefined,generation))[1].events,{});
+  assert.equal((await call("ack","wrong-epoch",record,"event:old",now,undefined,generation))[0],0);
+  const fresh={...record,generation};
+  assert.equal((await call("send","new-epoch-send",fresh,"event:new",now,undefined,generation))[0],1);
+  assert.equal((await call("pull","new-epoch-pull",fresh,"event:new",now,undefined,generation))[1].events[0].generation,generation);
+  assert.equal(JSON.parse(await redis(["HGET",inbox,"event:old"])).state,"pending");
+  const beforeDiscard=await redis(["HGET",inbox,"event:new"]);
+  assert.equal((await call("discard","wrong-fingerprint",fresh,"event:new",now,undefined,generation,"wrong"))[0],-2);
+  assert.equal(await redis(["HGET",inbox,"event:new"]),beforeDiscard);
+  assert.equal((await call("discard","wrong-generation",fresh,"event:new",now,undefined,"",fresh.fingerprint))[0],0);
+  assert.equal(await redis(["EXISTS","nonce:wrong-generation"]),"0");
+  assert.deepEqual(await call("discard","recover",fresh,"event:new",now,undefined,generation,fresh.fingerprint),[1,{state:"discarded"}]);
+  assert.deepEqual(await call("discard","recover-retry",fresh,"event:new",now,undefined,generation,fresh.fingerprint),[1,{state:"discarded"}]);
+  assert.equal((await call("ack","no-false-ack",fresh,"event:new",now,undefined,generation))[0],-2);
+  assert.deepEqual(await call("send","sender-retry",fresh,"event:new",now,undefined,generation),[1,{state:"discarded"}]);
+  assert.deepEqual((await call("pull","after-discard",fresh,"event:new",now,undefined,generation))[1].events,{});
+  const discarded=JSON.parse(await redis(["HGET",inbox,"event:new"]));
+  assert.equal(discarded.envelope,undefined);
+  assert.equal(discarded.proof,undefined);
+  assert.equal(discarded.acknowledgedAt,undefined);
+  assert.ok(discarded.discardedAt>=now);
+  assert.equal((await call("discard","already-acked",record,"event:1",now,undefined,generation,record.fingerprint))[0],0);
+  await redis(["HSET","registry:alice",a.deviceId,JSON.stringify({...a,revokedAt:now})]);
+  assert.equal((await call("pull","revoked"))[0],0);
+});
+
+
+test("experimental ciphertext history is roster-bound, device-scoped, idempotent and fail-closed", {skip:!enabled}, async()=>{
+  await redis(["FLUSHDB"]);
+  const script=lua("src/lib/e2ee/message-store.ts","experimentalMessageAtomic");
+  const a={deviceId:"alice-device",ed25519:"sign-a",curve25519:"curve-a",revokedAt:null};
+  const b={deviceId:"bob-device",ed25519:"sign-b",curve25519:"curve-b",revokedAt:null};
+  const other={deviceId:"bob-other-device",ed25519:"sign-c",curve25519:"curve-c",revokedAt:null};
+  const now=Date.now(), room="fixture-room";
+  await redis(["SET","user:alice",JSON.stringify({id:"alice",auth:{sessionVersion:2}})]);
+  await redis(["SET","user:bob",JSON.stringify({id:"bob",auth:{sessionVersion:3}})]);
+  await redis(["HSET","registry:alice",a.deviceId,JSON.stringify(a)]);
+  await redis(["HSET","registry:bob",b.deviceId,JSON.stringify(b)]);
+  const record={eventId:"fixture-event",roomId:room,senderAccountId:"alice",peerAccountId:"bob",senderDeviceId:a.deviceId,content:{device_id:a.deviceId,sender_key:a.curve25519,ciphertext:"encrypted-only"},recipients:[{deviceId:b.deviceId,ed25519:b.ed25519,curve25519:b.curve25519}],fingerprint:"fixture",createdAt:now-1000,expiresAt:now-1000+604800000,proof:{timestamp:now}};
+  async function call(action,nonce,options={}){
+    const actor=options.actor||"alice",peer=actor==="alice"?"bob":"alice",own=options.device||(actor==="alice"?a:b);
+    const keys=["user:"+actor,"user:"+peer,"registry:"+actor,"registry:"+peer,"friends:"+actor,"friends:"+peer,"nonce:"+nonce,options.generation?"history:"+options.generation:"history",options.generation?"sequence:"+options.generation:"sequence","friendship:message"];
+    const args=[actor,peer,String(options.version??(actor==="alice"?2:3)),own.deviceId,own.ed25519,own.curve25519,action,String(options.now??now),room,options.key||"event:1",JSON.stringify(options.record||record),String(options.after??0),options.generation??""];
+    const [status,body]=(await evalLua(script,keys,args)).split("\n");
+    return [Number(status),JSON.parse(body)];
+  }
+  assert.equal((await call("send","denied"))[0],0);
+  await redis(["SADD","friends:alice","bob"]);
+  await redis(["SADD","friends:bob","alice"]);
+  assert.equal((await call("send","stale",{version:1}))[0],0);
+  // An app worker can pass signature validation and then stall before Redis.
+  // Both send and history must reject stale/future signed requests without
+  // consuming a nonce, allocating a sequence or pruning expired rows.
+  await redis(["HSET","history","expired-fixture",JSON.stringify({...record,expiresAt:now-1})]);
+  for(const action of ["send","history"]){
+    for(const [label,signedAt] of [["past",Date.now()-120000],["future",Date.now()+120000]]){
+      const nonce=action+"-"+label;
+      assert.equal((await call(action,nonce,{now:signedAt}))[0],0);
+      assert.equal(await redis(["EXISTS","nonce:"+nonce]),"0");
+      assert.equal(await redis(["HEXISTS","history","expired-fixture"]),"1");
+      assert.equal(await redis(["EXISTS","sequence"]),"0");
+    }
+  }
+  for(const [label,invalid] of [
+    ["expired",{...record,createdAt:now-604800001,expiresAt:now-1}],
+    ["future-created",{...record,createdAt:now+120000,expiresAt:now+120000+604800000}],
+    ["bad-retention",{...record,expiresAt:record.expiresAt+1}],
+    ["bad-proof-time",{...record,proof:{timestamp:now-1}}],
+  ]){
+    assert.equal((await call("send",label,{record:invalid}))[0],0);
+    assert.equal(await redis(["EXISTS","nonce:"+label]),"0");
+    assert.equal(await redis(["HEXISTS","history","expired-fixture"]),"1");
+    assert.equal(await redis(["EXISTS","sequence"]),"0");
+  }
+  const sends=await Promise.all([call("send","one"),call("send","two")]);
+  assert.equal(sends.filter(result=>result[1].duplicate===false).length,1);
+  assert.equal(sends.filter(result=>result[1].duplicate===true).length,1);
+  assert.equal(await redis(["HLEN","history"]),"1");
+  assert.equal(await redis(["HEXISTS","history","expired-fixture"]),"0");
+  const committed=JSON.parse(await redis(["HGET","history","event:1"]));
+  assert.ok(committed.queuedAt>=now && committed.queuedAt<=Date.now()+1000);
+  assert.equal((await call("send","one"))[0],-1);
+  assert.equal((await call("send","conflict",{record:{...record,fingerprint:"changed"}}))[0],-2);
+  const page=(await call("history","bob-history",{actor:"bob"}))[1];
+  assert.equal(page.events[0].content.ciphertext,"encrypted-only");
+  assert.equal(page.nextAfter,1);
+  assert.deepEqual((await call("history","bob-after",{actor:"bob",after:1}))[1].events,{});
+  await redis(["HSET","registry:bob",other.deviceId,JSON.stringify(other)]);
+  assert.deepEqual((await call("history","new-device",{actor:"bob",device:other}))[1].events,{});
+  assert.equal((await call("send","new-roster",{key:"event:2"}))[0],-3);
+  const revised={...record,eventId:"second",fingerprint:"second",recipients:[...record.recipients,{deviceId:other.deviceId,ed25519:other.ed25519,curve25519:other.curve25519}]};
+  assert.equal((await call("send","new-complete",{key:"event:2",record:revised}))[0],1);
+  assert.equal((await call("history","new-device-second",{actor:"bob",device:other}))[1].events.length,1);
+  await redis(["HSET","registry:bob",b.deviceId,JSON.stringify({...b,revokedAt:now})]);
+  assert.equal((await call("history","revoked",{actor:"bob"}))[0],0);
+  assert.equal((await call("send","revoked-roster",{key:"event:3",record:revised}))[0],-3);
+  await redis(["SREM","friends:alice","bob"]);
+  assert.equal((await call("history","removed-friend",{actor:"bob",device:other}))[0],0);
+  await redis(["SADD","friends:alice","bob"]);
+  await redis(["SET","friendship:message","a".repeat(64)]);
+  assert.equal((await call("history","old-epoch-read",{actor:"bob",device:other}))[0],0);
+  assert.equal((await call("send","old-epoch-write",{record:revised}))[0],0);
+  assert.equal(await redis(["EXISTS","nonce:old-epoch-read","nonce:old-epoch-write"]),"0");
+  assert.equal(await redis(["HLEN","history"]),"2");
+  const fresh=await call("history","current-epoch",{actor:"bob",device:other,generation:"a".repeat(64)});
+  assert.equal(fresh[0],1);
+  assert.deepEqual(fresh[1].events,{});
+});
+
+
+test("E2EE consent requires both distinct participants and exact rosters, expires, and never activates the plaintext latch",{skip:!enabled},async()=>{
+  await redis(["FLUSHDB"]);
+  const script=lua("src/lib/e2ee/consent-store.ts","consentAtomic");
+  const a={deviceId:"alice-device",ed25519:"sign-a",curve25519:"curve-a",revokedAt:null};
+  const b={deviceId:"bob-device",ed25519:"sign-b",curve25519:"curve-b",revokedAt:null};
+  const now=Date.now(),ttl=86400000,offer="offer-1";
+  await redis(["SET","user:alice",JSON.stringify({id:"alice",auth:{sessionVersion:2}})]);
+  await redis(["SET","user:bob",JSON.stringify({id:"bob",auth:{sessionVersion:3}})]);
+  await redis(["HSET","registry:alice",a.deviceId,JSON.stringify(a)]);
+  await redis(["HSET","registry:bob",b.deviceId,JSON.stringify(b)]);
+  await redis(["SADD","friends:alice","bob"]);
+  await redis(["SADD","friends:bob","alice"]);
+  const pub=d=>({deviceId:d.deviceId,ed25519:d.ed25519,curve25519:d.curve25519});
+  let currentGeneration="";
+  async function call(action,nonce,actor="alice",id=offer,time=now,generation=currentGeneration){
+    const peer=actor==="alice"?"bob":"alice",own=actor==="alice"?a:b,other=actor==="alice"?b:a;
+    const keys=["user:"+actor,"user:"+peer,"registry:"+actor,"registry:"+peer,"friends:"+actor,"friends:"+peer,"nonce:"+nonce,"consent:fixture","policy:fixture","friendship:fixture","chat:a--b:messages","chat:b--a:messages","chat:a--b:outbox","chat:b--a:outbox","bundle:alice","bundle:bob","upload:watermark"];
+    const args=[actor,peer,actor==="alice"?"2":"3",own.deviceId,own.ed25519,own.curve25519,action,String(time),id,JSON.stringify([pub(own)]),JSON.stringify([pub(other)]),String(ttl),JSON.stringify([{accountId:"alice",deviceId:a.deviceId,matrixUser:"@alice:test"},{accountId:"bob",deviceId:b.deviceId,matrixUser:"@bob:test"}]),generation];
+    const [status,body]=(await evalLua(script,keys,args)).split("\n");return [Number(status),JSON.parse(body)];
+  }
+  assert.equal((await call("status","initial"))[1].state,"none");
+  assert.equal((await call("propose","p1"))[1].state,"offered");
+  assert.equal((await call("accept","self"))[0],-2);
+  assert.equal((await call("accept","wrong","bob","other-offer"))[0],-2);
+  assert.equal((await call("accept","accept","bob"))[1].state,"agreed");
+  assert.equal((await call("accept","accept","bob"))[0],-1);
+  const pending=(await call("status","agreed"))[1];
+  assert.equal(pending.activationAllowed,false);
+  assert.deepEqual(pending.readiness,{mutualConsent:true,publishedDeviceKeys:false,legacyHistoryEmpty:true,legacyOutboxEmpty:true,legacyUploadWindowClear:true});
+  const bundle=(user,d)=>JSON.stringify({device_keys:{user_id:user,device_id:d.deviceId,keys:{["ed25519:"+d.deviceId]:d.ed25519,["curve25519:"+d.deviceId]:d.curve25519}}});
+  await redis(["SET","bundle:alice",bundle("@alice:test",a)]);
+  await redis(["SET","bundle:bob",bundle("@bob:test",{...b,curve25519:"wrong"})]);
+  assert.equal((await call("status","wrong-bundle"))[1].readiness.publishedDeviceKeys,false);
+  await redis(["SET","bundle:bob",bundle("@bob:test",b)]);
+  const ready=(await call("status","published"))[1];
+  assert.deepEqual(ready.readiness,{mutualConsent:true,publishedDeviceKeys:true,legacyHistoryEmpty:true,legacyOutboxEmpty:true,legacyUploadWindowClear:true});
+  assert.equal(ready.activationAllowed,false);
+  await redis(["SET","upload:watermark",String(Date.now()+3600000)]);
+  assert.equal((await call("status","upload-window"))[1].readiness.legacyUploadWindowClear,false);
+  await redis(["SET","upload:watermark","bad"]);
+  assert.equal((await call("status","invalid-window"))[1].readiness.legacyUploadWindowClear,false);
+  await redis(["SET","upload:watermark","1"]);
+  assert.equal((await call("status","expired-window"))[1].readiness.legacyUploadWindowClear,true);
+  // Once any legacy upload token was issued, expiration of the watermark is
+  // insufficient to establish provider quiescence; durable evidence wins.
+  await redis(["SET","upload:watermark:issued","1"]);
+  const stillPending=(await call("status","issued-token"))[1];
+  assert.equal(stillPending.readiness.legacyUploadWindowClear,false);
+  assert.equal(stillPending.activationAllowed,false);
+  assert.equal(stillPending.encryptionActive,false);
+  assert.equal(await redis(["GET","upload:watermark:issued"]),"1");
+  // A future audited reconciliation is necessary to remove this marker.
+  // Neither status nor acceptance may remove or expire it.
+  assert.equal((await call("accept","issued-accept","bob"))[1].readiness.legacyUploadWindowClear,false);
+  assert.equal(await redis(["TTL","upload:watermark:issued"]),"-1");
+  await redis(["ZADD","chat:b--a:messages","1","legacy fixture"]);
+  await redis(["ZADD","chat:a--b:outbox","1","pending fixture"]);
+  const blocked=(await call("status","legacy-data","bob"))[1];
+  assert.equal(blocked.readiness.legacyHistoryEmpty,false);
+  assert.equal(blocked.readiness.legacyOutboxEmpty,false);
+  assert.equal(blocked.activationAllowed,false);
+  assert.equal(await redis(["ZCARD","chat:b--a:messages"]),"1");
+  assert.equal(await redis(["ZCARD","chat:a--b:outbox"]),"1");
+  assert.equal(await redis(["EXISTS","policy:fixture"]),"0");
+  currentGeneration="a".repeat(64);
+  await redis(["SET","friendship:fixture",currentGeneration]);
+  const oldConsent=await redis(["GET","consent:fixture"]);
+  for(const action of ["status","propose","accept","cancel"]){
+    const nonce="old-epoch-"+action;
+    assert.equal((await call(action,nonce,"bob",offer,now,""))[0],0);
+    assert.equal(await redis(["EXISTS","nonce:"+nonce]),"0");
+    assert.equal(await redis(["GET","consent:fixture"]),oldConsent);
+  }
+  const newStatus=(await call("status","new-friendship"))[1];
+  assert.equal(newStatus.state,"none");
+  assert.equal(newStatus.generation,currentGeneration);
+  assert.equal((await call("accept","old-offer","bob"))[0],-2);
+  assert.equal((await call("propose","renewed"))[1].state,"offered");
+  assert.equal((await call("cancel","withdraw","bob"))[1].state,"none");
+  assert.equal((await call("propose","p2"))[1].state,"offered");
+  // Pre-v2 approvals do not have a generation-bound signature and must be invalidated.
+  const oldVersion=JSON.parse(await redis(["GET","consent:fixture"]));
+  delete oldVersion.protocolVersion;
+  await redis(["SET","consent:fixture",JSON.stringify(oldVersion),"KEEPTTL"]);
+  assert.equal((await call("status","unbound-old-version"))[1].state,"none");
+  assert.equal((await call("propose","v2-proposal"))[1].state,"offered");
+  await redis(["HSET","registry:bob","new-device",JSON.stringify({deviceId:"new-device",ed25519:"new-sign",curve25519:"new-curve",revokedAt:null})]);
+  assert.equal((await call("status","roster-change"))[1].state,"none");
+  assert.equal((await call("propose","partial"))[0],-3);
+  await redis(["HDEL","registry:bob","new-device"]);
+  assert.equal((await call("propose","p3"))[1].state,"offered");
+  assert.equal((await call("status","future","alice",offer,Date.now()+120000))[0],0);
+  assert.equal((await call("status","stale","alice",offer,Date.now()-120000))[0],0);
+  assert.equal(await redis(["EXISTS","nonce:future"]),"0");
+  assert.equal(await redis(["EXISTS","nonce:stale"]),"0");
+  assert.equal((await call("status","still-valid"))[1].state,"offered");
+  const expired=JSON.parse(await redis(["GET","consent:fixture"]));
+  expired.expiresAt=Date.now()-120000;
+  await redis(["SET","consent:fixture",JSON.stringify(expired),"PX",String(ttl)]);
+  assert.equal((await call("status","expired"))[1].state,"none");
+  assert.equal(await redis(["EXISTS","consent:fixture"]),"0");
+  await redis(["SET","policy:fixture","reserved"]);
+  assert.equal((await call("propose","reserved"))[0],-4);
+  assert.equal((await call("status","reserved-status"))[1].plaintextBlocked,true);
+  assert.equal(await redis(["GET","policy:fixture"]),"reserved");
+  await redis(["SREM","friends:alice","bob"]);
+  assert.equal((await call("status","removed"))[0],0);
+});
+
+
+test("friend acceptance consumes a request and rotates the friendship generation exactly once",{skip:!enabled},async()=>{
+  await redis(["FLUSHDB"]);
+  const script=lua("src/app/api/friends/accept/route.ts","atomicAcceptFriendship");
+  const keys=["friends:alice","friends:bob","incoming:alice","generation","user:alice","user:bob"];
+  await redis(["SET","user:alice",JSON.stringify({id:"alice"})]);
+  await redis(["SET","user:bob",JSON.stringify({id:"bob"})]);
+  await redis(["SADD","incoming:alice","bob"]);
+  const attempts=await Promise.all([evalLua(script,keys,["alice","bob","first"]),evalLua(script,keys,["alice","bob","second"])]);
+  assert.deepEqual(attempts.sort(),["0","1"]);
+  const first=await redis(["GET","generation"]);
+  assert.ok(["first","second"].includes(first));
+  assert.equal(await redis(["SISMEMBER","friends:alice","bob"]),"1");
+  assert.equal(await redis(["SISMEMBER","friends:bob","alice"]),"1");
+  assert.equal(await redis(["SISMEMBER","incoming:alice","bob"]),"0");
+  await redis(["SREM","friends:alice","bob"]);
+  await redis(["SREM","friends:bob","alice"]);
+  await redis(["SADD","incoming:alice","bob"]);
+  assert.equal(await evalLua(script,keys,["alice","bob","third"]),"1");
+  assert.equal(await redis(["GET","generation"]),"third");
+  assert.equal(await redis(["TTL","generation"]),"-1");
+});
+
+
+test("SAS inbox is pair scoped, nonce protected, idempotent and invalidated by friendship generation",{skip:!enabled},async()=>{
+  await redis(["FLUSHDB"]);
+  const script=lua("src/lib/e2ee/sas-store.ts","sasAtomic");
+  const a={deviceId:"alice-device",ed25519:"a-ed",curve25519:"a-curve",revokedAt:null};
+  const b={deviceId:"bob-device",ed25519:"b-ed",curve25519:"b-curve",revokedAt:null};
+  await redis(["SET","user:alice",JSON.stringify({id:"alice",auth:{sessionVersion:2}})]);
+  await redis(["SET","user:bob",JSON.stringify({id:"bob",auth:{sessionVersion:3}})]);
+  await redis(["HSET","registry:alice",a.deviceId,JSON.stringify(a)]);
+  await redis(["HSET","registry:bob",b.deviceId,JSON.stringify(b)]);
+  await redis(["SADD","friends:alice","bob"]);
+  await redis(["SADD","friends:bob","alice"]);
+  const now=Date.now(),flow="flow1";
+  let currentGeneration="";
+  async function call(action,nonce,actor="alice",id="one",type="request",tx=flow,time=now,fingerprint="fingerprint-one",generation=currentGeneration){
+    const peer=actor==="alice"?"bob":"alice",own=actor==="alice"?a:b,other=actor==="alice"?b:a;
+    const keys=["user:"+actor,"user:"+peer,"registry:"+actor,"registry:"+peer,"friends:"+actor,"friends:"+peer,"nonce:"+nonce,"sas:fixture","generation","sas:used:"+tx];
+    const record={flowId:tx,eventId:id,senderAccountId:actor,senderDeviceId:own.deviceId,recipientAccountId:peer,recipientDeviceId:other.deviceId,generation,proof:{timestamp:time},fingerprint,event:{type:"m.key.verification."+type,content:{transaction_id:tx,from_device:own.deviceId,timestamp:now}}};
+    const [status,body]=(await evalLua(script,keys,[actor,peer,actor==="alice"?"2":"3",own.deviceId,own.ed25519,own.curve25519,other.deviceId,other.ed25519,other.curve25519,action,String(time),tx,id,JSON.stringify(record),"600000",generation])).split("\n");
+    return [Number(status),JSON.parse(body)];
+  }
+  assert.equal((await call("send","wrong-start","alice","one","start"))[0],-3);
+  assert.equal((await call("send","first"))[1].state,"pending");
+  assert.equal((await call("send","first"))[0],-1);
+  assert.equal((await call("send","retry"))[1].state,"pending");
+  assert.equal((await call("send","conflict","alice","one","request",flow,now,"other"))[0],-2);
+  assert.equal((await call("send","other-flow","alice","two","request","flow2"))[0],-2);
+  assert.equal((await call("pull","sender"))[1].active,true);
+  const incoming=(await call("pull","recipient","bob"))[1];
+  assert.equal(incoming.events.length,1);
+  assert.equal(incoming.events[0].senderAccountId,"alice");
+  assert.equal((await call("ack","wrong-recipient"))[0],-3);
+  assert.equal((await call("ack","right-recipient","bob"))[1].state,"acknowledged");
+  assert.equal((await call("send","ack-retry"))[1].state,"acknowledged");
+  assert.equal((await call("send","ready","bob","two","ready"))[1].state,"pending");
+  assert.equal((await call("pull","reverse"))[1].events[0].senderAccountId,"bob");
+  currentGeneration="a".repeat(64);
+  await redis(["SET","generation",currentGeneration]);
+  const priorFlow=await redis(["GET","sas:fixture"]);
+  for(const action of ["send","pull","ack"]){
+    const nonce="old-generation-"+action;
+    assert.equal((await call(action,nonce,"alice","one","request",flow,now,"fingerprint-one",""))[0],0);
+    assert.equal(await redis(["EXISTS","nonce:"+nonce]),"0");
+    assert.equal(await redis(["GET","sas:fixture"]),priorFlow);
+  }
+  for(const time of [Date.now()-120000,Date.now()+120000]){
+    const nonce="stale-clock-"+time;
+    assert.equal((await call("pull",nonce,"alice","one","request",flow,time))[0],0);
+    assert.equal(await redis(["EXISTS","nonce:"+nonce]),"0");
+    assert.equal(await redis(["GET","sas:fixture"]),priorFlow);
+  }
+  assert.equal((await call("pull","generation-changed"))[1].active,false);
+  assert.equal((await call("send","stale-ready","bob","three","ready"))[0],-3);
+  assert.equal((await call("send","recreate-invalidated","alice","one","request",flow))[0],-2);
+  assert.equal((await call("send","fresh","alice","new","request","flow2"))[1].state,"pending");
+  assert.equal((await call("send","early-done","bob","bad","done","flow2"))[0],-2);
+  const fetchedBeforeCancel=(await call("pull","before-cancel","bob","new","request","flow2"))[1];
+  assert.equal(fetchedBeforeCancel.events[0].eventId,"new");
+  assert.equal((await call("send","cancel","alice","cancel-id","cancel","flow2"))[1].state,"pending");
+  assert.equal((await call("ack","superseded-ack","bob","new","request","flow2"))[0],-2,"a fetched but cancelled packet must never acknowledge successfully");
+  assert.equal((await call("send","superseded-retry","alice","new","request","flow2"))[0],-2,"discarded payload must not be reported delivered");
+  assert.equal((await call("send","late-mac","bob","mac-id","mac","flow2"))[0],-2);
+  assert.equal((await call("send","blocked-new","alice","new3","request","flow3"))[0],-2);
+  const cancelled=(await call("pull","receive-cancel","bob","new","request","flow2"))[1];
+  assert.equal(cancelled.events.length,1);
+  assert.equal(cancelled.events[0].event.type,"m.key.verification.cancel");
+  assert.equal((await call("ack","cancel-ack","bob","cancel-id","cancel","flow2"))[1].state,"acknowledged");
+  assert.equal((await call("send","cancel-retry","alice","cancel-id","cancel","flow2"))[1].state,"acknowledged");
+  assert.equal((await call("pull","new-controller","alice","new","request",""))[1].active,false);
+  assert.equal((await call("pull","old-controller","alice","new","request","flow2"))[1].active,true);
+  assert.equal((await call("send","fresh-after-cancel","alice","new3","request","flow3"))[1].state,"pending");
+  assert.equal((await call("pull","old-flow","bob","new","request","flow2"))[0],-3);
+  assert.equal((await call("send","mac-a","alice","mac-a","mac","flow3"))[1].state,"pending");
+  assert.equal((await call("send","mac-b","bob","mac-b","mac","flow3"))[1].state,"pending");
+  assert.equal((await call("send","done-a","alice","done-a","done","flow3"))[1].state,"pending");
+  assert.equal((await call("send","duplicate-done-a","alice","done-a2","done","flow3"))[0],-2);
+  assert.equal((await call("send","done-b","bob","done-b","done","flow3"))[1].state,"pending");
+  assert.equal((await call("send","late-cancel","alice","late","cancel","flow3"))[0],-2);
+  for(const [actor,id] of [["bob","new3"],["bob","mac-a"],["alice","mac-b"],["bob","done-a"],["alice","done-b"]]){
+    assert.equal((await call("ack","drain-"+id,actor,id,"done","flow3"))[1].state,"acknowledged");
+  }
+  assert.equal((await call("send","reopen-old","alice","new","request","flow2"))[0],-2);
+  assert.equal((await call("send","after-complete","bob","new4","request","flow4"))[1].state,"pending");
+  const expiredFlow=JSON.parse(await redis(["GET","sas:fixture"]));
+  expiredFlow.expiresAt=Date.now()-1;
+  await redis(["SET","sas:fixture",JSON.stringify(expiredFlow),"KEEPTTL"]);
+  assert.equal((await call("pull","expired","bob","new","request","flow4"))[1].active,false);
+  assert.equal((await call("send","new-auth-flow","alice","new5","request","flow5"))[1].state,"pending");
+  await redis(["SET","user:bob",JSON.stringify({id:"bob",auth:{sessionVersion:4}})]);
+  assert.equal((await call("pull","old-auth-bob","bob","new","request","flow5"))[0],0);
+  assert.equal((await call("pull","peer-auth-changed","alice","new","request","flow5"))[1].active,false);
+  assert.equal((await call("send","old-auth-flow-replay","alice","new5","request","flow5"))[0],-2);
+  await redis(["SET","user:bob",JSON.stringify({id:"bob",auth:{sessionVersion:3}})]);
+  assert.equal((await call("send","real-expiry-flow","alice","new6","request","flow6"))[1].state,"pending");
+  const flowTtl=Number(await redis(["PTTL","sas:fixture"]));
+  const tombstoneTtl=Number(await redis(["PTTL","sas:used:flow6"]));
+  assert.ok(flowTtl>0&&flowTtl<=600000);
+  assert.ok(tombstoneTtl>flowTtl&&tombstoneTtl<=1200000);
+  // Accelerate actual Redis expiration without changing application code.
+  await redis(["PEXPIRE","sas:fixture","1"]);
+  for(let i=0;i<50&&Number(await redis(["EXISTS","sas:fixture"]))===1;i++)await new Promise(resolve=>setTimeout(resolve,10));
+  assert.equal(Number(await redis(["EXISTS","sas:fixture"])),0);
+  assert.equal((await call("pull","actual-expiry","bob","new","request","flow6"))[1].active,false);
+  assert.equal((await call("send","actual-expiry-replay","alice","new6","request","flow6"))[0],-2);
+  await redis(["SREM","friends:alice","bob"]);
+  assert.equal((await call("pull","removed"))[0],0);
+});
+
+
+test("Redis reserved group blocks alternate plaintext writers before any changes",{skip:!enabled},async()=>{
+  await redis(["FLUSHDB"]);
+  const feature=lua("src/app/api/group/[groupId]/features/route.ts","atomicFeatureUpdate");
+  const pin=lua("src/app/api/group/[groupId]/pin/route.ts","atomicPinUpdate");
+  const add=lua("src/lib/group-atomic-commit.ts","atomicGroupMemberAdd");
+  const group="group:g1",members="group:g1:members",messages="chat:group--g1:messages",policy="policy:g1",features="group:g1:features",expiry="chat:expiring";
+  const raw=JSON.stringify({id:"g1",memberIds:["owner"]});
+  const message=JSON.stringify({id:"m1",senderId:"owner",timestamp:100,text:"fixture"});
+  await redis(["SET",group,raw]);await redis(["SET",policy,"reserved"]);await redis(["ZADD",messages,"100",message]);
+  assert.equal(JSON.parse(await evalLua(feature,[features,messages,expiry,policy,group],["owner","announce","{}",message,raw,messages])).error,"PLAINTEXT_POLICY_BLOCKED");
+  assert.equal(JSON.parse(await evalLua(pin,[messages,policy,group],["m1","true","100","owner",raw])).error,"PLAINTEXT_POLICY_BLOCKED");
+  assert.equal(await evalLua(add,[group,members,messages,policy,group,"user:member:groups"],[raw,"addMembers",raw,"owner","g1",'["member"]',message,"false","","","",""]),"-1");
+  assert.equal(await redis(["GET",group]),raw);
+  assert.equal(await redis(["ZRANGE",messages,"0","-1"]),message);
+  assert.equal(await redis(["EXISTS",features]),"0");
+  assert.equal(await redis(["EXISTS",expiry]),"0");
+  assert.equal(await redis(["SISMEMBER",members,"member"]),"0");
+});
+
+
+test("Redis community mutation and creation reject a reserved linked group before changing indexes",{skip:!enabled},async()=>{
+  await redis(["FLUSHDB"]);
+  const mutate=lua("src/app/api/community/[communityId]/route.ts","atomicCommunityMutation");
+  const create=lua("src/app/api/community/route.ts","atomicCreateCommunity");
+  const groupCreate=lua("src/app/api/community/[communityId]/groups/route.ts","createCommunityGroup");
+  const c="community:c1",g="group:g1",policy="policy:g1";
+  const before=JSON.stringify({id:"c1",groupIds:["g1"],memberIds:["owner"]});
+  const group=JSON.stringify({id:"g1",communityId:"c1"});
+  await redis(["SET",c,before]);await redis(["SET",g,group]);await redis(["SET",policy,"reserved"]);
+  assert.equal(await evalLua(mutate,[c,g,policy],[before,"__DELETE__",JSON.stringify([{type:"casSet",keyIndex:2,expected:group,value:'{"id":"g1"}'}]),"1"]),"-1");
+  assert.equal(await redis(["GET",c]),before);assert.equal(await redis(["GET",g]),group);
+  assert.equal(await evalLua(create,["community:c2","communities",g,"user:owner:communities",policy],['{"id":"c2"}',JSON.stringify([group]),JSON.stringify([group]),'["owner"]']),"-1");
+  assert.equal(await redis(["EXISTS","community:c2"]),"0");
+  assert.equal(await evalLua(groupCreate,[c,"group:g2","groups","group:g2:members","user:owner:groups","user:owner:communities","retired:g2","history:g2","outbox:g2","archive:g2","features:g2",policy,"policy:g2"],[before,before,'{"id":"g2"}','["owner"]',"g2","c1","2"]),"-1");
+  assert.equal(await redis(["EXISTS","group:g2"]),"0");
+  assert.equal(await redis(["GET",c]),before);
+  assert.equal(await redis(["SCARD","communities"]),"0");
+});
+
+test("Redis standalone creation rejects retired identities and corrupt indexes before writing",{skip:!enabled},async()=>{
+  await redis(["FLUSHDB"]);
+  const script=lua("src/app/api/group/create/route.ts","atomicCreateGroup");
+  const keys=["group:g1","group:g1:members","groups","policy:g1","retired:g1","history:g1","outbox:g1","archive:g1","features:g1","user:owner:groups","user:member:groups"];
+  const raw=JSON.stringify({id:"g1",membershipGeneration:1,memberIds:["owner","member"]});
+  const args=[raw,'["owner","member"]',"g1"];
+  await redis(["SET",keys[4],"retired-v1"]);
+  assert.equal(await evalLua(script,keys,args),"0");
+  assert.equal(await redis(["EXISTS",keys[0]]),"0");
+  await redis(["DEL",keys[4]]);
+  await redis(["SET",keys[10],"wrong-type"]);
+  assert.equal(await evalLua(script,keys,args),"0");
+  assert.equal(await redis(["EXISTS",keys[0]]),"0");
+  assert.equal(await redis(["SCARD",keys[2]]),"0");
+  await redis(["DEL",keys[10]]);
+  assert.equal(await evalLua(script,keys,args),"1");
+  assert.equal(await redis(["GET",keys[0]]),raw);
+  assert.equal(await redis(["SCARD",keys[1]]),"2");
+  assert.equal(await evalLua(script,keys,args),"0");
+});
+
+
+test("Redis legacy upload watermark is monotonic and serialized with policy and reciprocal access",{skip:!enabled},async()=>{
+  await redis(["FLUSHDB"]);
+  const script=lua("src/app/api/upload/route.ts","atomicReserveLegacyUpload");
+  const keys=["policy","watermark","friends:a","friends:b","generation","user:a","user:b"];
+  const args=["a","direct","b","g1",""];
+  const call=async()=>Number(await evalLua(script,keys,args));
+  await redis(["SET","user:a",'{"id":"a"}']);await redis(["SET","user:b",'{"id":"b"}']);
+  await redis(["SET","generation","g1"]);await redis(["SADD","friends:a","b"]);
+  assert.equal(await call(),-3);
+  await redis(["SADD","friends:b","a"]);await redis(["SET","policy","reserved"]);
+  assert.equal(await call(),-1);assert.equal(await redis(["EXISTS","watermark"]),"0");
+  await redis(["DEL","policy"]);
+  const until=await call();assert.ok(until>Date.now());assert.equal(Number(await redis(["GET","watermark"])),until);
+  assert.equal(await redis(["TTL","watermark"]),"-1");
+  assert.equal(await redis(["GET","watermark:issued"]),"1");
+  assert.equal(await redis(["TTL","watermark:issued"]),"-1");
+  await redis(["SET","watermark","1"]);
+  assert.equal(await redis(["GET","watermark:issued"]),"1");
+  const future=Date.now()+7200000;await redis(["SET","watermark",String(future)]);
+  assert.ok(await call()>Date.now());assert.equal(Number(await redis(["GET","watermark"])),future);
+  await redis(["SET","generation","g2"]);assert.equal(await call(),-3);
+  assert.equal(Number(await redis(["GET","watermark"])),future);
 });

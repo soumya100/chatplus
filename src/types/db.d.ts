@@ -79,6 +79,7 @@ interface Group {
     lastMessage?: string,
     settings?: GroupSettings
     communityId?: string
+    membershipGeneration?: number
 }
 
 interface Chat {

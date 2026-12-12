@@ -1,0 +1,120 @@
+"use client"
+
+import {useCallback,useEffect,useRef,useState} from "react"
+import {useSession} from "next-auth/react"
+import {pusherClient} from "@/lib/pusher"
+import {e2eeWakeupChannel,e2eeWakeupSchema,E2EE_WAKEUP_EVENT} from "@/lib/e2ee/wakeup-contract"
+import {sasSessionIdentity} from "@/lib/e2ee/sas-contract"
+import Link from "next/link"
+import {readExperimentalMessages,sendExperimentalMessage,type TestMessageView} from "@/lib/e2ee/browser-enrollment"
+
+type Props={accountId:string;peerId:string;peerName:string}
+export default function ExperimentalConversation(props:Props){
+  const {data:session,status}=useSession()
+  const user=session?.user
+  const identity=status==="authenticated"&&user?.id===props.accountId?sasSessionIdentity(user.id,user.authVersion,user.authenticatedAt,user.mfaPending??false):null
+  if(!identity)return <p role="status" className="p-4 text-sm">Encrypted test session unavailable.</p>
+  return <ActiveExperimentalConversation key={JSON.stringify([identity,props.peerId])} {...props}/>
+}
+function ActiveExperimentalConversation({accountId,peerId,peerName}:Props){
+  const [messages,setMessages]=useState<TestMessageView[]>([])
+  const [draft,setDraft]=useState("")
+  const [busy,setBusy]=useState(false)
+  const [notice,setNotice]=useState("")
+  const [error,setError]=useState("")
+  const lifecycle=useRef<AbortController|null>(null)
+  const inFlight=useRef(false)
+  const lastRead=useRef(0)
+  const refresh=useCallback(async(manual=false)=>{
+    const owner=lifecycle.current
+    if(!owner||owner.signal.aborted||inFlight.current||(!manual&&document.visibilityState!=="visible"))return
+    if(!manual&&Date.now()-lastRead.current<5000)return
+    lastRead.current=Date.now()
+    inFlight.current=true
+    setBusy(true)
+    try{
+      const next=await readExperimentalMessages(accountId,peerId,AbortSignal.any([owner.signal,AbortSignal.timeout(15000)]))
+      if(lifecycle.current===owner&&!owner.signal.aborted){setMessages(next);setError("")}
+    }catch{
+      if(lifecycle.current===owner&&!owner.signal.aborted){
+        setMessages([])
+        setError("Encrypted test history unavailable. Retry after checking your device and session.")
+      }
+    }finally{inFlight.current=false;if(lifecycle.current===owner&&!owner.signal.aborted)setBusy(false)}
+  },[accountId,peerId])
+  useEffect(()=>{
+    const owner=new AbortController()
+    lifecycle.current=owner
+    let channel:ReturnType<typeof pusherClient.subscribe>|undefined
+    let name:string|undefined
+    let pending:number|undefined
+    const schedule=()=>{
+      if(owner.signal.aborted||pending!==undefined)return
+      pending=window.setTimeout(()=>{pending=undefined;void refresh()},Math.max(0,5000-(Date.now()-lastRead.current)))
+    }
+    const wake=(raw:unknown)=>{if(e2eeWakeupSchema.safeParse(raw).success)schedule()}
+    try{
+      name=e2eeWakeupChannel(accountId)
+      channel=pusherClient.subscribe(name)
+      channel.bind(E2EE_WAKEUP_EVENT,wake)
+      channel.bind("pusher:subscription_succeeded",schedule)
+    }catch{ /* Foreground polling remains available. */ }
+    const poll=window.setInterval(schedule,30000)
+    window.addEventListener("online",schedule)
+    window.addEventListener("focus",schedule)
+    document.addEventListener("visibilitychange",schedule)
+    schedule()
+    return ()=>{
+      owner.abort()
+      if(lifecycle.current===owner)lifecycle.current=null
+      window.clearInterval(poll)
+      if(pending!==undefined)window.clearTimeout(pending)
+      window.removeEventListener("online",schedule)
+      window.removeEventListener("focus",schedule)
+      document.removeEventListener("visibilitychange",schedule)
+      try{channel?.unbind(E2EE_WAKEUP_EVENT,wake);channel?.unbind("pusher:subscription_succeeded",schedule);if(channel&&name)pusherClient.unsubscribe(name)}catch{}
+    }
+  },[accountId,refresh])
+  async function act(action:"send"|"retry"|"history"){
+    if(action==="history"){await refresh(true);return}
+    const owner=lifecycle.current
+    if(!owner||owner.signal.aborted||inFlight.current||action==="send"&&!draft.trim())return
+    inFlight.current=true
+    setBusy(true)
+    setNotice("")
+    setError("")
+    try{
+      const result=await sendExperimentalMessage(accountId,peerId,action==="send"?draft:undefined)
+      if(lifecycle.current===owner&&!owner.signal.aborted){
+        setNotice(result)
+        if(action==="send")setDraft("")
+      }
+    }catch{if(lifecycle.current===owner&&!owner.signal.aborted)setError("Encrypted test operation failed. Check device comparison, test room-key exchange and pending retry in Security settings. No plaintext fallback.")}
+    finally{inFlight.current=false;if(lifecycle.current===owner&&!owner.signal.aborted)setBusy(false)}
+    if(lifecycle.current===owner&&!owner.signal.aborted)await refresh(true)
+  }
+  return <section aria-label="Experimental encrypted conversation" className="flex min-h-0 flex-1 flex-col overflow-hidden bg-slate-50 dark:bg-zinc-950">
+    <header className="shrink-0 space-y-1 border-b border-indigo-200 px-4 py-3 dark:border-indigo-900">
+      <p className="text-sm font-semibold">Encrypted test conversation with {peerName}</p>
+      <p className="text-xs text-gray-600 dark:text-gray-300">Synthetic test text only. This isolated history is not the normal conversation. Compare devices and exchange a test room key in <Link href="/dashboard/security" className="font-semibold text-indigo-600 underline dark:text-indigo-300">Security settings</Link> first. Real chat encryption is inactive. Open test history refreshes on content-free realtime hints and every 30 seconds while visible.</p>
+    </header>
+    <div aria-label="Encrypted test history" className="min-h-0 flex-1 space-y-3 overflow-auto px-4 py-4">
+      {!messages.length&&<p className="text-center text-xs text-gray-500">Retrieve test history to decrypt locally.</p>}
+      {messages.map(item=><article key={item.id} className={item.outgoing?"ml-auto w-fit max-w-[85%] rounded-2xl bg-indigo-600 px-4 py-3 text-white":"mr-auto w-fit max-w-[85%] rounded-2xl border bg-white px-4 py-3 dark:border-zinc-800 dark:bg-zinc-900"}>
+        <p className="text-xs font-medium">{item.outgoing?"You":"Peer"} · {item.status==="decrypted"?"Locally decrypted":"Unavailable"}</p>
+        <p className="mt-1 whitespace-pre-wrap break-words text-sm">{item.body??"Encrypted message unavailable: missing key or unverified sender."}</p>
+      </article>)}
+    </div>
+    <form aria-busy={busy} className="shrink-0 space-y-2 border-t bg-white px-4 py-3 dark:border-zinc-800 dark:bg-zinc-900" onSubmit={event=>{event.preventDefault();void act("send")}}>
+      {error&&<p role="alert" className="text-xs text-rose-600 dark:text-rose-300">{error}</p>}
+      {notice&&<p role="status" className="text-xs text-gray-600 dark:text-gray-300">{notice}</p>}
+      <label htmlFor="main-chat-test-message" className="block text-xs font-semibold">Synthetic test message</label>
+      <textarea id="main-chat-test-message" autoComplete="off" required maxLength={500} rows={2} value={draft} disabled={busy} onChange={e=>setDraft(e.target.value)} className="w-full rounded-xl border border-gray-300 bg-transparent p-3 text-sm dark:border-zinc-700"/>
+      <div className="flex flex-wrap gap-2">
+        <button type="submit" disabled={busy||!draft.trim()} className="min-h-[44px] rounded-xl bg-indigo-600 px-4 text-sm font-semibold text-white disabled:opacity-50">Encrypt and send test message</button>
+        <button type="button" disabled={busy} onClick={()=>void act("retry")} className="min-h-[44px] rounded-xl border px-3 text-xs font-semibold disabled:opacity-50">Retry encrypted message</button>
+        <button type="button" disabled={busy} onClick={()=>void act("history")} className="min-h-[44px] rounded-xl border px-3 text-xs font-semibold disabled:opacity-50">Retrieve and decrypt history</button>
+      </div>
+    </form>
+  </section>
+}

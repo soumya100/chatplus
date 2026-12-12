@@ -2,6 +2,7 @@
 
 import { Avatar, Button } from '@/common'
 import { chatHrefConstructor } from '@/lib/utils'
+import { fetchChatEncryptionStatus, requireLegacyMode } from '@/lib/e2ee/chat-status-contract'
 import axios from 'axios'
 import {
   Check,
@@ -139,10 +140,14 @@ export const ForwardMessageModal: FC<ForwardMessageModalProps> = ({
     setForwardingMap((prev) => ({ ...prev, [target.chatId]: 'loading' }))
 
     try {
+      if (!currentChatId) throw new Error('Source conversation security status unavailable.')
+      if (!currentChatId.startsWith('group--')) requireLegacyMode(await fetchChatEncryptionStatus(currentChatId))
+      if (!target.isGroup) requireLegacyMode(await fetchChatEncryptionStatus(target.chatId))
       await axios.post('/api/message/send', {
         chatId: target.chatId,
         text: message.text || '',
         mediaUrl: message.mediaUrl,
+        ...(message.mediaUrl ? { forwardedFrom: { chatId: currentChatId, messageId: message.id } } : {}),
         mediaType: message.mediaType,
         fileName: message.fileName,
         fileSize: message.fileSize,

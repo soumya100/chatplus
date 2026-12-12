@@ -1,3 +1,5 @@
+import {communityLegacyBlocked,communityLegacyPolicyKeys} from "@/lib/community-legacy-policy"
+import {PLAINTEXT_POLICY_ERROR} from "@/lib/e2ee/conversation-policy"
 import { authOptions } from "@/lib/auth"
 import { db } from "@/lib/db"
 import { getServerSession } from "next-auth"
@@ -7,8 +9,8 @@ export const dynamic = "force-dynamic"
 
 const schema = z.discriminatedUnion("action", [
   z.object({ action: z.literal("update"), name: z.string().trim().min(2).max(60).optional(), description: z.string().max(500).optional() }),
-  z.object({ action: z.literal("addGroup"), groupId: z.string().min(1) }),
-  z.object({ action: z.literal("removeGroup"), groupId: z.string().min(1) }),
+  z.object({ action: z.literal("addGroup"), groupId: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/) }),
+  z.object({ action: z.literal("removeGroup"), groupId: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/) }),
   z.object({ action: z.literal("inviteMember"), memberId: z.string().min(1) }),
   z.object({ action: z.literal("addMember"), memberId: z.string().trim().min(1).max(128) }),
   z.object({ action: z.literal("acceptInvite") }),
@@ -23,6 +25,12 @@ const schema = z.discriminatedUnion("action", [
 const atomicCommunityMutation = `
 local current = redis.call("GET", KEYS[1])
 if current ~= ARGV[1] then return 0 end
+-- community-mutation-policy-v1
+local policyCount=tonumber(ARGV[4])
+if not policyCount or policyCount<0 or policyCount>#KEYS-1 then return -1 end
+for i=#KEYS-policyCount+1,#KEYS do
+  if redis.call("EXISTS",KEYS[i])==1 then return -1 end
+end
 local operations = cjson.decode(ARGV[3])
 for _, op in ipairs(operations) do
   if op.type == "casSet" and redis.call("GET", KEYS[op.keyIndex]) ~= op.expected then return 0 end
@@ -63,8 +71,9 @@ export async function POST(req: Request, { params }: { params: Promise<{ communi
     const session = await getServerSession(authOptions)
     const userId = session?.user?.id
     const isSuperAdmin = Boolean(session?.user?.isSuperAdmin)
-    if (!userId) return Response.json({ message: "Unauthorized" }, { status: 401 })
-    const parsed = schema.safeParse(await req.json())
+    if (!userId || session?.user?.mfaPending) return Response.json({ message: "Unauthorized" }, { status: 401 })
+    if(!/^[A-Za-z0-9_-]{1,128}$/.test(communityId))return Response.json({message:"Invalid community ID"},{status:400})
+    const parsed = schema.safeParse(await req.json().catch(()=>null))
     if (!parsed.success) return Response.json({ message: "Invalid community action" }, { status: 400 })
 
     const action = parsed.data.action
@@ -97,9 +106,17 @@ export async function POST(req: Request, { params }: { params: Promise<{ communi
         return Response.json({ message: "Only community admins can manage it" }, { status: 403 })
       }
 
+      const currentPolicies=communityLegacyPolicyKeys(community.groupIds)
+      if(!currentPolicies||await communityLegacyBlocked(community.groupIds))return Response.json({message:PLAINTEXT_POLICY_ERROR},{status:409})
+      const policyKeys=new Set(currentPolicies)
       const next = { ...community, memberIds: [...(community.memberIds || [])], groupIds: [...(community.groupIds || [])], adminIds: [...(community.adminIds || [])] }
       const ops: any[] = []
       let deleteCommunity = false
+      if(parsed.data.action==="addGroup"||parsed.data.action==="removeGroup"){
+        const target=[parsed.data.groupId]
+        if(await communityLegacyBlocked(target))return Response.json({message:PLAINTEXT_POLICY_ERROR},{status:409})
+        for(const key of communityLegacyPolicyKeys(target)!)policyKeys.add(key)
+      }
 
       if (parsed.data.action === "update") {
         if (parsed.data.name !== undefined) next.name = parsed.data.name
@@ -117,8 +134,12 @@ export async function POST(req: Request, { params }: { params: Promise<{ communi
         if (group.communityId && group.communityId !== communityId) {
           const previousKey = `community:${group.communityId}`
           const previousRaw = await db.get(previousKey)
+          if (!previousRaw) return Response.json({message:"Previous community changed. Refresh and retry."},{status:409})
           if (previousRaw) {
             const previous = decode<any>(previousRaw)
+            const previousPolicies=communityLegacyPolicyKeys(previous.groupIds)
+            if(!previousPolicies||await communityLegacyBlocked(previous.groupIds))return Response.json({message:PLAINTEXT_POLICY_ERROR},{status:409})
+            for(const key of previousPolicies)policyKeys.add(key)
             previous.groupIds = (previous.groupIds || []).filter((id: string) => id !== groupId)
             previous.updatedAt = Date.now()
             ops.push({ type: "casSet", key: previousKey, expected: typeof previousRaw === "string" ? previousRaw : JSON.stringify(previousRaw), value: JSON.stringify(previous) })
@@ -247,13 +268,16 @@ export async function POST(req: Request, { params }: { params: Promise<{ communi
         }
         return { ...operation, keyIndex: index + 1 }
       })
+      redisKeys.push(...policyKeys)
       const result = await db.eval(atomicCommunityMutation, redisKeys, [
         expectedRaw,
         deleteCommunity ? "__DELETE__" : JSON.stringify(next),
-        JSON.stringify(indexedOps)
+        JSON.stringify(indexedOps),String(policyKeys.size)
       ])
+      if(Number(result)===-1)return Response.json({message:PLAINTEXT_POLICY_ERROR},{status:409})
       if (Number(result) === 1) {
-        return Response.json({ success: true, declined: action === "declineInvite", deleted: deleteCommunity, community: deleteCommunity ? undefined : next })
+        if((await Promise.all(Array.from(policyKeys,key=>db.exists(key)))).some(Boolean))return Response.json({message:PLAINTEXT_POLICY_ERROR},{status:409})
+        return Response.json({ success: true, declined: action === "declineInvite", deleted: deleteCommunity, community: deleteCommunity ? undefined : action==="declineInvite"||action==="leave" ? {...next,announcements:[]} : next })
       }
     }
 

@@ -1,3 +1,4 @@
+import { conversationPolicyKey, PLAINTEXT_POLICY_ERROR } from "@/lib/e2ee/conversation-policy"
 import { authOptions } from "@/lib/auth"
 import { db } from "@/lib/db"
 import { messageValidator } from "@/lib/validations/message"
@@ -24,6 +25,8 @@ const schema = z.discriminatedUnion("action", [
 // This prevents concurrent requests from overwriting each other's votes,
 // RSVPs, polls, events, or announcements.
 const atomicFeatureUpdate = `
+if redis.call("EXISTS", KEYS[4])==1 then return cjson.encode({error="PLAINTEXT_POLICY_BLOCKED"}) end
+if redis.call("GET",KEYS[5])~=ARGV[5] then return cjson.encode({error="GROUP_CHANGED"}) end
 local raw = redis.call("GET", KEYS[1])
 local features = raw and cjson.decode(raw) or cjson.decode('{"polls":[],"events":[],"announcements":[]}')
 features.polls = features.polls or cjson.decode("[]")
@@ -121,7 +124,7 @@ if ARGV[4] and ARGV[4] ~= "" then
   local message = cjson.decode(ARGV[4])
   redis.call("ZADD", KEYS[2], message.timestamp, ARGV[4])
   if message.expiresAt then
-    redis.call("ZADD", KEYS[3], message.expiresAt, cjson.encode({chatKey = KEYS[2], messageId = message.id, raw = ARGV[4]}))
+    redis.call("ZADD", KEYS[3], message.expiresAt, cjson.encode({chatKey = ARGV[6], messageId = message.id, raw = ARGV[4]}))
   end
 end
 
@@ -137,7 +140,7 @@ export async function POST(req: Request, { params }: { params: Promise<{ groupId
     const session = await getServerSession(authOptions)
     const userId = session?.user?.id
     const isSuperAdmin = Boolean(session?.user?.isSuperAdmin)
-    if (!userId) return Response.json({ message: "Unauthorized" }, { status: 401 })
+    if (!userId || session?.user?.mfaPending) return Response.json({ message: "Unauthorized" }, { status: 401 })
 
     let body: unknown
     try {
@@ -148,11 +151,14 @@ export async function POST(req: Request, { params }: { params: Promise<{ groupId
     const parsed = schema.safeParse(body)
     if (!parsed.success) return Response.json({ message: parsed.error.issues[0]?.message || "Invalid request" }, { status: 400 })
 
+    if(!/^[A-Za-z0-9_-]{1,128}$/.test(groupId))return Response.json({message:"Invalid group ID"},{status:400})
+    const policyKey=conversationPolicyKey(`group--${groupId}`)
     const rawGroup = await db.get(`group:${groupId}`)
     if (!rawGroup) return Response.json({ message: "Group not found" }, { status: 404 })
     const group = (typeof rawGroup === "string" ? JSON.parse(rawGroup) : rawGroup) as Group
     if (!(group.memberIds || []).includes(userId) && !isSuperAdmin) return Response.json({ message: "Not a group member" }, { status: 403 })
 
+    if(await db.exists(policyKey))return Response.json({message:PLAINTEXT_POLICY_ERROR},{status:409})
     const action = parsed.data.action
     const isAdmin = resolveAdminIds(group).includes(userId) || isSuperAdmin
     const adminOnly = (action === "createPoll" && group.settings?.onlyAdminsCanCreatePolls) ||
@@ -198,13 +204,16 @@ export async function POST(req: Request, { params }: { params: Promise<{ groupId
 
     const key = `group:${groupId}:features`
     const messageKey = `chat:group--${groupId}:messages`
-    const rawResult = await db.eval(atomicFeatureUpdate, [key, messageKey, "chat:expiring"], [userId, action, JSON.stringify(payload), inboxMessage ? JSON.stringify(inboxMessage) : ""])
+    const rawResult = await db.eval(atomicFeatureUpdate, [key, messageKey, "chat:expiring",policyKey,`group:${groupId}`], [userId, action, JSON.stringify(payload), inboxMessage ? JSON.stringify(inboxMessage) : "",typeof rawGroup==="string"?rawGroup:JSON.stringify(rawGroup),messageKey])
     const updated = typeof rawResult === "string" ? JSON.parse(rawResult) : rawResult as any
     if (updated?.error) {
+      if(updated.error==="PLAINTEXT_POLICY_BLOCKED")return Response.json({message:PLAINTEXT_POLICY_ERROR},{status:409})
+      if(updated.error==="GROUP_CHANGED")return Response.json({message:"Group changed. Refresh and retry."},{status:409})
       const status = updated.error === "Poll is unavailable" || updated.error === "Event not found" ? 404 : 400
       return Response.json({ message: updated.error }, { status })
     }
 
+    if(await db.exists(policyKey)||!(await db.exists(`group:${groupId}`)))return Response.json({message:PLAINTEXT_POLICY_ERROR},{status:409})
     const channel = toPusherKey(`private-chat:group--${groupId}`)
     const realtimeTasks: Promise<unknown>[] = [
       pusherServer.trigger(channel, "group_feature_updated", { action, result: updated.result })
@@ -214,9 +223,10 @@ export async function POST(req: Request, { params }: { params: Promise<{ groupId
       const recipients = (group.memberIds || []).filter(memberId => memberId !== userId)
       for (const memberId of recipients) {
         realtimeTasks.push((async () => {
+          if(await db.exists(policyKey)||!(await db.exists(`group:${groupId}`)))return
           await db.hincrby(`user:${memberId}:unread`, `group--${groupId}`, 1)
           const preferences = groupPreferencesOrDefault(await db.get(groupPreferencesKey(memberId, groupId)))
-          if (preferences.notifications !== "muted") {
+          if (preferences.notifications !== "muted" && !(await db.exists(policyKey))) {
             await pusherServer.trigger(toPusherKey(`private-user:${memberId}:chats`), "new_message", {
               ...inboxMessage,
               senderName: `${session.user.name || "Group member"} (${group.name || "Group"})`
@@ -239,11 +249,14 @@ export async function GET(_req: Request, { params }: { params: Promise<{ groupId
     const session = await getServerSession(authOptions)
     const userId = session?.user?.id
     const isSuperAdmin = Boolean(session?.user?.isSuperAdmin)
-    if (!userId) return Response.json({ message: "Unauthorized" }, { status: 401 })
+    if (!userId || session?.user?.mfaPending) return Response.json({ message: "Unauthorized" }, { status: 401 })
+    if(!/^[A-Za-z0-9_-]{1,128}$/.test(groupId))return Response.json({message:"Invalid group ID"},{status:400})
+    const policyKey=conversationPolicyKey(`group--${groupId}`)
     const rawGroup = await db.get(`group:${groupId}`)
     if (!rawGroup) return Response.json({ message: "Group not found" }, { status: 404 })
     const group = (typeof rawGroup === "string" ? JSON.parse(rawGroup) : rawGroup) as Group
     if (!(group.memberIds || []).includes(userId) && !isSuperAdmin) return Response.json({ message: "Not a group member" }, { status: 403 })
+    if(await db.exists(policyKey))return Response.json({message:PLAINTEXT_POLICY_ERROR},{status:409})
     const raw = await db.get(`group:${groupId}:features`)
     const features = (typeof raw === "string" ? JSON.parse(raw) : raw) || { polls: [], events: [], announcements: [] }
     features.polls = (features.polls || []).map((poll: any) => ({
@@ -255,6 +268,7 @@ export async function GET(_req: Request, { params }: { params: Promise<{ groupId
       myOptionIds: (event.timeOptions || []).filter((option: any) => (option.votes || []).includes(userId)).map((option: any) => option.id),
       myResponse: ["going", "maybe", "not-going"].find(status => (event.responses?.[status] || []).includes(userId)) || null
     }))
+    if(await db.exists(policyKey))return Response.json({message:PLAINTEXT_POLICY_ERROR},{status:409})
     return Response.json({ features })
   } catch (error) {
     console.error("Group feature read failed:", error)

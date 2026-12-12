@@ -7,6 +7,7 @@ import Link from 'next/link'
 import { FC, FormEvent, useState } from 'react'
 import toast, { type Toast } from 'react-hot-toast'
 import axios from 'axios'
+import { fetchChatEncryptionStatus, requireLegacyMode } from '@/lib/e2ee/chat-status-contract'
 
 interface UnSeenChatToastProps {
   t: Toast
@@ -40,6 +41,7 @@ const UnSeenChatToast: FC<UnSeenChatToastProps> = ({
 
     setIsSending(true)
     try {
+      if (!resolvedChatId.startsWith('group--')) requireLegacyMode(await fetchChatEncryptionStatus(resolvedChatId, AbortSignal.timeout(5000)))
       await axios.post('/api/message/send', {
         text: trimmed,
         chatId: resolvedChatId,
@@ -47,9 +49,8 @@ const UnSeenChatToast: FC<UnSeenChatToastProps> = ({
       toast.dismiss(t.id)
       toast.success(`Reply sent to ${senderName}!`, { duration: 2500 })
       setReplyText('')
-    } catch (err: any) {
-      console.error('Failed to send reply from notification:', err)
-      toast.error('Failed to send reply. Please try again.')
+    } catch {
+      toast.error('Reply unavailable. Open the conversation and check its security status.')
     } finally {
       setIsSending(false)
     }

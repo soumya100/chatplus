@@ -654,3 +654,389 @@ test("message read: realtime provider failure does not undo the durable read", a
   assert.equal(result.status, 200);
   assert.deepEqual(h.getHash("user:owner:unread"), {});
 });
+
+
+test("durable direct encryption latch blocks sends, retries, reversed chat aliases and edits without broadcast",async()=>{
+  h.reset();
+  seedDirectFriendship();
+  const {conversationPolicyKey}=h.loadRoute("src/lib/e2ee/conversation-policy.ts");
+  const payload={chatId:DIRECT,text:"legacy before reservation",requestId:"policy-retry-0001"};
+  const original=await status(await send.POST(h.request(payload)));
+  assert.equal(original.status,200);
+  const policy=conversationPolicyKey(DIRECT);
+  assert.equal(policy,conversationPolicyKey("member--owner"));
+  h.seedKv(policy,{version:1,mode:"ciphertext-required"});
+  const before=h.pusherEvents.length;
+  assert.equal((await status(await send.POST(h.request(payload)))).status,409);
+  assert.equal((await status(await send.POST(h.request({chatId:"member--owner",text:"downgrade attempt"})))).status,409);
+  assert.equal((await status(await send.POST(h.request({chatId:DIRECT,text:"",mediaUrl:"https://x.public.blob.vercel-storage.com/test.png",mediaType:"image"})))).status,409);
+  assert.equal((await status(await edit.POST(h.request({chatId:DIRECT,messageId:original.data.id,newText:"downgrade edit"})))).status,409);
+  assert.equal(h.getDirectMessages().length,1);
+  assert.equal(h.getDirectMessages()[0].text,payload.text);
+  assert.equal(h.pusherEvents.length,before);
+});
+
+
+test("conversation status remains reserved independently of feature flags and chat ID ordering",async()=>{
+  const route=h.loadRoute("src/app/api/e2ee/conversation-status/route.ts");
+  const {conversationPolicyKey}=h.loadRoute("src/lib/e2ee/conversation-policy.ts");
+  h.reset();
+  seedDirectFriendship();
+  const get=chatId=>route.GET(new Request("https://fixture.example/api/e2ee/conversation-status?chatId="+encodeURIComponent(chatId)));
+  const legacy=await status(await get(DIRECT));
+  assert.equal(legacy.status,200);
+  assert.equal(legacy.data.mode,"legacy");
+  assert.equal(legacy.data.encryptionActive,false);
+  h.seedKv(conversationPolicyKey(DIRECT),{version:1,mode:"reserved"});
+  const reserved=await status(await get("member--owner"));
+  assert.equal(reserved.status,200);
+  assert.equal(reserved.data.mode,"reserved");
+  assert.equal(reserved.data.experimentAvailable,false);
+  assert.equal(reserved.data.encryptionActive,false);
+  h.setSession("other");
+  assert.equal((await status(await get(DIRECT))).status,403);
+  h.setSession("owner","Owner",{mfaPending:true});
+  assert.equal((await status(await get(DIRECT))).status,401);
+});
+
+
+test("reserved legacy history and search reject even a stale client and never replay the outbox",async()=>{
+  h.reset();
+  seedDirectFriendship();
+  const {conversationPolicyKey}=h.loadRoute("src/lib/e2ee/conversation-policy.ts");
+  h.setPusherFailure(true);
+  assert.equal((await status(await send.POST(h.request({chatId:DIRECT,text:"legacy fixture"})))).status,200);
+  h.setPusherFailure(false);
+  h.seedKv(conversationPolicyKey(DIRECT),"reserved");
+  for(const id of [DIRECT,"member--owner"]){
+    assert.equal((await status(await history.GET(h.request(undefined,"GET","http://localhost/api/message/history?chatId="+id)))).status,409);
+    assert.equal((await status(await search.GET(h.request(undefined,"GET","http://localhost/api/message/search?chatId="+id+"&query=fixture")))).status,409);
+  }
+  assert.equal(h.getZset("chat:"+DIRECT+":delivery:outbox").length,1);
+  assert.equal(h.pusherEvents.length,0);
+  h.setSession("other");
+  assert.equal((await status(await history.GET(h.request(undefined,"GET","http://localhost/api/message/history?chatId="+DIRECT)))).status,403);
+});
+
+
+test("reserved direct conversation blocks legacy delete, react, read, typing and edit for either alias",async()=>{
+  h.reset();
+  seedDirectFriendship();
+  h.setDirectMessages([{id:"m1",senderId:"owner",text:"legacy",timestamp:1,mediaUrl:"https://bucket.public.blob.vercel-storage.com/a.png"}]);
+  h.seedHash("user:owner:unread",{[DIRECT]:2});
+  const {conversationPolicyKey}=h.loadRoute("src/lib/e2ee/conversation-policy.ts");
+  h.seedKv(conversationPolicyKey(DIRECT),"reserved");
+  for(const chatId of [DIRECT,"member--owner"]){
+    const base={chatId,messageId:"m1"};
+    for(const [route,payload] of [[remove,base],[react,{...base,emoji:"👍"}],[read,{chatId}],[typing,{chatId,isTyping:true}],[edit,{...base,newText:"changed"}]]){
+      assert.equal((await route.POST(h.request(payload))).status,409);
+    }
+  }
+  assert.equal(h.getDirectMessages()[0].text,"legacy");
+  assert.equal(h.getDirectMessages()[0].isDeleted,undefined);
+  assert.equal(h.getDirectMessages()[0].reactions,undefined);
+  assert.deepEqual(h.getHash("user:owner:unread"),{[DIRECT]:2});
+  assert.equal(h.pusherEvents.length,0);
+  assert.equal(h.blobCalls.length,0);
+});
+
+test("legacy mutation policy latch set during Redis preflight prevents storage and broadcast",async()=>{
+  const {conversationPolicyKey}=h.loadRoute("src/lib/e2ee/conversation-policy.ts");
+  for(const [route,payload,marker] of [
+    [remove,{chatId:DIRECT,messageId:"m1"},"This message was deleted"],
+    [react,{chatId:DIRECT,messageId:"m1",emoji:"👍"},"Message cannot be reacted to"],
+    [read,{chatId:DIRECT},"chatplus-legacy-read-v1"]
+  ]){
+    h.reset();
+    seedDirectFriendship();
+    h.setDirectMessages([{id:"m1",senderId:"owner",text:"legacy",timestamp:1}]);
+    h.seedHash("user:owner:unread",{[DIRECT]:2});
+    h.setScriptRaceHook(script=>{if(script.includes(marker))h.seedKv(conversationPolicyKey(DIRECT),"reserved");});
+    assert.equal((await route.POST(h.request(payload))).status,409);
+    assert.equal(h.getDirectMessages()[0].isDeleted,undefined);
+    assert.equal(h.getDirectMessages()[0].reactions,undefined);
+    assert.deepEqual(h.getHash("user:owner:unread"),{[DIRECT]:2});
+    assert.equal(h.pusherEvents.length,0);
+  }
+});
+
+
+test("direct personal notification carries routing metadata only, never message or attachment content",async()=>{
+  h.reset();
+  seedDirectFriendship();
+  h.setDirectMessages([{id:"reply-source",senderId:"member",receiverId:"owner",text:"secret reply source",timestamp:1}]);
+  const response=await send.POST(h.request({chatId:DIRECT,text:"secret text",mediaUrl:"https://bucket.public.blob.vercel-storage.com/private.png",mediaType:"image",fileName:"private.png",fileSize:5,replyTo:{id:"reply-source",senderName:"Member",text:"secret reply source"}}));
+  assert.equal(response.status,200);
+  const personal=h.pusherEvents.find(e=>e.event==="new_message"&&e.channel==="private-user:member:chats");
+  assert.ok(personal);
+  assert.deepEqual(Object.keys(personal.payload).sort(),["id","receiverId","senderId","senderName","timestamp"].sort());
+  assert.equal(personal.payload.senderId,"owner");
+  assert.equal(personal.payload.receiverId,"member");
+  const chat=h.pusherEvents.find(e=>e.event==="incoming-message");
+  assert.equal(chat.payload.text,"secret text","ordinary legacy chat delivery is preserved");
+});
+
+test("MFA-pending session cannot send direct legacy messages",async()=>{
+  h.reset();
+  seedDirectFriendship();
+  h.setSession("owner","Owner",{mfaPending:true});
+  assert.equal((await send.POST(h.request({chatId:DIRECT,text:"blocked"}))).status,401);
+  assert.equal(h.pusherEvents.length,0);
+});
+
+
+test("direct send rejects unilateral friendship, suspended accounts and generation races without persistence or fanout",async()=>{
+  const {friendshipGenerationKey}=h.loadRoute("src/lib/e2ee/friendship-generation.ts");
+  const generation=friendshipGenerationKey("owner","member");
+  const url="https://bucket.public.blob.vercel-storage.com/direct-race.png";
+  const payload={chatId:DIRECT,text:"fixture",mediaUrl:url,mediaType:"image",requestId:"direct-race-request-01"};
+  for(const scenario of ["one-sided","sender-revoked","peer-revoked","rotated","suspended","missing-peer"]){
+    h.reset();seedDirectFriendship();h.seedKv(generation,"a".repeat(64));
+    if(scenario==="one-sided")h.seedSet("user:member:friends",[]);
+    h.setScriptRaceHook(script=>{
+      if(!script.includes("chat-message-idempotency-v1"))return;
+      if(scenario==="sender-revoked")h.seedSet("user:owner:friends",[]);
+      if(scenario==="peer-revoked")h.seedSet("user:member:friends",[]);
+      if(scenario==="rotated")h.seedKv(generation,"b".repeat(64));
+      if(scenario==="suspended")h.setUser("member",{suspendedAt:Date.now()});
+      if(scenario==="missing-peer")h.setUser("member",{id:"different-account"});
+    });
+    assert.equal((await send.POST(h.request(payload))).status,401,scenario);
+    assert.deepEqual(h.getDirectMessages(),[],scenario);
+    assert.deepEqual(h.getHash("user:member:unread"),{});
+    assert.equal(h.getZset("chat:"+DIRECT+":delivery:outbox").length,0);
+    assert.equal(h.pusherEvents.length,0);
+    const state=h.loadRoute("src/lib/legacy-media-state.ts").legacyMediaStateKey(url);
+    assert.deepEqual(h.getSetMembers(state+":refs"),[]);
+  }
+});
+
+test("direct idempotency rechecks both friendship indexes and binds replay to friendship generation",async()=>{
+  h.reset();seedDirectFriendship();
+  const generation=h.loadRoute("src/lib/e2ee/friendship-generation.ts").friendshipGenerationKey("owner","member");
+  h.seedKv(generation,"a".repeat(64));
+  const payload={chatId:DIRECT,text:"fixture",requestId:"direct-generation-retry-01"};
+  const original=await status(await send.POST(h.request(payload)));
+  assert.equal(original.status,200);
+  assert.equal((await status(await send.POST(h.request(payload)))).data.id,original.data.id);
+  h.setScriptRaceHook(script=>{if(script.includes("chat-message-idempotency-v1"))h.seedSet("user:member:friends",[]);});
+  assert.equal((await send.POST(h.request(payload))).status,401);
+  h.setScriptRaceHook(null);seedDirectFriendship();h.seedKv(generation,"b".repeat(64));
+  assert.equal((await send.POST(h.request(payload))).status,409);
+  assert.equal(h.getDirectMessages().length,1);
+  assert.deepEqual(h.getHash("user:member:unread"),{[DIRECT]:1});
+});
+
+
+test("history, search and typing deny one-sided friendship and unavailable peer",async()=>{
+  for(const scenario of ["one-sided","suspended","invalid-generation"]){
+    h.reset();seedDirectFriendship();
+    if(scenario==="one-sided")h.seedSet("user:member:friends",[]);
+    if(scenario==="suspended")h.setUser("member",{suspendedAt:123});
+    if(scenario==="invalid-generation")h.seedKv(h.loadRoute("src/lib/e2ee/friendship-generation.ts").friendshipGenerationKey("owner","member"),"invalid");
+    assert.equal((await history.GET(h.request(undefined,"GET","http://localhost/api/message/history?chatId="+DIRECT))).status,403,scenario);
+    assert.equal((await search.GET(h.request(undefined,"GET","http://localhost/api/message/search?chatId="+DIRECT+"&query=fixture"))).status,403,scenario);
+    assert.equal((await typing.POST(h.request({chatId:DIRECT}))).status,403,scenario);
+    assert.equal(h.pusherEvents.length,0);
+  }
+});
+
+test("history reconnect discards obsolete generation outbox without deleting stored history",async()=>{
+  h.reset();seedDirectFriendship();
+  const generation=h.loadRoute("src/lib/e2ee/friendship-generation.ts").friendshipGenerationKey("owner","member");
+  h.seedKv(generation,"a".repeat(64));h.setPusherFailure(true);
+  assert.equal((await send.POST(h.request({chatId:DIRECT,text:"old generation",requestId:"generation-outbox-01"}))).status,200);
+  const key="chat:"+DIRECT+":delivery:outbox";
+  assert.equal(h.getZset(key)[0].value.friendshipGeneration,"a".repeat(64));
+  h.seedKv(generation,"b".repeat(64));h.setPusherFailure(false);
+  const page=await status(await history.GET(h.request(undefined,"GET","http://localhost/api/message/history?chatId="+DIRECT)));
+  assert.equal(page.status,200);
+  assert.equal(page.data.messages.length,1);
+  assert.equal(h.getDirectMessages().length,1);
+  assert.equal(h.getZset(key).length,0);
+  assert.equal(h.pusherEvents.length,0);
+  h.setPusherFailure(true);
+  assert.equal((await send.POST(h.request({chatId:DIRECT,text:"current generation",requestId:"generation-outbox-02"}))).status,200);
+  h.setPusherFailure(false);
+  assert.equal((await history.GET(h.request(undefined,"GET","http://localhost/api/message/history?chatId="+DIRECT))).status,200);
+  assert.equal(h.pusherEvents.filter(e=>e.event==="incoming-message").length,1);
+  assert.equal(h.getZset(key).length,0);
+});
+
+test("history and search suppress response when reciprocal access changes during Redis history retrieval",async()=>{
+  for(const route of [history,search]){
+    h.reset();seedDirectFriendship();
+    h.setDirectMessages([{id:"m1",senderId:"member",receiverId:"owner",text:"fixture",timestamp:1000}]);
+    const original=h.db.zrange;
+    h.db.zrange=async function(key,...args){
+      const result=await original.call(this,key,...args);
+      if(key==="chat:"+DIRECT+":messages")h.seedSet("user:member:friends",[]);
+      return result;
+    };
+    try{
+      const response=await route.GET(h.request(undefined,"GET","http://localhost/api/message/history?chatId="+DIRECT+"&query=fixture"));
+      assert.equal(response.status,403);
+      assert.equal(h.pusherEvents.length,0);
+    }finally{h.db.zrange=original;}
+  }
+});
+
+
+test("direct mutations serialize authorization with both friendship indexes, generation and account availability",async()=>{
+  const generation=h.loadRoute("src/lib/e2ee/friendship-generation.ts").friendshipGenerationKey("owner","member");
+  const url="https://bucket.public.blob.vercel-storage.com/mutation-race.png";
+  const state=h.loadRoute("src/lib/legacy-media-state.ts").legacyMediaStateKey(url);
+  const base={chatId:DIRECT,messageId:"m1"};
+  const actions=[[edit,{...base,newText:"changed"}],[remove,base],[react,{...base,emoji:"👍"}],[read,{chatId:DIRECT}]];
+  for(const [route,payload] of actions){
+    for(const scenario of ["one-sided","sender-revoked","peer-revoked","rotated","suspended","allowed"]){
+      h.reset();seedDirectFriendship();h.seedKv(generation,"a".repeat(64));
+      const original={id:"m1",senderId:"owner",receiverId:"member",text:"original",timestamp:1000,mediaUrl:url,mediaType:"image"};
+      h.setDirectMessages([original]);
+      h.seedSet(state+":refs",["chat:"+DIRECT+":messages|m1"]);
+      h.seedHash("user:owner:unread",{[DIRECT]:2});
+      if(scenario==="one-sided")h.seedSet("user:member:friends",[]);
+      h.setScriptRaceHook(script=>{
+        if(!script.includes("chatplus-direct-mutation-access-v1"))return;
+        if(scenario==="sender-revoked")h.seedSet("user:owner:friends",[]);
+        if(scenario==="peer-revoked")h.seedSet("user:member:friends",[]);
+        if(scenario==="rotated")h.seedKv(generation,"b".repeat(64));
+        if(scenario==="suspended")h.setUser("member",{suspendedAt:123});
+      });
+      const response=await route.POST(h.request(payload));
+      assert.equal(response.status,scenario==="allowed"?200:403,scenario+" "+Object.keys(payload).join(","));
+      if(scenario!=="allowed"){
+        assert.deepEqual(h.getDirectMessages(),[original]);
+        assert.deepEqual(h.getHash("user:owner:unread"),{[DIRECT]:2});
+        assert.deepEqual(h.getSetMembers(state+":refs"),["chat:"+DIRECT+":messages|m1"]);
+        assert.equal(h.getZset("media:cleanup").length,0);
+        assert.equal(h.blobCalls.length,0);
+        assert.equal(h.pusherEvents.length,0);
+      }
+    }
+  }
+});
+
+
+test("group message mutations recheck membership, live group and actor account inside Redis",async()=>{
+  const url="https://bucket.public.blob.vercel-storage.com/group-mutation-race.png";
+  const state=h.loadRoute("src/lib/legacy-media-state.ts").legacyMediaStateKey(url);
+  const base={chatId:GROUP_CHAT,messageId:"m1"};
+  const actions=[[edit,{...base,newText:"changed"}],[remove,base],[react,{...base,emoji:"👍"}],[read,{chatId:GROUP_CHAT}]];
+  for(const [route,payload] of actions){
+    for(const scenario of ["not-member","membership-race","retirement-race","suspension-race","wrong-account","allowed"]){
+      h.reset();seedGroupChat();
+      const original={id:"m1",senderId:"owner",receiverId:GROUP_CHAT,text:"original",timestamp:1000,mediaUrl:url,mediaType:"image"};
+      h.setMessages([original]);
+      h.seedSet(state+":refs",["chat:"+GROUP_CHAT+":messages|m1"]);
+      h.seedHash("user:owner:unread",{[GROUP_CHAT]:2});
+      if(scenario==="not-member")h.seedSet("group:g1:members",["member"]);
+      h.setScriptRaceHook(script=>{
+        if(!script.includes("chatplus-group-mutation-access-v1"))return;
+        if(scenario==="membership-race")h.seedSet("group:g1:members",["member"]);
+        if(scenario==="retirement-race")h.setGroup(null);
+        if(scenario==="suspension-race")h.setUser("owner",{suspendedAt:123});
+        if(scenario==="wrong-account")h.setUser("owner",{id:"wrong"});
+      });
+      const response=await route.POST(h.request(payload));
+      assert.equal(response.status,scenario==="allowed"?200:403,scenario+" "+Object.keys(payload).join(","));
+      if(scenario!=="allowed"){
+        assert.deepEqual(h.getMessages(),[original]);
+        assert.deepEqual(h.getHash("user:owner:unread"),{[GROUP_CHAT]:2});
+        assert.deepEqual(h.getSetMembers(state+":refs"),["chat:"+GROUP_CHAT+":messages|m1"]);
+        assert.equal(h.getZset("media:cleanup").length,0);
+        assert.equal(h.blobCalls.length,0);
+        assert.equal(h.pusherEvents.length,0);
+      }
+    }
+  }
+});
+
+
+test("group send snapshots reject permission, recipient and account races before any side effects",async()=>{
+  for(const scenario of ["removed-recipient","added-recipient","swapped-recipient","admin-demoted","settings-changed","retired","suspended","allowed"]){
+    h.reset();seedGroupChat();
+    if(scenario==="admin-demoted"){
+      h.setSession("admin");
+      h.setGroup({...h.getGroup(),adminIds:["owner","admin"],settings:{onlyAdminsCanSendMessages:true}});
+    }else h.setSession("member");
+    h.setScriptRaceHook(script=>{
+      if(!script.includes("chatplus-group-send-snapshot-v1"))return;
+      if(scenario==="removed-recipient")h.seedSet("group:g1:members",["member","owner"]);
+      if(scenario==="added-recipient")h.seedSet("group:g1:members",["member","owner","admin","other"]);
+      if(scenario==="swapped-recipient")h.seedSet("group:g1:members",["member","owner","other"]);
+      if(scenario==="admin-demoted")h.setGroup({...h.getGroup(),adminIds:["owner"]});
+      if(scenario==="settings-changed")h.setGroup({...h.getGroup(),settings:{onlyAdminsCanSendMessages:true}});
+      if(scenario==="retired")h.setGroup(null);
+      if(scenario==="suspended")h.setUser("member",{suspendedAt:123});
+    });
+    const response=await send.POST(h.request({chatId:GROUP_CHAT,text:"fixture",requestId:"group-snapshot-test-01"}));
+    assert.equal(response.status,scenario==="allowed"?200:409,scenario);
+    assert.equal(h.getMessages().length,scenario==="allowed"?1:0,scenario);
+    if(scenario!=="allowed"){
+      assert.deepEqual(h.getHash("user:owner:unread"),{});
+      assert.deepEqual(h.getHash("user:admin:unread"),{});
+      assert.deepEqual(h.getHash("user:other:unread"),{});
+      assert.equal(h.getZset("chat:"+GROUP_CHAT+":delivery:outbox").length,0);
+      assert.equal(h.pusherEvents.length,0);
+    }
+  }
+});
+
+test("group idempotent replay rejects membership change inside read-only probe",async()=>{
+  h.reset();seedGroupChat();h.setSession("member");
+  const payload={chatId:GROUP_CHAT,text:"fixture",requestId:"group-snapshot-replay-01"};
+  assert.equal((await send.POST(h.request(payload))).status,200);
+  h.setScriptRaceHook(script=>{
+    if(script.includes("chatplus-group-send-snapshot-v1"))h.seedSet("group:g1:members",["owner","admin"]);
+  });
+  assert.equal((await send.POST(h.request(payload))).status,409);
+  assert.equal(h.getMessages().length,1);
+  assert.deepEqual(h.getHash("user:owner:unread"),{[GROUP_CHAT]:1});
+});
+
+test("group reconnect discards obsolete roster outbox events while preserving history",async()=>{
+  h.reset();seedGroupChat();h.setPusherFailure(true);
+  assert.equal((await send.POST(h.request({chatId:GROUP_CHAT,text:"fixture",requestId:"group-roster-outbox-01"}))).status,200);
+  const key="chat:"+GROUP_CHAT+":delivery:outbox";
+  assert.equal(h.getZset(key).length,1);
+  h.seedSet("group:g1:members",["owner","member","other"]);
+  h.setPusherFailure(false);
+  const page=await status(await history.GET(h.request(undefined,"GET","http://localhost/api/message/history?chatId="+GROUP_CHAT)));
+  assert.equal(page.status,200);
+  assert.equal(page.data.messages.length,1);
+  assert.equal(h.getMessages().length,1);
+  assert.equal(h.getZset(key).length,0);
+  assert.equal(h.pusherEvents.length,0);
+});
+
+
+test("group message mutations reject identical roster with changed generation during commit",async()=>{
+  const base={chatId:GROUP_CHAT,messageId:"m1"};
+  for(const [route,payload] of [[edit,{...base,newText:"changed"}],[remove,base],[react,{...base,emoji:"👍"}],[read,{chatId:GROUP_CHAT}]]){
+    h.reset();seedGroupChat();
+    h.setGroup({...h.getGroup(),membershipGeneration:1});
+    const original={id:"m1",senderId:"owner",receiverId:GROUP_CHAT,text:"fixture",timestamp:1000};
+    h.setMessages([original]);h.seedHash("user:owner:unread",{[GROUP_CHAT]:2});
+    h.setScriptRaceHook(script=>{if(script.includes("chatplus-group-mutation-access-v1"))h.setGroup({...h.getGroup(),membershipGeneration:3});});
+    assert.equal((await route.POST(h.request(payload))).status,403);
+    assert.deepEqual(h.getMessages(),[original]);
+    assert.deepEqual(h.getHash("user:owner:unread"),{[GROUP_CHAT]:2});
+    assert.equal(h.pusherEvents.length,0);
+  }
+});
+
+test("group reconnect discards delivery from an earlier generation even with identical roster",async()=>{
+  h.reset();seedGroupChat();h.setGroup({...h.getGroup(),membershipGeneration:1});
+  h.setPusherFailure(true);
+  assert.equal((await send.POST(h.request({chatId:GROUP_CHAT,text:"fixture",requestId:"group-epoch-outbox-01"}))).status,200);
+  const key="chat:"+GROUP_CHAT+":delivery:outbox";
+  assert.equal(h.getZset(key)[0].value.groupGeneration,1);
+  h.setGroup({...h.getGroup(),membershipGeneration:3});
+  h.setPusherFailure(false);
+  const page=await status(await history.GET(h.request(undefined,"GET","http://localhost/api/message/history?chatId="+GROUP_CHAT)));
+  assert.equal(page.status,200);
+  assert.equal(page.data.messages.length,1);
+  assert.equal(h.getZset(key).length,0);
+  assert.equal(h.pusherEvents.length,0);
+});

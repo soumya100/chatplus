@@ -86,3 +86,26 @@ test("SuperAdmin can use group activity tools and moderate group messages but ca
   }));
   assert.equal(privateAttempt.status, 403, "SuperAdmin moderation never bypasses direct-chat privacy");
 });
+
+
+test("group moderation denies stale or unconfigured administrator identities at commit time",async()=>{
+  const old=process.env.SUPERADMIN_EMAILS;
+  process.env.SUPERADMIN_EMAILS="root@example.test";
+  try{
+    for(const scenario of ["unconfigured","email-changed","suspended","allowed"]){
+      h.reset();
+      h.setSession("root","Root",{email:"root@example.test",isSuperAdmin:true});
+      h.setUser("root",{email:scenario==="unconfigured"?"other@example.test":"root@example.test"});
+      h.setMessages([{id:"m1",senderId:"owner",receiverId:"group--g1",text:"fixture",timestamp:123}]);
+      h.setScriptRaceHook(script=>{
+        if(!script.includes("chatplus-group-mutation-access-v1"))return;
+        if(scenario==="email-changed")h.setUser("root",{email:"other@example.test"});
+        if(scenario==="suspended")h.setUser("root",{email:"root@example.test",suspendedAt:123});
+      });
+      const result=await deleteMessage.POST(h.request({chatId:"group--g1",messageId:"m1"}));
+      assert.equal(result.status,scenario==="allowed"?200:403,scenario);
+      assert.equal(Boolean(h.getMessages()[0].isDeleted),scenario==="allowed");
+      if(scenario!=="allowed")assert.equal(h.pusherEvents.length,0);
+    }
+  }finally{if(old===undefined)delete process.env.SUPERADMIN_EMAILS;else process.env.SUPERADMIN_EMAILS=old;}
+});

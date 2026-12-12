@@ -16,7 +16,7 @@ function walk(directory) {
 test("the API route inventory is complete and every route exports an HTTP handler", () => {
   const apiRoot = path.join(root, "src/app/api");
   const routes = walk(apiRoot).filter(file => /route\.(ts|js)$/.test(file));
-  assert.equal(routes.length, 57, "update this inventory assertion when adding or removing API routes");
+  assert.equal(routes.length, 65, "update this inventory assertion when adding or removing API routes");
 
   for (const file of routes) {
     const source = fs.readFileSync(file, "utf8");
@@ -117,15 +117,76 @@ test("group member removal confirmation closes independently from the parent dia
   assert.doesNotMatch(source, /\b(?:window\.)?(?:alert|confirm|prompt)\s*\(/);
 });
 
+// Inspect call expressions instead of matching arbitrary text. Keep the
+// conservative member-call restriction, with one narrowly scoped exception
+// for the native Matrix SAS confirmation (not a DOM confirmation dialog).
+function findDialogCalls(source, relativePath) {
+  const ts = require("typescript");
+  const ast = ts.createSourceFile(relativePath, source, ts.ScriptTarget.Latest, true);
+  const hits = [];
+  const forbidden = new Set(["alert", "confirm", "prompt"]);
+  function unwrap(node) {
+    while (ts.isParenthesizedExpression(node) || ts.isNonNullExpression(node) ||
+      ts.isAsExpression(node) || ts.isTypeAssertionExpression(node)) node = node.expression;
+    return node;
+  }
+  function visit(node) {
+    if (ts.isCallExpression(node)) {
+      const callee = unwrap(node.expression);
+      let name, receiver;
+      if (ts.isIdentifier(callee)) name = callee.text;
+      else if (ts.isPropertyAccessExpression(callee)) {
+        name = callee.name.text;
+        receiver = unwrap(callee.expression);
+      } else if (ts.isElementAccessExpression(callee) && ts.isStringLiteralLike(callee.argumentExpression)) {
+        name = callee.argumentExpression.text;
+        receiver = unwrap(callee.expression);
+      }
+      if (forbidden.has(name)) {
+        // Permit precisely the guarded SDK call in its verification controller.
+        // All other confirm/alert/prompt calls, even in this file, still fail.
+        const nativeSasConfirmation = relativePath === "src/lib/e2ee/browser-enrollment.ts" &&
+          name === "confirm" && ts.isPropertyAccessExpression(callee) && !callee.questionDotToken &&
+          !node.questionDotToken && receiver && ts.isIdentifier(receiver) && receiver.text === "session" &&
+          node.arguments.length === 0 && ts.isAwaitExpression(node.parent) &&
+          ts.isVariableDeclaration(node.parent.parent) && ts.isIdentifier(node.parent.parent.name) &&
+          node.parent.parent.name.text === "requests";
+        if (!nativeSasConfirmation) hits.push({ line: ast.getLineAndCharacterOfPosition(node.getStart(ast)).line + 1, name });
+      }
+    }
+    ts.forEachChild(node, visit);
+  }
+  visit(ast);
+  return hits;
+}
+
 test("application source contains no native browser alert, confirm, or prompt calls", () => {
   const sourceRoot = path.join(root, "src");
-  const sourceFiles = walk(sourceRoot).filter(file => /\.(?:[cm]?[jt]sx?)$/.test(file) && !file.includes(`${path.sep}api${path.sep}`));
-  const nativeDialogCall = /\b(?:(?:window|globalThis)\s*\.\s*)?(?:alert|confirm|prompt)\s*\(/;
-
+  const sourceFiles = walk(sourceRoot).filter(file => /\.(?:[cm]?[jt]sx?)$/.test(file) && !file.includes(path.sep+"api"+path.sep));
   for (const file of sourceFiles) {
+    const relative = path.relative(root, file).replaceAll(path.sep, "/");
     const source = fs.readFileSync(file, "utf8");
-    assert.doesNotMatch(source, nativeDialogCall, `Native browser dialog call found in ${path.relative(root, file)}`);
+    assert.deepEqual(findDialogCalls(source, relative), [], "Native browser dialog call found in "+relative);
   }
+});
+
+test("native SAS confirmation exception preserves native browser dialog restrictions", () => {
+  const sasFile = "src/lib/e2ee/browser-enrollment.ts";
+  const source = read(sasFile);
+  // The exception is only for the exact existing guarded native SDK call.
+  assert.match(source, /value instanceof sdk\.Sas/);
+  assert.match(source, /state\.phase!=="compare"\|\|!matchesSasComparison\(state,comparedBinding\)\|\|!session\|\|expiresAt<=Date\.now\(\)/);
+  assert.match(source, /const requests=await session\.confirm\(\)/);
+  const sdkCall = "async function example(){const requests=await session.confirm()}";
+  assert.deepEqual(findDialogCalls(sdkCall, sasFile), []);
+  assert.equal(findDialogCalls(sdkCall, "src/components/Other.tsx").length, 1);
+  for (const sample of [
+    "confirm('unsafe')", "window.confirm('unsafe')", "globalThis.alert('unsafe')",
+    "window['prompt']('unsafe')", "window?.confirm?.('unsafe')",
+    "session.confirm('unsafe')", "session.confirm()", "other.confirm()",
+    "async function example(){const requests=await window.confirm()}",
+  ]) assert.equal(findDialogCalls(sample, sasFile).length, 1, sample);
+  assert.deepEqual(findDialogCalls("// confirm('text')\nconst text='alert(hello)';", sasFile), []);
 });
 
 test("group settings keep admin-only controls, tabs, and responsive modal boundaries", () => {
@@ -273,7 +334,12 @@ test("upload endpoint applies a per-user quota before minting Blob upload tokens
   const source = read("src/app/api/upload/route.ts");
   assert.match(source, /rateLimit\(session\.user\.id, "blob_upload", \{ limit: 10, windowSeconds: 60 \* 60 \}\)/);
   assert.match(source, /UPLOAD_RATE_LIMITED/);
-  assert.match(source, /status: message === "Unauthorized" \? 401 : message === "UPLOAD_RATE_LIMITED" \? 429 : 400/);
+  assert.match(source, /if \(!quota\.success\) throw new Error\("UPLOAD_RATE_LIMITED"\)/);
+  for (const [message, status] of [["Unauthorized",401],["UPLOAD_FORBIDDEN",403],["UPLOAD_POLICY_BLOCKED",409],["UPLOAD_RATE_LIMITED",429]]) {
+    assert.ok(source.includes('message === "'+message+'" ? '+status), "Missing upload HTTP status mapping: "+message);
+  }
+  assert.match(source, /Response\.json\(\{ error: safeMessage \}, \{ status, headers:/);
+  assert.ok(source.indexOf("if (!quota.success)") < source.indexOf("allowedContentTypes: ALLOWED_CONTENT_TYPES"), "Quota must precede token issuance");
 });
 
 test("rate limiting is performed in a single Redis Lua transaction", () => {
@@ -766,6 +832,20 @@ test("mobile navigation exposes AI Assistant above chats with active state and d
 });
 
 
+test("experimental encryption settings never advertise registered devices as verified or messaging as encrypted", () => {
+  const ui = read("src/components/security/EncryptionDeviceSettings.tsx");
+  const settings = read("src/app/(dashboard)/dashboard/security/page.tsx");
+  const route = read("src/app/api/e2ee/devices/route.ts");
+  assert.match(settings, /<EncryptionDeviceSettings\s*\/>/);
+  assert.match(ui, /Message encryption is not active/);
+  assert.match(ui, /if \(!enabled && !error\) return null/);
+  assert.match(ui, /Confirm encryption device revocation/);
+  assert.match(ui, /action: "revoke", deviceId: pending.deviceId/);
+  assert.match(route, /encryptionActive: false/);
+  assert.match(route, /recentDeviceSession\(session.user\)/);
+});
+
+
 test("AI document generation is separated from user-initiated downloads", () => {
   const ui = read("src/components/ai/AIChat.tsx");
   const menu = read("src/components/ai/DocumentFormatMenu.tsx");
@@ -783,4 +863,319 @@ test("AI document generation is separated from user-initiated downloads", () => 
   assert.match(menu, /<Listbox\.Option\b/);
   assert.match(menu, /\["", \.\.\.artifactFormats\]/);
   assert.match(menu, /min-h-\[44px\]/);
+});
+
+
+test("browser encryption enrollment uses scoped local storage, signed proof and no private material in registry requests", () => {
+  const client = read("src/lib/e2ee/browser-enrollment.ts");
+  const ui = read("src/components/security/EncryptionDeviceSettings.tsx");
+  const route = read("src/app/api/e2ee/devices/route.ts");
+  assert.match(client, /navigator\.locks\.request/);
+  assert.match(client, /indexedDB\.open/);
+  assert.match(client, /await import\("@matrix-org\/matrix-sdk-crypto-wasm"\)/);
+  assert.match(client, /validateEnrollmentStatement\(challenge, accountId, location\.origin, identity\)/);
+  assert.match(client, /machine\.sign\(statement\)/);
+  assert.match(client, /action: "challenge", device: identity/);
+  assert.match(client, /action: "register", challengeId: challenge\.challengeId, signature: signature\.toBase64\(\)/);
+  assert.match(client, /finally \{ machine\.close\(\) \}/);
+  assert.match(ui, /Register browser/);
+  assert.match(ui, /This QR is not a verified device-linking or trust protocol/);
+  assert.match(route, /accountId: session\.user\.id/);
+});
+
+
+test("experimental device comparison is explicit, browser-local and never enables message encryption", () => {
+  const ui = read("src/components/security/EncryptionDeviceSettings.tsx");
+  const client = read("src/lib/e2ee/browser-enrollment.ts");
+  assert.match(ui, /I obtained this code independently from the other device/);
+  assert.match(ui, /Key change detected/);
+  assert.match(ui, /Compare and save/);
+  assert.match(ui, /Remove saved keys/);
+  assert.match(client, /JSON\.stringify\(\[scope, deviceId\]\)/);
+  assert.match(client, /comparePublicIdentity\(scope, identity\.deviceId, target, code, previous\)/);
+  assert.match(client, /own\.ed25519 !== identity\.ed25519 \|\| own\.curve25519 !== identity\.curve25519/);
+  assert.match(ui, /Messaging encryption remains inactive/);
+});
+
+
+test("experimental device event API is gated, signed and separate from normal message delivery",()=>{
+  const route=read("src/app/api/e2ee/device-events/route.ts");
+  const store=read("src/lib/e2ee/device-event-store.ts");
+  assert.match(route,/E2EE_DEVICE_EVENTS_ENABLED !== "true"/);
+  assert.match(route,/E2EE_KEY_DISTRIBUTION_ENABLED !== "true"/);
+  assert.match(route,/getServerSession/);
+  assert.match(store,/verifyDeviceEventRequest/);
+  assert.match(store,/item\.envelope = nil/);
+  assert.match(store,/item\.proof = nil/);
+  assert.match(store,/pending >= 64 or history >= 512/);
+  assert.doesNotMatch(store,/pusher|chat:.*:messages/);
+});
+
+
+test("experimental ciphertext history is opt-in and isolated from legacy chat storage",()=>{
+  const route=read("src/app/api/e2ee/experimental-messages/route.ts");
+  const store=read("src/lib/e2ee/message-store.ts");
+  const contract=read("src/lib/e2ee/message-contract.ts");
+  assert.match(route,/E2EE_EXPERIMENTAL_MESSAGES_ENABLED/);
+  assert.match(route,/E2EE_DEVICE_EVENTS_ENABLED/);
+  assert.match(store,/verifyExperimentalMessage/);
+  assert.match(store,/e2ee:experimental-messages:/);
+  assert.match(store,/actual~=#record.recipients/);
+  assert.match(contract,/megolmCiphertextSchema/);
+  assert.doesNotMatch(store,/chat:.*:messages|pusher\.trigger/);
+});
+
+
+test("authenticated E2EE validation is explicitly staging-only and checks ciphertext storage and retries",()=>{
+  const workflow=read(".github/workflows/authenticated-staging-validation.yml");
+  const script=read("scripts/staging-e2ee-messages.cjs");
+  assert.match(workflow,/validate_e2ee:/);
+  assert.match(workflow,/if: inputs\.validate_e2ee/);
+  assert.match(workflow,/CHATAPP_E2EE_REDIS_READONLY_TOKEN/);
+  assert.match(script,/validateStagingOrigin\(\)/);
+  assert.match(script,/GITHUB_REF_NAME,"staging"/);
+  assert.match(script,/prefix,"staging:"/);
+  assert.match(script,/route\.abort\("failed"\)/);
+  assert.match(script,/assert\.deepEqual\(retry\.content,first\.content\)/);
+  assert.match(script,/redis\.hget\(/);
+  assert.match(script,/revokeCreated/);
+  assert.doesNotMatch(script,/redis\.(?:set|del|hset|flushdb)\(/);
+});
+
+
+test("experimental consent cannot activate or downgrade a conversation policy",()=>{
+  const route=read("src/app/api/e2ee/consent/route.ts");
+  const store=read("src/lib/e2ee/consent-store.ts");
+  assert.match(route,/E2EE_CONSENT_ENABLED/);
+  assert.match(route,/recentDeviceSession/);
+  assert.match(store,/current\.proposedTo~=actor/);
+  assert.match(store,/rosterMatches/);
+  assert.match(store,/activationAllowed=false,encryptionActive=false/);
+  assert.doesNotMatch(store,/redis\.call\("(?:SET|DEL|EXPIRE|PEXPIRE)",KEYS\[9\]/);
+});
+
+
+test("direct chat security mode gates legacy mounting, offline replay and uploads",()=>{
+  const route=read("src/app/api/e2ee/conversation-status/route.ts");
+  const page=read("src/app/(dashboard)/dashboard/chats/[chatId]/page.tsx");
+  const chat=read("src/components/Chat/index.tsx");
+  const input=read("src/components/Chat/ChatInput.tsx");
+  const experimental=read("src/components/Chat/ExperimentalConversation.tsx");
+  assert.match(route,/db\.exists\(conversationPolicyKey\(chatId\)\)/);
+  assert.match(route,/hasCurrentChatAccess/);
+  assert.match(route,/encryptionActive:false/);
+  assert.match(page,/initialPolicy === 'legacy' \? await getChatMessages\(chatId\) : \[\]/);
+  assert.match(chat,/if\(reserved\.current\|\|!status\|\|unavailable\)return/);
+  assert.match(chat,/beforePlaintextSend\) await beforePlaintextSend\(\)[\s\S]*?axios\.post<Message>\('\/api\/message\/send'/);
+  assert.match(chat,/Not end-to-end encrypted/);
+  assert.equal((input.match(/if \(beforePlaintextSend\) await beforePlaintextSend\(\)/g)||[]).length,3);
+  assert.match(experimental,/sendExperimentalMessage/);
+  assert.match(experimental,/readExperimentalMessages/);
+  assert.doesNotMatch(experimental,/api\/message\/send|uploadMedia|enqueueOfflineMessage|pusherClient\.trigger/);
+});
+
+
+test("consent readiness is read-only and direct plaintext broadcast rechecks the latch",()=>{
+  const store=read("src/lib/e2ee/consent-store.ts");
+  const send=read("src/app/api/message/send/route.ts");
+  assert.match(store,/legacyHistoryEmpty=redis\.call\("ZCARD",KEYS\[11\]\)==0 and redis\.call\("ZCARD",KEYS\[12\]\)==0/);
+  assert.match(store,/legacyOutboxEmpty=redis\.call\("ZCARD",KEYS\[13\]\)==0 and redis\.call\("ZCARD",KEYS\[14\]\)==0/);
+  assert.match(store,/publishedDeviceKeys=allPublished\(\)/);
+  assert.match(store,/activationAllowed=false,encryptionActive=false/);
+  assert.match(send,/operation = 'broadcast direct message'\s+if \(await db\.exists\(conversationPolicyKey\(chatId\)\)\) return new Response\(PLAINTEXT_POLICY_ERROR/);
+});
+
+
+test("experimental session readiness requires native decryption and an encrypted challenge response",()=>{
+  const browser=read("src/lib/e2ee/browser-enrollment.ts");
+  const contract=read("src/lib/e2ee/session-readiness.ts");
+  assert.match(browser,/machine\.encryptRoomEvent\(new sdk\.RoomId\(roomId\),SESSION_CHALLENGE_TYPE/);
+  assert.match(browser,/device\.encryptToDeviceEvent\(SESSION_CHALLENGE_TYPE,\{\.\.\.metadata,ciphertext\}\)/);
+  assert.match(browser,/device\.encryptToDeviceEvent\(SESSION_RECEIPT_TYPE,secret\)/);
+  assert.match(browser,/origin_server_ts:event\.proof\.createdAt,content:challenge\.ciphertext/);
+  assert.doesNotMatch(browser,/origin_server_ts:event\.createdAt,content:challenge\.ciphertext/);
+  assert.match(browser,/evidence\.commitment!==await sha256Text/);
+  assert.match(browser,/await journalUpdate\(\[\[key,receipt\],\[intentKey,undefined\],\.\.\.evidenceUpdates\]\)[\s\S]*?if\(receipt\.response\)/);
+  assert.match(contract,/SESSION_CHALLENGE_TTL_MS=10\*60\*1000/);
+  assert.match(browser,/Real chat activation remains unavailable/);
+});
+
+
+test("SAS transport is default off and uses separate authenticated short-lived state",()=>{
+  const route=read("src/app/api/e2ee/sas/route.ts");
+  const store=read("src/lib/e2ee/sas-store.ts");
+  assert.match(read(".env.example"),/E2EE_SAS_ENABLED=false/);
+  assert.match(route,/session\.user\.mfaPending/);
+  assert.match(route,/req\.headers\.get\("origin"\)!==origin/);
+  assert.match(route,/E2EE_SAS_ENABLED!=="true"/);
+  assert.match(store,/verifySasRequest/);
+  assert.match(store,/friendshipGenerationKey/);
+  assert.match(store,/flow\.expiresAt-now/);
+  assert.match(store,/#flow\.events>=32/);
+  assert.doesNotMatch(store,/conversationPolicyKey|setLocalTrust|private-chat:/);
+});
+
+
+test("experimental SAS countdown uses a null-safe expiry without displaying expired comparison controls",()=>{
+  const dialog=read("src/components/security/ExperimentalSasDialog.tsx");
+  assert.match(dialog,/const expiresAt=view\?\.expiresAt\?\?0/);
+  assert.match(dialog,/const expired=expiresAt>0&&expiresAt<=now/);
+  assert.match(dialog,/const active=Boolean\(view&&!expired&&!error/);
+  assert.match(dialog,/active&&expiresAt>0&&<p[^>]*>Expires in \{Math\.max\(0,Math\.ceil\(\(expiresAt-now\)\/1000\)\)\}/);
+  assert.match(dialog,/active&&view\?\.phase==="compare"/);
+  assert.doesNotMatch(dialog,/view\.expiresAt|view\?\.expiresAt>0/);
+});
+
+
+test("SAS controller aborts on close, bounds network waits and guards native transitions",()=>{
+  const browser=read("src/lib/e2ee/browser-enrollment.ts");
+  const dialog=read("src/components/security/ExperimentalSasDialog.tsx");
+  assert.match(browser,/AbortSignal\.any\(\[aborter\.signal,AbortSignal\.timeout\(15_000\)\]\)/);
+  assert.match(browser,/const close=\(\)=>\{closed=true;finishRequested=true;stop\(\);if\(!running\)release\(\)\}/);
+  assert.match(browser,/await verifyIncoming\(item\)\s+if\(await experimentalRoomId\(accountId,target,bounded\(\)\)!==initial\.context\.roomId\)throw Error\([^\n]+\)\s+ensureLive\(\)\s+await machine\.receiveSyncChanges/);
+  assert.match(browser,/ensureLive\(\)\s+const requests=await session\.confirm\(\)/);
+  assert.match(browser,/if\(result\.phase==="done"\|\|result\.phase==="cancelled"\)close\(\)/);
+  assert.match(dialog,/active\?openExperimentalSas\(accountId,peer,deviceId,lifecycle\.signal\):null/);
+  assert.match(dialog,/lifecycle\.abort\(\)/);
+  assert.match(dialog,/if\(action==="confirm"&&\(!visibleBinding\|\|comparedBinding!==visibleBinding\)\)return/);
+  assert.match(dialog,/if\(controller\.current===session\)/);
+  assert.match(dialog,/actionInFlight\.current=true/);
+});
+test("authenticated SAS UI journey is opt-in and requires the dedicated staging fixture",()=>{
+  const workflow=read(".github/workflows/authenticated-staging-validation.yml");
+  const script=read("scripts/staging-e2ee-messages.cjs");
+  assert.match(workflow,/validate_sas requires validate_e2ee/);
+  assert.match(workflow,/CHATAPP_E2EE_VALIDATE_SAS/);
+  assert.match(script,/if\(process\.env\.CHATAPP_E2EE_VALIDATE_SAS==="true"\)await verifySas/);
+  assert.match(script,/info\.sasEnabled,true/);
+  assert.match(script,/button\(a,"Values match"\)\.isEnabled\(\),false/);
+  assert.match(script,/Native SDK verification completed/);
+});
+
+
+test("SAS terminal transport retains replay tombstones and does not re-open cancelled flows",()=>{
+  const store=read("src/lib/e2ee/sas-store.ts");
+  const browser=read("src/lib/e2ee/browser-enrollment.ts");
+  assert.match(store,/e2ee:sas-flow-used:/);
+  assert.match(store,/KEYS\[10\],"1","PX",tonumber\(ARGV\[15\]\)\*2,"NX"/);
+  assert.match(store,/if flow\.terminal then return \{-2,"\{\}"\} end/);
+  assert.match(store,/flow\.terminal="cancelled"/);
+  assert.match(store,/if not ownMac or not peerMac then return/);
+  assert.match(store,/if peerDone then flow\.terminal="completed" end/);
+  assert.match(browser,/transport\("pull",flowId\?\{flowId\}:\{\}\)/);
+  assert.match(browser,/page\.events\.length===1&&page\.events\[0\]\.event\.type==="m\.key\.verification\.cancel"/);
+});
+
+
+test("cancelled SAS delivery distinguishes superseded packets from processed acknowledgements",()=>{
+  const store=read("src/lib/e2ee/sas-store.ts");
+  assert.match(store,/if item\.superseded then return \{-2,"\{\}"\} end/);
+  assert.match(store,/if item\.superseded or item\.fingerprint~=record\.fingerprint/);
+  assert.match(store,/if not item\.acknowledged then item\.superseded=true end/);
+  const staging=read("scripts/staging-e2ee-messages.cjs");
+  assert.match(staging,/assert\.notEqual\(positiveFlow,negativeFlow/);
+  assert.match(staging,/advance\(a,"Values do not match","Verification cancelled"\)/);
+  assert.match(staging,/assert\.equal\(aborted,1/);
+  assert.match(staging,/navigator\.locks\.request\(lock\.name,\{ifAvailable:true\}/);
+});
+
+
+test("SAS comparison approvals cannot be reused for changed visible values",()=>{
+  const browser=read("src/lib/e2ee/browser-enrollment.ts");
+  const dialog=read("src/components/security/ExperimentalSasDialog.tsx");
+  assert.match(dialog,/setComparedBinding\(e\.target\.checked\?visibleBinding:null\)/);
+  assert.match(dialog,/comparedBinding===visibleBinding/);
+  assert.match(browser,/!matchesSasComparison\(state,comparedBinding\)/);
+  assert.match(browser,/const comparison:SasView=\{\.\.\.base,phase:"compare",emoji,decimals\}/);
+});
+
+
+test("staging SAS loss test commits before aborting and never replays the native request",()=>{
+  const script=read("scripts/staging-e2ee-messages.cjs");
+  assert.match(script,/assert\.equal\(response\.status\(\),202,"Lost-response fixture must commit first"\)/);
+  assert.match(script,/committed\+\+;\s+await route\.abort\("failed"\)/);
+  assert.match(script,/assert\.equal\(attempts,1,"Ambiguous committed verification request must not be replayed"\)/);
+  assert.match(script,/advance\(b,"Cancel verification","Verification cancelled"\)/);
+});
+
+
+test("SAS settings and controller are scoped to an observed complete authentication session",()=>{
+  const ui=read("src/components/security/EncryptionDeviceSettings.tsx");
+  const browser=read("src/lib/e2ee/browser-enrollment.ts");
+  const route=read("src/app/api/e2ee/devices/route.ts");
+  assert.match(ui,/useSession\(\)/);
+  assert.match(ui,/SessionEncryptionDeviceSettings key=\{identity\}/);
+  assert.match(ui,/sasSessionIdentity\(data\.accountId,data\.authVersion,data\.authenticatedAt\)!==sessionIdentity/);
+  assert.match(route,/authenticatedAt: session\.user\.authenticatedAt/);
+  assert.match(browser,/sasSessionIdentity\(account\.accountId,account\.authVersion,account\.authenticatedAt\)!==sessionIdentity/);
+  assert.match(browser,/if\(expiresAt>0&&expiresAt!==serverExpiry\)throw/);
+  assert.match(browser,/window\.setTimeout\(stop,Math\.max\(0,sasEffectiveExpiry\(deadline,expiresAt\)-Date\.now\(\)\)\)/);
+  assert.match(read("src/components/security/ExperimentalSasDialog.tsx"),/controller\.current=null\s+session\?\.close\(\)\s+setComparedBinding\(null\)/);
+});
+
+
+test("direct chat-list notifications are metadata-only and fail closed on policy uncertainty",()=>{
+  const send=read("src/app/api/message/send/route.ts");
+  const list=read("src/components/dashboardLayout/ChatList.tsx");
+  const toast=read("src/common/UnseenChatToast/index.tsx");
+  assert.match(send,/private-user:\$\{friendId\}:chats[\s\S]*?id: message\.id,\s*senderId: message\.senderId,\s*receiverId: message\.receiverId,\s*timestamp: message\.timestamp/);
+  assert.match(list,/message\.receiverId !== sessionId/);
+  assert.match(list,/requireLegacyMode\(security\)/);
+  assert.match(list,/notificationAbort\.abort\(\)/);
+  assert.match(list,/New message — open conversation to view/);
+  assert.match(list,/senderImg=\{isGroup \? message\.senderImg : ''\}/);
+  assert.match(list,/await axios\.post\('\/api\/message\/read'[\s\S]*?setUnreadCounts/);
+  assert.match(toast,/requireLegacyMode\(await fetchChatEncryptionStatus\(resolvedChatId/);
+});
+
+
+test("experimental ciphertext delivery uses only an account-scoped wakeup and bounded foreground refresh",()=>{
+  const route=read("src/app/api/e2ee/experimental-messages/route.ts");
+  const ui=read("src/components/Chat/ExperimentalConversation.tsx");
+  const auth=read("src/app/api/pusher/auth/route.ts");
+  assert.match(route,/if\(!receipt\.duplicate\)/);
+  assert.match(route,/pusherServer\.trigger\(e2eeWakeupChannel\(body\.peerAccountId\),E2EE_WAKEUP_EVENT,\{version:1\}\)/);
+  assert.match(auth,/isOwnE2eeWakeupChannel\(channelName, session\.user\.id\)/);
+  assert.match(ui,/e2eeWakeupSchema\.safeParse\(raw\)\.success/);
+  assert.match(ui,/window\.setInterval\(schedule,30000\)/);
+  assert.match(ui,/owner\.abort\(\)/);
+  assert.match(ui,/inFlight\.current/);
+  assert.match(ui,/ActiveExperimentalConversation key=\{JSON\.stringify\(\[identity,props\.peerId\]\)\}/);
+});
+
+
+test("legacy media tokens require conversation scope and policy rechecks before issuance",()=>{
+  const route=read("src/app/api/upload/route.ts");
+  const helper=read("src/lib/mediaUpload.ts");
+  const input=read("src/components/Chat/ChatInput.tsx");
+  assert.match(route,/parseLegacyUploadScope\(clientPayload\)/);
+  assert.equal((route.match(/await db\.exists\(conversationPolicyKey\(chatId\)\)/g)||[]).length,2);
+  assert.match(route,/hasCurrentChatAccess\(db, chatId, session\.user\.id\)/);
+  assert.match(route,/session\.user\.mfaPending/);
+  assert.match(helper,/clientPayload: JSON\.stringify\(scope\)/);
+  assert.equal((input.match(/uploadMedia\(file, chatId\)/g)||[]).length,2);
+  assert.match(input,/uploadMedia\(attachment\.file, chatId\)/);
+});
+
+
+test("room-key batch persists native transition intent and atomically publishes readiness",()=>{
+  const browser=read("src/lib/e2ee/browser-enrollment.ts");
+  assert.match(browser,/packet\.progress="marking"\s+await journalWrite\(key,batch\)\s+await machine\.markRequestAsSent\(packet\.requestId,sdk\.RequestType\.ToDevice,"\{\}"\)\s+packet\.progress="marked"\s+await journalWrite\(key,batch\)/);
+  assert.match(browser,/batch\.stage="finalizing"\s+await journalWrite\(key,batch\)/);
+  assert.match(browser,/await journalUpdate\(\[\[markerKey,\{sessionId:marker\.session_id,[^\n]+\],\[key,undefined\]\]\)/);
+  assert.match(browser,/if\(packet\.progress==="marked"\)continue/);
+  assert.match(browser,/roomKeyRecoveryDecision\(batch,recoverInterrupted\)/);
+  assert.match(browser,/await machine\.invalidateGroupSession\(room\)/);
+});
+
+
+test("inbound interrupted decryptions cannot be replayed or falsely acknowledged",()=>{
+  const browser=read("src/lib/e2ee/browser-enrollment.ts");
+  const store=read("src/lib/e2ee/device-event-store.ts");
+  assert.match(browser,/if\(!receipt&&intent\)throw new Error/);
+  assert.match(browser,/await journalWrite\(intentKey,\{fingerprint:event\.fingerprint,expiresAt:event\.expiresAt,state:"processing"\}\)[\s\S]*?await machine\.receiveSyncChangesMsc4186/);
+  assert.match(browser,/if\(receipt\|\|!intent\)continue/);
+  assert.match(browser,/generation,"discard",\{eventId:event\.eventId,fingerprint:event\.fingerprint\}/);
+  assert.match(store,/item\.state~="pending" and item\.state~=terminal/);
+  assert.match(store,/item\.fingerprint~=ARGV\[15\]/);
 });

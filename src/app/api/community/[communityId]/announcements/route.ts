@@ -1,3 +1,5 @@
+import { communityLegacyBlocked, communityLegacyPolicyKeys } from "@/lib/community-legacy-policy"
+import { conversationPolicyKey, PLAINTEXT_POLICY_ERROR } from "@/lib/e2ee/conversation-policy"
 import { authOptions } from "@/lib/auth"
 import { db } from "@/lib/db"
 import { getServerSession } from "next-auth"
@@ -23,6 +25,16 @@ const appendAnnouncement = `
 -- community-announcement-cas-v1
 local current = redis.call("GET", KEYS[1])
 if current ~= ARGV[1] then return 0 end
+local linkedIds=cjson.decode(current).groupIds or {}
+local seen={}
+local count=0
+for _,id in ipairs(linkedIds) do
+  if not seen[id] then seen[id]=true;count=count+1 end
+end
+if #KEYS<2+count then return -2 end
+for index=#KEYS-count+1,#KEYS do
+  if redis.call("EXISTS",KEYS[index])==1 then return -2 end
+end
 local deliveries = cjson.decode(ARGV[3])
 local prior = redis.call("GET", KEYS[2])
 if prior then return 2 end
@@ -89,11 +101,12 @@ export async function GET(req: Request, { params }: { params: Promise<{ communit
   const session = await getServerSession(authOptions)
   const userId = session?.user?.id
   const isSuperAdmin = Boolean(session?.user?.isSuperAdmin)
-  if (!userId) return Response.json({ message: "Unauthorized" }, { status: 401 })
+  if (!userId || session?.user?.mfaPending) return Response.json({ message: "Unauthorized" }, { status: 401 })
   const raw = await db.get(`community:${communityId}`)
   if (!raw) return Response.json({ message: "Community not found" }, { status: 404 })
   const community = decode<any>(raw)
   if (!(community.memberIds || []).includes(userId) && !isSuperAdmin) return Response.json({ message: "Not a community member" }, { status: 403 })
+  if(await communityLegacyBlocked(community.groupIds))return Response.json({message:PLAINTEXT_POLICY_ERROR},{status:409})
   const attachmentId = new URL(req.url).searchParams.get("attachment")
   if (attachmentId !== null) {
     if (!/^[A-Za-z0-9_-]{16,64}$/.test(attachmentId)) return new Response("Not found", { status: 404 })
@@ -113,12 +126,14 @@ export async function GET(req: Request, { params }: { params: Promise<{ communit
       const latestRaw = await db.get(`community:${communityId}`)
       if (!latestRaw || stored.expiresAt <= Date.now()) return new Response("Attachment expired or unavailable", { status: 404 })
       if (!isSuperAdmin && !(decode<any>(latestRaw).memberIds || []).includes(userId)) return new Response("Forbidden", { status: 403 })
+      if(await communityLegacyBlocked(decode<any>(latestRaw).groupIds))return new Response(PLAINTEXT_POLICY_ERROR,{status:409})
       const filename = stored.fileName.replace(/[^a-zA-Z0-9._ -]/g, "_")
       return new Response(new Uint8Array(bytes), { headers: { "Content-Type": "application/octet-stream", "Content-Disposition": 'attachment; filename="' + filename + '"', "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff" } })
     } catch {
       return new Response("Attachment unavailable", { status: 503 })
     }
   }
+  if(await communityLegacyBlocked(community.groupIds))return Response.json({message:PLAINTEXT_POLICY_ERROR},{status:409})
   return Response.json({ announcements: (community.announcements || []).slice(-100).reverse() }, {headers: {"Cache-Control":"private, no-store"}})
 }
 
@@ -129,12 +144,13 @@ export async function POST(req: Request, { params }: { params: Promise<{ communi
   const session = await getServerSession(authOptions)
   const userId = session?.user?.id
   const isSuperAdmin = Boolean(session?.user?.isSuperAdmin)
-  if (!userId) return Response.json({ message: "Unauthorized" }, { status: 401 })
+  if (!userId || session?.user?.mfaPending) return Response.json({ message: "Unauthorized" }, { status: 401 })
   // Authorize and rate-limit before reading potentially expensive multipart data.
   const initialRaw = await db.get(`community:${communityId}`)
   if (!initialRaw) return Response.json({ message: "Community not found" }, { status: 404 })
   const initial = decode<any>(initialRaw)
   if (!isSuperAdmin && (!(initial.memberIds || []).includes(userId) || !(initial.adminIds || [initial.ownerId]).includes(userId))) return Response.json({ message: "Only community admins can post announcements" }, { status: 403 })
+  if(await communityLegacyBlocked(initial.groupIds))return Response.json({message:PLAINTEXT_POLICY_ERROR},{status:409})
   const quota = await rateLimit(userId, "community-broadcast", { limit: 10, windowSeconds: 60 })
   if (!quota.success) return Response.json({ message: "Too many announcements" }, { status: 429 })
   let input: unknown
@@ -175,10 +191,13 @@ export async function POST(req: Request, { params }: { params: Promise<{ communi
     if (!(community.memberIds || []).includes(userId) && !isSuperAdmin) return Response.json({ message: "Not a community member" }, { status: 403 })
     if (!(community.adminIds || [community.ownerId]).includes(userId) && !isSuperAdmin) return Response.json({ message: "Only community admins can post announcements" }, { status: 403 })
 
+    const policyKeys=communityLegacyPolicyKeys(community.groupIds)
+    if(!policyKeys||await communityLegacyBlocked(community.groupIds))return Response.json({message:PLAINTEXT_POLICY_ERROR},{status:409})
     const prior = await db.get(dedupeKey)
     if (prior) {
       const announcement = decode<any>(prior)
       if (announcement.text !== parsed.data.text || (announcement.attachment?.digest || "") !== (metadata?.digest || "") || (announcement.attachment?.fileName || "") !== (metadata?.fileName || "")) return Response.json({ message: "Request ID already used" }, { status: 409 })
+      if(await communityLegacyBlocked(community.groupIds))return Response.json({message:PLAINTEXT_POLICY_ERROR},{status:409})
       return Response.json({ success: true, announcement })
     }
     const announcement = {
@@ -248,11 +267,15 @@ export async function POST(req: Request, { params }: { params: Promise<{ communi
       keys.push(attachmentKey(communityId, storedAttachment.id), "media:orphans", "community:attachment-expiry")
       args.push(JSON.stringify(storedAttachment), String(keys.length - 2), String(keys.length - 1), String(keys.length))
     }
+    keys.push(...policyKeys)
     const result = await db.eval(appendAnnouncement, keys, args)
+    if(Number(result)===-2)return Response.json({message:PLAINTEXT_POLICY_ERROR},{status:409})
     if (Number(result) === 2) continue
     if (Number(result) === -1) return Response.json({ message: "Broadcast storage unavailable" }, { status: 503 })
     if (Number(result) === 1) {
+      if(await communityLegacyBlocked(community.groupIds))return Response.json({message:PLAINTEXT_POLICY_ERROR},{status:409})
       await Promise.allSettled(deliveries.map(async delivery => {
+        if(await db.exists(conversationPolicyKey(delivery.chatId)))return
         await pusherServer.trigger(toPusherKey(`private-chat:${delivery.chatId}`), "incoming-message", JSON.parse(delivery.message))
         await db.zrem(`chat:${delivery.chatId}:delivery:outbox`, delivery.outbox)
       }))
@@ -266,6 +289,7 @@ export async function POST(req: Request, { params }: { params: Promise<{ communi
           console.warn("[community-broadcast] wake-up failed; notifications retained")
         }
       }
+      if(await communityLegacyBlocked(community.groupIds))return Response.json({message:PLAINTEXT_POLICY_ERROR},{status:409})
       return Response.json({ success: true, announcement, deliveredGroups: deliveries.length }, { status: 201 })
     }
   }

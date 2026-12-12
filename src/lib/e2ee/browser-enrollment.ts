@@ -1,0 +1,1110 @@
+"use client"
+
+import { validateEnrollmentStatement, type EnrollmentPublicIdentity, type EnrollmentChallenge } from "./enrollment-contract"
+import { comparePublicIdentity, publicIdentityCode, comparisonStatus, type IdentityPin } from "./identity-comparison"
+import { distributionStatement, validateDeviceQuery, validatePrekeyClaim, type DistributionProof } from "./distribution-contract"
+import {sasSessionIdentity,sasEffectiveExpiry,matchesSasComparison,sasComparisonBinding,extractSasEvent,sasRequestSchema,sasStatement,sasEventIdentity,validateSasPull,reconstructSasSend,sasQueueReceipt,type SasProof,type SasEvent,type QueuedSas} from "./sas-contract"
+import { consentRequestSchema,consentStatement,consentStatusSchema,type ConsentProof,type ConsentStatus } from "./consent-contract"
+import { experimentalMessageRequestSchema, experimentalMessageStatement, experimentalMessageIdentity, experimentalRoomInput, experimentalRoomContextSchema, megolmCiphertextSchema, testMessageContent, validateExperimentalHistory, reconstructExperimentalSend, EXPERIMENTAL_MESSAGE_RETENTION_MS, type ExperimentalMessageProof, type ExperimentalSend, type ExperimentalHistoryEvent } from "./message-contract"
+import { SESSION_CHALLENGE_TYPE,SESSION_RECEIPT_TYPE,SESSION_CHALLENGE_TTL_MS,sessionChallengeMetadata,sessionSecretSchema,sessionEvidenceSchema,sessionCommitmentInput,sameSession,validateSessionChallenge,sessionEvidenceCurrent,type SessionEvidence,type SessionSecret } from "./session-readiness"
+import { roomKeyRecoveryDecision,type RoomKeyPacketProgress,type RoomKeyBatchStage } from "./room-key-recovery"
+import { DEVICE_PROBE_TYPE, DEVICE_EVENT_RETENTION_MS, deviceProbeContent, deviceEventStatement, deviceEventIdentity, deviceEventRequestSchema, validateDeviceInbox, reconstructSendProof, olmEventContent, extractOlmEnvelope, validateRoomKeyPackets, validateTestRoomKey, type DeviceEventProof, type DeviceEnvelope, type QueuedDeviceEvent } from "./device-event-contract"
+
+type LocalDevice = { scope: string; deviceId: string; storeSecret: string }
+type RemoteDevice = EnrollmentPublicIdentity & { revokedAt: number | null }
+const DB_NAME = "chatplus-e2ee-local-devices"
+const STORE = "identities"
+const COMPARISONS = "identity-comparisons"
+const EVENT_JOURNAL = "device-event-journal"
+
+const hex = (bytes: Uint8Array) => Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("")
+async function accountScope(accountId: string) {
+  if (!window.isSecureContext || !crypto.subtle || !window.indexedDB || !navigator.locks) throw new Error("This browser does not support secure enrollment storage and locking.")
+  return hex(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify([location.origin, accountId])))))
+}
+function openDatabase(): Promise<IDBDatabase> {
+  return new Promise((resolve, reject) => {
+    const request = indexedDB.open(DB_NAME, 3)
+    request.onupgradeneeded = () => {
+      if (!request.result.objectStoreNames.contains(STORE)) request.result.createObjectStore(STORE, { keyPath: "scope" })
+      if (!request.result.objectStoreNames.contains(COMPARISONS)) request.result.createObjectStore(COMPARISONS)
+      if (!request.result.objectStoreNames.contains(EVENT_JOURNAL)) request.result.createObjectStore(EVENT_JOURNAL)
+    }
+    request.onsuccess = () => resolve(request.result)
+    request.onerror = () => reject(new Error("Unable to access local encryption storage."))
+    request.onblocked = () => reject(new Error("Close other ChatPlus tabs and retry."))
+  })
+}
+async function localRecord(scope: string, create: boolean): Promise<LocalDevice | null> {
+  const db = await openDatabase()
+  try {
+    return await new Promise((resolve, reject) => {
+      const transaction = db.transaction(STORE, create ? "readwrite" : "readonly")
+      const store = transaction.objectStore(STORE)
+      const get = store.get(scope)
+      let result: LocalDevice | null = null
+      get.onsuccess = () => {
+        result = get.result || null
+        if (result && (result.scope !== scope || !/^[a-f0-9]{32}$/.test(result.deviceId) || !/^[a-f0-9]{64}$/.test(result.storeSecret))) { transaction.abort(); return }
+        if (!result && create) {
+          result = { scope, deviceId: hex(crypto.getRandomValues(new Uint8Array(16))), storeSecret: hex(crypto.getRandomValues(new Uint8Array(32))) }
+          store.add(result)
+        }
+      }
+      transaction.oncomplete = () => resolve(result)
+      transaction.onabort = transaction.onerror = () => reject(new Error("Unable to persist local device identity."))
+    })
+  } finally { db.close() }
+}
+async function request(body?: object, signal?: AbortSignal) {
+  const response = await fetch("/api/e2ee/devices", {
+    cache: "no-store", credentials: "same-origin", signal,
+    ...(body ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : {}),
+  })
+  const data = await response.json()
+  if (!response.ok) throw new Error(data.message || "Device enrollment failed.")
+  return data
+}
+
+// No registration on page load. Private SDK state and its randomly generated
+// store passphrase stay in this origin's IndexedDB. This is NOT protection
+// against malicious same-origin scripts or a compromised browser profile.
+export async function enrollCurrentBrowser(accountId: string, name: string): Promise<EnrollmentPublicIdentity> {
+  const label = name.trim()
+  if (!label || label.length > 64) throw new Error("Enter a device name up to 64 characters.")
+  const scope = await accountScope(accountId)
+  return navigator.locks.request("chatplus-e2ee:" + scope, async () => {
+    const directory = await request()
+    if (directory.enabled !== true || directory.accountId !== accountId || !Array.isArray(directory.devices)) throw new Error("Encryption enrollment is not available for this account.")
+    const record = await localRecord(scope, true)
+    if (!record) throw new Error("Local device identity is unavailable.")
+    // The account mapping is deterministic, origin-scoped and does not use
+    // display names/emails as Matrix IDs.
+    const sdk = await import("@matrix-org/matrix-sdk-crypto-wasm")
+    await sdk.initAsync()
+    const matrixUser = "@u_" + scope + ":chatplus.invalid"
+    const machine = await sdk.OlmMachine.initialize(new sdk.UserId(matrixUser), new sdk.DeviceId(record.deviceId), "chatplus-e2ee-" + scope, record.storeSecret)
+    try {
+      const identity: EnrollmentPublicIdentity = {
+        deviceId: record.deviceId, name: label,
+        ed25519: machine.identityKeys.ed25519.toBase64(), curve25519: machine.identityKeys.curve25519.toBase64(),
+      }
+      const existing = (directory.devices as RemoteDevice[]).find(device => device.deviceId === record.deviceId)
+      if (existing) {
+        if (existing.revokedAt !== null) throw new Error("This browser identity is revoked. Do not reuse it.")
+        if (existing.ed25519 !== identity.ed25519 || existing.curve25519 !== identity.curve25519) throw new Error("The registered device keys differ from local keys. Enrollment stopped.")
+        return { ...identity, name: existing.name }
+      }
+      const challenge: EnrollmentChallenge = await request({ action: "challenge", device: identity })
+      const statement = validateEnrollmentStatement(challenge, accountId, location.origin, identity)
+      const signatures = await machine.sign(statement)
+      const signature = signatures.getSignature(new sdk.UserId(matrixUser), new sdk.DeviceKeyId("ed25519:" + record.deviceId))
+      if (!signature) throw new Error("Unable to sign enrollment challenge.")
+      const enrolled = await request({ action: "register", challengeId: challenge.challengeId, signature: signature.toBase64() })
+      if (enrolled.success !== true || enrolled.trust !== "unverified") throw new Error("Unexpected registration result.")
+      return identity
+    } finally { machine.close() }
+  })
+}
+
+type IdentitySnapshot = { localIdentity: EnrollmentPublicIdentity | null; code: string; comparisons: Record<string, ReturnType<typeof comparisonStatus>> }
+
+async function readPins(scope: string, deviceId: string, peerScope?: string): Promise<IdentityPin[]> {
+  const db = await openDatabase()
+  try {
+    return await new Promise((resolve, reject) => {
+      const tx = db.transaction(COMPARISONS, "readonly")
+      const get = tx.objectStore(COMPARISONS).get(peerScope ? JSON.stringify([scope, deviceId, peerScope]) : JSON.stringify([scope, deviceId]))
+      get.onsuccess = () => resolve(Array.isArray(get.result) ? get.result : [])
+      get.onerror = () => reject(new Error("Unable to load local identity comparisons."))
+    })
+  } finally { db.close() }
+}
+async function writePins(scope: string, deviceId: string, pins: IdentityPin[], peerScope?: string) {
+  const db = await openDatabase()
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(COMPARISONS, "readwrite")
+      tx.objectStore(COMPARISONS).put(pins, peerScope ? JSON.stringify([scope, deviceId, peerScope]) : JSON.stringify([scope, deviceId]))
+      tx.oncomplete = () => resolve()
+      tx.onabort = tx.onerror = () => reject(new Error("Unable to save local identity comparisons."))
+    })
+  } finally { db.close() }
+}
+
+// Read only existing browser identities. Never create a new device or send
+// private keys when inspecting/comparing the directory. Require the current
+// browser's actual SDK keys to match its active registry entry.
+async function withRegisteredBrowser<T>(accountId: string, fn: (scope: string, identity: EnrollmentPublicIdentity, devices: RemoteDevice[], machine: import("@matrix-org/matrix-sdk-crypto-wasm").OlmMachine, authVersion: number, authenticatedAt: number) => Promise<T>, exclusiveNow=false, signal?:AbortSignal): Promise<T | null> {
+  const scope = await accountScope(accountId)
+  return navigator.locks.request("chatplus-e2ee:" + scope, {ifAvailable:exclusiveNow}, async lock => {
+    if(!lock)throw new Error("Another encryption operation or verification is active. Close it and retry.")
+    signal?.throwIfAborted()
+    const directory = await request(undefined,signal)
+    signal?.throwIfAborted()
+    if (directory.enabled !== true || directory.accountId !== accountId || !Array.isArray(directory.devices)) throw new Error("Encryption registry is unavailable for this account.")
+    const devices = directory.devices as RemoteDevice[]
+    const record = await localRecord(scope, false)
+    if (!record) return null
+    const own = devices.find(device => device.deviceId === record.deviceId)
+    if (!own || own.revokedAt !== null) return null
+    const sdk = await import("@matrix-org/matrix-sdk-crypto-wasm")
+    await sdk.initAsync()
+    const machine = await sdk.OlmMachine.initialize(new sdk.UserId("@u_" + scope + ":chatplus.invalid"), new sdk.DeviceId(record.deviceId), "chatplus-e2ee-" + scope, record.storeSecret)
+    try {
+      const identity = { deviceId: record.deviceId, name: own.name, ed25519: machine.identityKeys.ed25519.toBase64(), curve25519: machine.identityKeys.curve25519.toBase64() }
+      if (own.ed25519 !== identity.ed25519 || own.curve25519 !== identity.curve25519) throw new Error("Local browser keys do not match the registry. Verification stopped.")
+      machine.roomKeyRequestsEnabled = false
+      machine.roomKeyForwardingEnabled = false
+      return await fn(scope, identity, devices, machine, directory.authVersion, directory.authenticatedAt)
+    } finally { machine.close() }
+  })
+}
+
+export async function inspectBrowserIdentity(accountId: string): Promise<IdentitySnapshot> {
+  return await withRegisteredBrowser(accountId, async (scope, identity, devices) => {
+    const pins = await readPins(scope, identity.deviceId)
+    const comparisons = Object.fromEntries(devices.filter(device => device.deviceId !== identity.deviceId).map(device => [device.deviceId, comparisonStatus(device, pins.find(pin => pin.deviceId === device.deviceId))]))
+    return { localIdentity: identity, code: publicIdentityCode(scope, identity), comparisons }
+  }) ?? { localIdentity: null, code: "", comparisons: {} }
+}
+
+export async function saveIdentityComparison(accountId: string, targetId: string, code: string) {
+  const result = await withRegisteredBrowser(accountId, async (scope, identity, devices) => {
+    const target = devices.find(device => device.deviceId === targetId)
+    if (!target) throw new Error("Device registration not found.")
+    const pins = await readPins(scope, identity.deviceId)
+    const previous = pins.find(pin => pin.deviceId === targetId)
+    const pin = comparePublicIdentity(scope, identity.deviceId, target, code, previous)
+    await writePins(scope, identity.deviceId, [...pins.filter(item => item.deviceId !== targetId), pin])
+    return true
+  })
+  if (!result) throw new Error("Register this browser before comparing identities.")
+}
+
+export async function forgetIdentityComparison(accountId: string, targetId: string) {
+  const result = await withRegisteredBrowser(accountId, async (scope, identity) => {
+    const pins = await readPins(scope, identity.deviceId)
+    await writePins(scope, identity.deviceId, pins.filter(pin => pin.deviceId !== targetId))
+    return true
+  })
+  if (!result) throw new Error("Register this browser before managing comparisons.")
+}
+
+
+// Publish only the SDK's pending initial public-key request. Never acknowledge
+// an upload locally until the server has durably accepted the signed bundle.
+export async function publishBrowserInitialKeys(accountId: string) {
+  const result = await withRegisteredBrowser(accountId, async (_scope, identity, _devices, machine) => {
+    const sdk = await import("@matrix-org/matrix-sdk-crypto-wasm")
+    const pending = (await machine.outgoingRequests()).find(req => req instanceof sdk.KeysUploadRequest)
+    if (!pending) return "No pending key upload."
+    if (!(pending instanceof sdk.KeysUploadRequest) || !pending.id) throw new Error("Invalid SDK key request.")
+    const bundle = JSON.parse(pending.body)
+    if (bundle.device_keys?.device_id !== identity.deviceId || !Object.keys(bundle.one_time_keys || {}).length) throw new Error("Only initial device-key publication is supported. Replenishment is not active.")
+    const response = await fetch("/api/e2ee/keys", { method: "POST", credentials: "same-origin", cache: "no-store", headers: { "Content-Type": "application/json" }, body: pending.body })
+    const data = await response.json()
+    if (!response.ok) throw new Error(data.message || "Unable to publish initial keys.")
+    const remaining = data.one_time_key_counts?.signed_curve25519
+    if (data.encryptionActive !== false || !Number.isInteger(remaining) || remaining < 0 || remaining > 100) throw new Error("Unexpected key publication response.")
+    await machine.markRequestAsSent(pending.id, pending.type, JSON.stringify({ one_time_key_counts: data.one_time_key_counts }))
+    return "Initial public keys published. Message encryption remains inactive."
+  })
+  if (result === null) throw new Error("Register this browser first.")
+  return result
+}
+
+type Machine = import("@matrix-org/matrix-sdk-crypto-wasm").OlmMachine
+export type PeerDevice = EnrollmentPublicIdentity & { comparison: ReturnType<typeof comparisonStatus> }
+
+async function signedDistribution(machine: Machine, scope: string, accountId: string, authVersion: number, senderDeviceId: string, targetAccountId: string, generation: string, action: "query" | "claim", targetDeviceId?: string, signal?:AbortSignal): Promise<unknown> {
+  if (!Number.isSafeInteger(authVersion) || authVersion < 0 || !/^[A-Za-z0-9_-]{1,128}$/.test(targetAccountId) || targetAccountId === accountId) throw new Error("Invalid peer account or session.")
+  const sdk = await import("@matrix-org/matrix-sdk-crypto-wasm")
+  const proof: DistributionProof = { action, senderDeviceId, targetAccountId, generation, timestamp: Date.now(), nonce: hex(crypto.getRandomValues(new Uint8Array(32))), ...(targetDeviceId ? { targetDeviceId } : {}) }
+  const statement = distributionStatement(location.origin, accountId, authVersion, proof)
+  const signature = (await machine.sign(statement)).getSignature(new sdk.UserId("@u_" + scope + ":chatplus.invalid"), new sdk.DeviceKeyId("ed25519:" + senderDeviceId))
+  if (!signature) throw new Error("Unable to sign key request.")
+  const response = await fetch("/api/e2ee/key-distribution", { method: "POST", credentials: "same-origin", cache: "no-store", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...proof, signature: signature.toBase64() }), signal })
+  const data = await response.json()
+  if (!response.ok) throw new Error(data.message || "Key distribution unavailable.")
+  return data
+}
+
+async function queryPeer(machine: Machine, scope: string, identity: EnrollmentPublicIdentity, accountId: string, authVersion: number, target: string, signal?:AbortSignal) {
+  signal?.throwIfAborted()
+  const sdk = await import("@matrix-org/matrix-sdk-crypto-wasm")
+  const peerScope = await accountScope(target)
+  const user = "@u_" + peerScope + ":chatplus.invalid"
+  const context=await experimentalRoomContext(accountId,target,signal)
+  const raw = await signedDistribution(machine, scope, accountId, authVersion, identity.deviceId, target, context.generation, "query",undefined,signal)
+  signal?.throwIfAborted()
+  const result = validateDeviceQuery(raw, user)
+  const pending = machine.queryKeysForUsers([new sdk.UserId(user)])
+  if (!pending.id) throw new Error("Missing SDK query request.")
+  await machine.markRequestAsSent(pending.id, pending.type, JSON.stringify(result))
+  const pins = await readPins(scope, identity.deviceId, peerScope)
+  const devices: PeerDevice[] = []
+  for (const [deviceId, bundle] of Object.entries(result.device_keys[user])) {
+    const device = await machine.getDevice(new sdk.UserId(user), new sdk.DeviceId(deviceId))
+    if (!device || device.ed25519Key?.toBase64() !== bundle.keys["ed25519:" + deviceId] ||
+        device.curve25519Key?.toBase64() !== bundle.keys["curve25519:" + deviceId]) throw new Error("SDK rejected peer identity.")
+    const entry = { deviceId, name: deviceId, ed25519: bundle.keys["ed25519:" + deviceId], curve25519: bundle.keys["curve25519:" + deviceId], revokedAt: null }
+    devices.push({ ...entry, comparison: comparisonStatus(entry, pins.find(pin => pin.deviceId === deviceId)) })
+  }
+  return { peerScope, user, devices, pins, context }
+}
+
+export async function inspectPeerDevices(accountId: string, target: string): Promise<PeerDevice[]> {
+  const result = await withRegisteredBrowser(accountId, async (scope, identity, _devices, machine, version) =>
+    (await queryPeer(machine, scope, identity, accountId, version, target)).devices)
+  if (!result) throw new Error("Register this browser first.")
+  return result
+}
+
+export async function comparePeerDevice(accountId: string, target: string, deviceId: string, code: string) {
+  const result = await withRegisteredBrowser(accountId, async (scope, identity, _devices, machine, version) => {
+    const peer = await queryPeer(machine, scope, identity, accountId, version, target)
+    const device = peer.devices.find(item => item.deviceId === deviceId)
+    if (!device) throw new Error("Peer device is unavailable.")
+    const pin = comparePublicIdentity(peer.peerScope, "", { ...device, revokedAt: null }, code, peer.pins.find(item => item.deviceId === deviceId))
+    await writePins(scope, identity.deviceId, [...peer.pins.filter(item => item.deviceId !== deviceId), pin], peer.peerScope)
+    return true
+  })
+  if (!result) throw new Error("Register this browser first.")
+}
+
+// Establish Olm sessions only for independently compared devices. Never share
+// room keys or send messages in this experimental preparation operation.
+export async function preparePeerSessions(accountId: string, target: string) {
+  const result = await withRegisteredBrowser(accountId, async (scope, identity, _devices, machine, version) => {
+    const sdk = await import("@matrix-org/matrix-sdk-crypto-wasm")
+    const peer = await queryPeer(machine, scope, identity, accountId, version, target)
+    if (!peer.devices.length || peer.devices.some(device => device.comparison !== "matched")) throw new Error("Independently compare every active peer device before preparing sessions.")
+    const pending = await machine.getMissingSessions([new sdk.UserId(peer.user)])
+    if (!pending) return "No missing peer sessions. Message encryption remains inactive."
+    if (!pending.id) throw new Error("Missing SDK claim request.")
+    const body = JSON.parse(pending.body)
+    const requested = body.one_time_keys?.[peer.user]
+    if (!requested || Object.keys(body.one_time_keys).length !== 1 || !Object.keys(requested).length ||
+        Object.entries(requested).some(([id, algorithm]) => algorithm !== "signed_curve25519" || !peer.devices.some(device => device.deviceId === id))) throw new Error("SDK requested an unexpected or unverified device.")
+    const claimed: Record<string, unknown> = Object.create(null)
+    for (const id of Object.keys(requested)) {
+      const raw = await signedDistribution(machine, scope, accountId, version, identity.deviceId, target, peer.context.generation, "claim", id)
+      claimed[id] = validatePrekeyClaim(raw, peer.user, id)
+    }
+    if(await experimentalRoomId(accountId,target)!==peer.context.roomId)throw new Error("Friendship changed during session preparation.")
+    await machine.markRequestAsSent(pending.id, pending.type, JSON.stringify({ one_time_keys: { [peer.user]: claimed }, failures: {} }))
+    // SDK can reject an invalid prekey signature without throwing. Re-check
+    // missing sessions rather than reporting success on HTTP 200 alone.
+    if (await machine.getMissingSessions([new sdk.UserId(peer.user)])) throw new Error("SDK still requires peer sessions. No messages were sent.")
+    return "Peer session preparation completed. Message encryption remains inactive."
+  })
+  if (result === null) throw new Error("Register this browser first.")
+  return result
+}
+
+
+// Foreground maintenance only, after explicit initial publication. Use the
+// server's current inventory to drive the SDK, not hand-generated prekeys.
+// The per-account Web Lock in withRegisteredBrowser serializes tabs.
+export async function replenishBrowserKeys(accountId: string): Promise<string> {
+  const result = await withRegisteredBrowser(accountId, async (_scope, identity, _devices, machine) => {
+    const sdk = await import("@matrix-org/matrix-sdk-crypto-wasm")
+    const status = await fetch("/api/e2ee/keys?deviceId=" + encodeURIComponent(identity.deviceId), { cache: "no-store", credentials: "same-origin" })
+    const data = await status.json()
+    if (!status.ok) throw new Error(data.message || "Unable to check public key inventory.")
+    if (data.encryptionActive !== false || typeof data.published !== "boolean") throw new Error("Unexpected public key status.")
+    if (!data.published) return "Publish initial public keys first."
+    const count = data.one_time_key_counts?.signed_curve25519
+    if (!Number.isInteger(count) || count < 0 || count > 100) throw new Error("Invalid public key inventory.")
+    await machine.receiveSyncChanges("[]", new sdk.DeviceLists(), new Map([["signed_curve25519", count]]))
+    const pending = (await machine.outgoingRequests()).find(req => req instanceof sdk.KeysUploadRequest)
+    if (!pending) return "Public key inventory is up to date (" + count + " available)."
+    if (!(pending instanceof sdk.KeysUploadRequest) || !pending.id) throw new Error("Invalid SDK upload request.")
+    const upload = JSON.parse(pending.body)
+    if (upload.device_keys) return "Retry initial publication before replenishing."
+    if (!Object.keys(upload.one_time_keys || {}).length && !Object.keys(upload.fallback_keys || {}).length) throw new Error("Empty SDK upload.")
+    const response = await fetch("/api/e2ee/keys", { method: "POST", credentials: "same-origin", cache: "no-store", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ deviceId: identity.deviceId, upload }) })
+    const reply = await response.json()
+    if (!response.ok) throw new Error(reply.message || "Public key replenishment failed.")
+    const remaining = reply.one_time_key_counts?.signed_curve25519
+    if (reply.encryptionActive !== false || !Number.isInteger(remaining) || remaining < 0 || remaining > 100) throw new Error("Invalid replenishment acknowledgement.")
+    await machine.markRequestAsSent(pending.id, pending.type, JSON.stringify({ one_time_key_counts: reply.one_time_key_counts }))
+    return "Public key inventory refreshed (" + remaining + " available)."
+  })
+  if (result === null) throw new Error("Register this browser first.")
+  return result
+}
+
+
+type PendingProbe = { eventId: string; createdAt: number; envelope: DeviceEnvelope }
+type ProbeReceipt = { fingerprint: string; expiresAt: number; response?: PendingProbe }
+type InboundIntent = { fingerprint:string; expiresAt:number; state:"processing" }
+async function journalRead<T>(key: string): Promise<T | undefined> {
+  const db = await openDatabase()
+  try {
+    return await new Promise((resolve, reject) => {
+      const tx = db.transaction(EVENT_JOURNAL, "readonly")
+      const req = tx.objectStore(EVENT_JOURNAL).get(key)
+      req.onsuccess = () => resolve(req.result as T | undefined)
+      req.onerror = () => reject(new Error("Unable to read device-event journal."))
+    })
+  } finally { db.close() }
+}
+async function journalUpdate(entries:readonly (readonly [string,unknown])[]) {
+  const db = await openDatabase()
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(EVENT_JOURNAL, "readwrite",{durability:"strict"})
+      const store = tx.objectStore(EVENT_JOURNAL)
+      for(const [key,value] of entries){
+        if (value === undefined) store.delete(key)
+        else store.put(value, key)
+      }
+      tx.oncomplete = () => resolve()
+      tx.onabort = tx.onerror = () => reject(new Error("Unable to persist device-event journal."))
+    })
+  } finally { db.close() }
+}
+async function journalWrite(key:string,value:unknown){
+  await journalUpdate([[key,value]])
+}
+async function pruneJournal() {
+  const db = await openDatabase()
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(EVENT_JOURNAL, "readwrite")
+      const cursor = tx.objectStore(EVENT_JOURNAL).openCursor()
+      cursor.onsuccess = () => {
+        const item = cursor.result
+        if (!item) return
+        const expiry = item.value?.expiresAt ?? Number(item.value?.createdAt) + DEVICE_EVENT_RETENTION_MS
+        if (Number.isFinite(expiry) && expiry <= Date.now()) item.delete()
+        item.continue()
+      }
+      tx.oncomplete = () => resolve()
+      tx.onabort = tx.onerror = () => reject(new Error("Unable to maintain device-event journal."))
+    })
+  } finally { db.close() }
+}
+async function eventRequest(machine: Machine, scope: string, actor: string, version: number, own: EnrollmentPublicIdentity, target: string, peerId: string, generation: string, action: "send" | "pull" | "ack" | "discard", payload?: {eventId: string; createdAt?: number; envelope?: DeviceEnvelope; fingerprint?:string}) {
+  if (!Number.isSafeInteger(version) || version < 0) throw new Error("Invalid device session.")
+  const sdk = await import("@matrix-org/matrix-sdk-crypto-wasm")
+  const proof: DeviceEventProof = { action, deviceId: own.deviceId, peerAccountId: target, peerDeviceId: peerId, generation,
+    timestamp: Date.now(), nonce: hex(crypto.getRandomValues(new Uint8Array(32))), ...payload }
+  const signature = (await machine.sign(deviceEventStatement(location.origin, actor, version, proof))).getSignature(new sdk.UserId("@u_" + scope + ":chatplus.invalid"), new sdk.DeviceKeyId("ed25519:" + own.deviceId))
+  if (!signature) throw new Error("Unable to sign device event.")
+  const signed = deviceEventRequestSchema.parse({ ...proof, signature: signature.toBase64() })
+  const response = await fetch("/api/e2ee/device-events", { method: "POST", credentials: "same-origin", cache: "no-store", headers: { "Content-Type": "application/json" }, body: JSON.stringify(signed) })
+  const data = await response.json()
+  if (!response.ok) throw new Error(data.message || "Device event request failed.")
+  return data
+}
+const decodeB64 = (value: string) => Uint8Array.from(atob(value), c => c.charCodeAt(0))
+async function verifyIncomingProbe(event: QueuedDeviceEvent, peer: PeerDevice) {
+  const signed = reconstructSendProof(event)
+  const statement = deviceEventStatement(location.origin, event.senderAccountId, event.proof.authVersion, signed)
+  const key = await crypto.subtle.importKey("raw", decodeB64(peer.ed25519), { name: "Ed25519" }, false, ["verify"])
+  if (!await crypto.subtle.verify("Ed25519", key, decodeB64(event.proof.signature), new TextEncoder().encode(statement))) throw new Error("Device event signature verification failed.")
+  const digest = hex(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(deviceEventIdentity(location.origin, event.senderAccountId, signed)))))
+  if (digest !== event.fingerprint) throw new Error("Device event fingerprint mismatch.")
+}
+
+async function matchedPeer(machine: Machine, scope: string, identity: EnrollmentPublicIdentity, accountId: string, version: number, target: string, targetId: string) {
+  const directory = await queryPeer(machine, scope, identity, accountId, version, target)
+  const peer = directory.devices.find(device => device.deviceId === targetId && device.comparison === "matched")
+  if (!peer) throw new Error("Independently compare this peer device before exchanging diagnostics.")
+  const sdk = await import("@matrix-org/matrix-sdk-crypto-wasm")
+  const device = await machine.getDevice(new sdk.UserId(directory.user), new sdk.DeviceId(peer.deviceId))
+  if (!device || device.ed25519Key?.toBase64() !== peer.ed25519 || device.curve25519Key?.toBase64() !== peer.curve25519) throw new Error("Compared SDK device is unavailable.")
+  return { peer, device, user: directory.user, context:directory.context }
+}
+
+// Fixed diagnostic payload only. This uses the SDK's native Olm device-event
+// encryption; no room key or user message is generated. Persist the exact
+// ciphertext before attempting delivery so an HTTP retry never re-encrypts.
+export async function sendDeviceProbe(accountId: string, target: string, targetId: string) {
+  const result = await withRegisteredBrowser(accountId, async (scope, identity, _devices, machine, version) => {
+    const {peer, device, context} = await matchedPeer(machine, scope, identity, accountId, version, target, targetId)
+    await pruneJournal()
+    const {generation}=context
+    const key = JSON.stringify(["out", scope, identity.deviceId, target, targetId,generation])
+    let pending = await journalRead<PendingProbe>(key)
+    if (!pending) {
+      const eventId = hex(crypto.getRandomValues(new Uint8Array(16)))
+      const content = await device.encryptToDeviceEvent(DEVICE_PROBE_TYPE, {eventId, purpose:"transport-check"})
+      pending = {eventId, createdAt: Date.now(), envelope: extractOlmEnvelope(JSON.parse(content), identity.curve25519, peer.curve25519)}
+      await journalWrite(key, pending)
+    }
+    if (pending.envelope.senderKey !== identity.curve25519 || pending.envelope.recipientKey !== peer.curve25519) throw new Error("Pending diagnostic identity changed.")
+    const reply = await eventRequest(machine, scope, accountId, version, identity, target, targetId, generation, "send", pending)
+    if (reply.state !== "pending" && reply.state !== "acknowledged") throw new Error("Invalid device queue receipt.")
+    await journalWrite(key, undefined)
+    return "Encrypted diagnostic accepted by the queue. Recipient decryption is not yet confirmed."
+  })
+  if (result === null) throw new Error("Register this browser first.")
+  return result
+}
+
+// Only fixed probes and native test-room keys are acknowledged. A receipt is committed locally after
+// successful SDK decryption and content/identity validation, before the ACK.
+// SDK state and the journal are separate stores: a crash between them can
+// leave a replay undecryptable; fail closed instead of acknowledging it.
+export async function receiveDeviceProbes(accountId: string, target: string, targetId: string, recoverInterrupted=false) {
+  const result = await withRegisteredBrowser(accountId, async (scope, identity, _devices, machine, version) => {
+    const {peer, user, device, context} = await matchedPeer(machine, scope, identity, accountId, version, target, targetId)
+    const sdk = await import("@matrix-org/matrix-sdk-crypto-wasm")
+    await pruneJournal()
+    const {generation,roomId:expectedRoom}=context
+    const raw = await eventRequest(machine, scope, accountId, version, identity, target, targetId, generation, "pull")
+    const page = validateDeviceInbox(raw, accountId, identity, target, peer,generation)
+    let count = 0
+    for (const event of page.events) {
+      await verifyIncomingProbe(event, peer)
+      if(await experimentalRoomId(accountId,target)!==expectedRoom)throw new Error("Experimental room changed.")
+      const key = JSON.stringify(["in", scope, identity.deviceId, target, targetId,generation,event.eventId])
+      const intentKey=JSON.stringify(["in-processing",scope,identity.deviceId,target,targetId,generation,event.eventId])
+      let receipt = await journalRead<ProbeReceipt>(key)
+      const intent=await journalRead<InboundIntent>(intentKey)
+      if ((receipt && receipt.fingerprint !== event.fingerprint)||(intent&&(intent.fingerprint!==event.fingerprint||intent.state!=="processing"||intent.expiresAt!==event.expiresAt))) throw new Error("Conflicting device event identity.")
+      if(recoverInterrupted){
+        // Recovery is explicit and limited to the first locally recorded
+        // ambiguous event. Never discard an unattempted or completed event.
+        if(receipt||!intent)continue
+        const markerKey=JSON.stringify(["test-session",scope,identity.deviceId,target,expectedRoom])
+        await journalWrite(markerKey,undefined)
+        const discarded=await eventRequest(machine,scope,accountId,version,identity,target,targetId,generation,"discard",{eventId:event.eventId,fingerprint:event.fingerprint})
+        if(discarded.state!=="discarded")throw new Error("Invalid interrupted event recovery receipt.")
+        await journalWrite(intentKey,undefined)
+        return "Interrupted test event discarded, not acknowledged. Ask the peer to exchange a fresh test room key and repeat session challenges."
+      }
+      if(!receipt&&intent)throw new Error("Interrupted native decryption. Recover the interrupted test event explicitly; it was not acknowledged.")
+      if (!receipt) {
+        // Native SDK state and the app journal are separate databases.
+        // Persist intent before calling native code. After a crash, do not
+        // replay an ambiguous ratchet transition or invent a receipt.
+        await journalWrite(intentKey,{fingerprint:event.fingerprint,expiresAt:event.expiresAt,state:"processing"})
+        const evidenceUpdates:(readonly [string,unknown])[]=[]
+        const processed = await machine.receiveSyncChangesMsc4186(JSON.stringify([{type:"m.room.encrypted", sender:user, content:olmEventContent(event.envelope)}]), new sdk.DeviceLists(), new Map())
+        if (processed.length !== 1 || !(processed[0] instanceof sdk.DecryptedToDeviceEvent) || processed[0].encryptionInfo.senderCurve25519Key !== peer.curve25519) throw new Error("Diagnostic could not be decrypted; no acknowledgement sent.")
+        const decrypted = JSON.parse(processed[0].rawEvent)
+        if (decrypted.sender !== user) throw new Error("Unexpected decrypted sender; no acknowledgement sent.")
+        let response:PendingProbe|undefined
+        if (decrypted.type === DEVICE_PROBE_TYPE) {
+          const content = deviceProbeContent.safeParse(decrypted.content)
+          if (!content.success || content.data.eventId !== event.eventId) throw new Error("Unexpected diagnostic; no acknowledgement sent.")
+        } else if (decrypted.type === "m.room_key") {
+          // The SDK imports native room keys during processing. Validate the
+          // isolated room binding before acknowledging; never use these keys
+          // for real chats. Production requires pre-import isolation/review.
+          validateTestRoomKey(decrypted.content,expectedRoom)
+        } else if(decrypted.type===SESSION_CHALLENGE_TYPE){
+          const challenge=validateSessionChallenge(decrypted.content,expectedRoom,peer,identity.deviceId)
+          // Expired but authentic challenges need no response and cannot
+          // contribute readiness evidence. Do not block the inbox forever.
+          if(challenge.expiresAt>Date.now()){
+            const eventHash=await sha256Text(JSON.stringify(["chatplus-session-challenge-event-v1",target,peer.deviceId,challenge.challengeId]))
+            const opened=await machine.decryptRoomEvent(JSON.stringify({type:"m.room.encrypted",sender:user,event_id:"$"+eventHash+":chatplus.invalid",origin_server_ts:event.proof.createdAt,content:challenge.ciphertext}),new sdk.RoomId(expectedRoom),new sdk.DecryptionSettings(sdk.TrustRequirement.Untrusted))
+            if(opened.sender?.toString()!==user||opened.senderDevice?.toString()!==peer.deviceId||String(opened.senderCurve25519Key)!==peer.curve25519||
+              String(opened.senderClaimedEd25519Key)!==peer.ed25519)throw new Error("Challenge sender identity mismatch.")
+            const payload=JSON.parse(opened.event)
+            const secret=sessionSecretSchema.parse(payload.content)
+            if(payload.type!==SESSION_CHALLENGE_TYPE||!sameSession(secret,challenge))throw new Error("Unexpected decrypted session challenge.")
+            const sealed=await device.encryptToDeviceEvent(SESSION_RECEIPT_TYPE,secret)
+            response={eventId:hex(crypto.getRandomValues(new Uint8Array(16))),createdAt:Date.now(),envelope:extractOlmEnvelope(JSON.parse(sealed),identity.curve25519,peer.curve25519)}
+          }
+        } else if(decrypted.type===SESSION_RECEIPT_TYPE){
+          const value=sessionSecretSchema.parse(decrypted.content)
+          if(value.roomId!==expectedRoom||value.senderDeviceId!==identity.deviceId||value.recipientDeviceId!==peer.deviceId)throw new Error("Unexpected session receipt identity.")
+          const marker=await journalRead<TestSessionMarker>(JSON.stringify(["test-session",scope,identity.deviceId,target,expectedRoom]))
+          const receiptKey=sessionReadinessKey(scope,identity.deviceId,target,targetId,expectedRoom)
+          const evidence=await journalRead<PendingSessionEvidence>(receiptKey)
+          const expected=marker?.recipients.find(d=>d.deviceId===peer.deviceId)
+          // Obsolete receipts may be acknowledged, but never become evidence
+          // for a rotated session, different device or expired challenge.
+          if(marker&&marker.expiresAt>Date.now()&&expected&&evidence&&sessionEvidenceCurrent(evidence,{roomId:expectedRoom,sessionId:marker.sessionId,senderDeviceId:identity.deviceId,recipient:expected})&&sameSession(evidence,value)){
+            if(expected.ed25519!==peer.ed25519||expected.curve25519!==peer.curve25519||
+              evidence.commitment!==await sha256Text(sessionCommitmentInput(location.origin,accountId,target,value)))throw new Error("Session receipt commitment mismatch.")
+            evidenceUpdates.push([receiptKey,{...evidence,confirmedAt:Date.now()}])
+          }
+        } else throw new Error("Unexpected decrypted device event; no acknowledgement sent.")
+        receipt={fingerprint:event.fingerprint, expiresAt:event.expiresAt,...(response?{response}:{})}
+        // The receipt and any readiness confirmation become durable together.
+        await journalUpdate([[key,receipt],[intentKey,undefined],...evidenceUpdates])
+      }
+      if(receipt.response){
+        const response=receipt.response
+        if(response.envelope.senderKey!==identity.curve25519||response.envelope.recipientKey!==peer.curve25519)throw new Error("Stored receipt device identity changed.")
+        const queued=await eventRequest(machine,scope,accountId,version,identity,target,targetId,generation,"send",response)
+        if(queued.state!=="pending"&&queued.state!=="acknowledged")throw new Error("Invalid encrypted receipt queue response.")
+      }
+      const ack = await eventRequest(machine, scope, accountId, version, identity, target, targetId, generation, "ack", {eventId:event.eventId})
+      if (ack.state !== "acknowledged") throw new Error("Invalid device acknowledgement.")
+      count++
+    }
+    if(recoverInterrupted)return "No interrupted test event found in the current inbox page. Retrieve test events normally."
+    return count + " encrypted test event(s) processed and acknowledged." + (page.hasMore ? " More events remain; retrieve again." : "")
+  })
+  if (result === null) throw new Error("Register this browser first.")
+  return result
+}
+
+
+async function experimentalRoomContext(accountId: string, target: string, signal?:AbortSignal) {
+  if (accountId === target) throw new Error("Test room requires a distinct peer.")
+  const response=await fetch("/api/e2ee/experimental-messages?peerAccountId="+encodeURIComponent(target),{credentials:"same-origin",cache:"no-store",signal})
+  if(!response.ok)throw new Error("Experimental room unavailable.")
+  const context=experimentalRoomContextSchema.parse(await response.json())
+  const bytes = new TextEncoder().encode(experimentalRoomInput(location.origin,accountId,target,context.generation))
+  const expected="!chatplus-test-" + hex(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes))) + ":chatplus.invalid"
+  if(context.peerAccountId!==target||context.roomId!==expected)throw new Error("Unexpected experimental room identity.")
+  return context
+}
+async function experimentalRoomId(accountId:string,target:string,signal?:AbortSignal){
+  return (await experimentalRoomContext(accountId,target,signal)).roomId
+}
+type RoomKeyBatch = {
+  version: 2
+  stage: RoomKeyBatchStage
+  createdAt: number
+  roomId: string
+  recipients: {deviceId:string; ed25519:string; curve25519:string}[]
+  packets: {requestId:string; progress:RoomKeyPacketProgress; recipients: (PendingProbe & {deviceId:string})[]}[]
+}
+
+function recipientSnapshot(devices: PeerDevice[]) {
+  return devices.map(({deviceId,ed25519,curve25519}) => ({deviceId,ed25519,curve25519})).sort((a,b) => a.deviceId.localeCompare(b.deviceId))
+}
+
+// Test namespace only, never invoked by normal message send. Every explicit
+// new exchange rotates the outbound test session. All SDK requests are checked
+// before storing or transmitting any packet, including unexpected cached devices.
+export async function shareExperimentalRoomKey(accountId: string, target: string, recoverInterrupted=false) {
+  const result = await withRegisteredBrowser(accountId, async (scope, identity, _devices, machine, version) => {
+    const sdk = await import("@matrix-org/matrix-sdk-crypto-wasm")
+    const directory = await queryPeer(machine, scope, identity, accountId, version, target)
+    if (!directory.devices.length || directory.devices.some(device => device.comparison !== "matched")) throw new Error("Compare every returned peer device before test room-key exchange.")
+    const snapshot = recipientSnapshot(directory.devices)
+    const sdkDevices = (await machine.getUserDevices(new sdk.UserId(directory.user))).devices()
+    if (sdkDevices.length !== snapshot.length) throw new Error("SDK device cache differs from the current compared directory.")
+    for (const device of sdkDevices) {
+      const expected = snapshot.find(item => item.deviceId === device.deviceId.toString())
+      if (!expected || device.ed25519Key?.toBase64() !== expected.ed25519 || device.curve25519Key?.toBase64() !== expected.curve25519) throw new Error("SDK device cache contains an unexpected identity.")
+      await device.setLocalTrust(sdk.LocalTrust.Verified)
+      if (!device.isLocallyTrusted()) throw new Error("SDK did not accept compared device trust.")
+    }
+    await pruneJournal()
+    const {roomId,generation}=directory.context
+    const key = JSON.stringify(["test-room-out",scope,identity.deviceId,target,roomId])
+    const markerKey=JSON.stringify(["test-session",scope,identity.deviceId,target,roomId])
+    let batch = await journalRead<RoomKeyBatch>(key)
+    const decision=roomKeyRecoveryDecision(batch,recoverInterrupted)
+    if(decision==="no-recovery")throw new Error("No interrupted test room-key exchange exists.")
+    if(decision==="blocked")throw new Error("Room-key exchange was interrupted. Recover the exchange explicitly to rotate a fresh test session.")
+    if(decision==="restart"){
+      // Do not replay a potentially consumed native request. Clear only the
+      // experimental batch and its readiness marker; preserve pending messages.
+      await journalUpdate([[key,undefined],[markerKey,undefined]])
+      batch=undefined
+    }
+    if (batch && (batch.roomId !== roomId || JSON.stringify(batch.recipients) !== JSON.stringify(snapshot))) throw new Error("Pending test room-key recipient set changed. Recover the exchange to rotate for the current devices.")
+    if (!batch) {
+      if (await machine.getMissingSessions([new sdk.UserId(directory.user)])) throw new Error("Prepare peer sessions before exchanging a test room key.")
+      const room = new sdk.RoomId(roomId)
+      await journalWrite(markerKey,undefined)
+      await machine.invalidateGroupSession(room)
+      const settings = new sdk.EncryptionSettings()
+      settings.historyVisibility = sdk.HistoryVisibility.Joined
+      settings.sharingStrategy = sdk.CollectStrategy.onlyTrustedDevices()
+      settings.rotationPeriodMessages = BigInt(100)
+      const requests = await machine.shareRoomKey(room,[new sdk.UserId(directory.user)],settings)
+      if (requests.some(request => request.type !== sdk.RequestType.ToDevice)) throw new Error("Unexpected SDK request type.")
+      const packets = validateRoomKeyPackets(requests,directory.user,identity.curve25519,snapshot)
+      const createdAt = Date.now()
+      batch = {version:2,stage:"sending",createdAt,roomId,recipients:snapshot,packets:packets.map(packet=>({requestId:packet.requestId,progress:"queued",
+        recipients:packet.recipients.map(recipient=>({...recipient,createdAt,eventId:hex(crypto.getRandomValues(new Uint8Array(16)))}))}))}
+      await journalWrite(key,batch)
+    }
+    for (const packet of batch.packets) {
+      if(packet.progress==="marked")continue
+      if(packet.progress!=="queued")throw new Error("Ambiguous native room-key delivery. Recover the exchange explicitly.")
+      for (const recipient of packet.recipients) {
+        const expected = snapshot.find(item=>item.deviceId===recipient.deviceId)
+        if (!expected || recipient.envelope.senderKey!==identity.curve25519 || recipient.envelope.recipientKey!==expected.curve25519) throw new Error("Stored room-key recipient identity changed.")
+        const {eventId,createdAt,envelope}=recipient
+        const reply=await eventRequest(machine,scope,accountId,version,identity,target,recipient.deviceId,generation,"send",{eventId,createdAt,envelope})
+        if (reply.state!=="pending" && reply.state!=="acknowledged") throw new Error("Invalid room-key queue receipt.")
+      }
+      // The server accepted every intended packet. This is not recipient
+      // decryption confirmation. Mark only this complete SDK request sent.
+      // A crash after this intent, including after the native call, cannot
+      // safely be distinguished from a crash before it. Never repeat the call.
+      packet.progress="marking"
+      await journalWrite(key,batch)
+      await machine.markRequestAsSent(packet.requestId,sdk.RequestType.ToDevice,"{}")
+      packet.progress="marked"
+      await journalWrite(key,batch)
+    }
+    if(await experimentalRoomId(accountId,target)!==roomId)throw new Error("Friendship changed during room-key delivery.")
+    // A crash during marker creation also requires explicit session rotation.
+    batch.stage="finalizing"
+    await journalWrite(key,batch)
+    // Consume one local, never-transmitted event to capture the exact session
+    // identity. The sender must refuse implicit SDK rotation or roster changes.
+    const marker = megolmCiphertextSchema.parse(JSON.parse(await machine.encryptRoomEvent(new sdk.RoomId(roomId),"m.room.message",JSON.stringify({msgtype:"m.text",body:"local session marker"}))))
+    if(marker.device_id!==identity.deviceId||marker.sender_key!==identity.curve25519)throw new Error("Unexpected native room-key marker identity.")
+    if(await experimentalRoomId(accountId,target)!==roomId)throw new Error("Friendship changed during room-key finalization.")
+    // Publish the marker and retire the batch in one local transaction.
+    await journalUpdate([[markerKey,{sessionId:marker.session_id,recipients:snapshot,expiresAt:Date.now()+3600000}],[key,undefined]])
+    return "Rotated experimental room key queued for " + snapshot.length + " compared device(s). Recipient import is not confirmed; chat encryption remains inactive."
+  })
+  if (result === null) throw new Error("Register this browser first.")
+  return result
+}
+
+
+type PendingTestMessage=Pick<ExperimentalSend,"eventId"|"createdAt"|"recipients"|"content">
+type TestSessionMarker={sessionId:string;recipients:ReturnType<typeof recipientSnapshot>;expiresAt:number}
+export type TestMessageView={id:string;sequence:number;createdAt:number;outgoing:boolean;body:string|null;status:"decrypted"|"unavailable"}
+
+async function experimentalMessageRequest(machine:Machine,scope:string,actor:string,version:number,identity:EnrollmentPublicIdentity,target:string,roomId:string,action:"send"|"history",fields:Partial<PendingTestMessage>&{after?:number},signal?:AbortSignal){
+  signal?.throwIfAborted()
+  if(!Number.isSafeInteger(version)||version<0) throw new Error("Invalid device session.")
+  const sdk=await import("@matrix-org/matrix-sdk-crypto-wasm")
+  const proof:ExperimentalMessageProof={action,deviceId:identity.deviceId,peerAccountId:target,roomId,timestamp:Date.now(),nonce:hex(crypto.getRandomValues(new Uint8Array(32))),...fields}
+  const signature=(await machine.sign(experimentalMessageStatement(location.origin,actor,version,proof))).getSignature(new sdk.UserId("@u_"+scope+":chatplus.invalid"),new sdk.DeviceKeyId("ed25519:"+identity.deviceId))
+  if(!signature) throw new Error("Unable to sign experimental message request.")
+  const signed=experimentalMessageRequestSchema.parse({...proof,signature:signature.toBase64()})
+  const response=await fetch("/api/e2ee/experimental-messages",{method:"POST",credentials:"same-origin",cache:"no-store",headers:{"Content-Type":"application/json"},body:JSON.stringify(signed),signal})
+  const reply=await response.json()
+  signal?.throwIfAborted()
+  if(!response.ok) throw new Error(reply.message||"Experimental ciphertext request failed.")
+  return reply
+}
+
+// A new send requires a completed room-key fanout marker. A retry must
+// explicitly reuse the exact journalled ciphertext and event ID, not new text.
+export async function sendExperimentalMessage(accountId:string,target:string,text?:string){
+  const result=await withRegisteredBrowser(accountId,async(scope,identity,_devices,machine,version)=>{
+    const sdk=await import("@matrix-org/matrix-sdk-crypto-wasm")
+    const directory=await queryPeer(machine,scope,identity,accountId,version,target)
+    if(!directory.devices.length||directory.devices.some(d=>d.comparison!=="matched")) throw new Error("Compare every peer device first.")
+    const snapshot=recipientSnapshot(directory.devices)
+    await pruneJournal()
+    const roomId=directory.context.roomId
+    const key=JSON.stringify(["test-message-out",scope,identity.deviceId,target,roomId])
+    let pending=await journalRead<PendingTestMessage>(key)
+    if(pending&&text!==undefined) throw new Error("An encrypted message is pending. Use retry before composing another.")
+    if(!pending&&text===undefined) return "No pending encrypted message."
+    if(!pending){
+      const marker=await journalRead<TestSessionMarker>(JSON.stringify(["test-session",scope,identity.deviceId,target,roomId]))
+      if(!marker||marker.expiresAt<=Date.now()||JSON.stringify(marker.recipients)!==JSON.stringify(snapshot)) throw new Error("Rotate and exchange a test room key for the current devices first.")
+      const eventId=hex(crypto.getRandomValues(new Uint8Array(16)))
+      const body=testMessageContent.parse({msgtype:"m.text",body:text?.trim(),chatplus_event_id:eventId})
+      const content=megolmCiphertextSchema.parse(JSON.parse(await machine.encryptRoomEvent(new sdk.RoomId(roomId),"m.room.message",JSON.stringify(body))))
+      if(content.session_id!==marker.sessionId||content.device_id!==identity.deviceId||content.sender_key!==identity.curve25519) throw new Error("SDK session changed. Rotate the test room key before sending.")
+      pending={eventId,createdAt:Date.now(),recipients:snapshot,content}
+      await journalWrite(key,pending)
+    }
+    if(pending.createdAt+EXPERIMENTAL_MESSAGE_RETENTION_MS<=Date.now()) throw new Error("Pending encrypted message expired.")
+    if(JSON.stringify(pending.recipients)!==JSON.stringify(snapshot)||pending.content.device_id!==identity.deviceId||pending.content.sender_key!==identity.curve25519) throw new Error("Pending encrypted message has a different recipient roster; it cannot be sent.")
+    const reply=await experimentalMessageRequest(machine,scope,accountId,version,identity,target,roomId,"send",pending)
+    if(reply.eventId!==pending.eventId||!Number.isSafeInteger(reply.sequence)||reply.sequence<1||typeof reply.duplicate!=="boolean") throw new Error("Invalid encrypted message receipt.")
+    await journalWrite(key,undefined)
+    return "Encrypted test message accepted. Recipient decryption is not confirmed."
+  })
+  if(result===null) throw new Error("Register this browser first.")
+  return result
+}
+
+async function verifyHistorySignature(event:ExperimentalHistoryEvent,signingKey:string){
+  const signed=reconstructExperimentalSend(event)
+  const statement=experimentalMessageStatement(location.origin,event.senderAccountId,event.proof.authVersion,signed)
+  const key=await crypto.subtle.importKey("raw",decodeB64(signingKey),{name:"Ed25519"},false,["verify"])
+  if(!await crypto.subtle.verify("Ed25519",key,decodeB64(event.proof.signature),new TextEncoder().encode(statement))) throw new Error("Encrypted message signature mismatch.")
+  const hash=hex(new Uint8Array(await crypto.subtle.digest("SHA-256",new TextEncoder().encode(experimentalMessageIdentity(location.origin,event.senderAccountId,signed)))))
+  if(hash!==event.fingerprint) throw new Error("Encrypted message fingerprint mismatch.")
+}
+
+// Fetch a bounded history afresh. Decrypted text is returned only to the
+// visible React state, never persisted, sent to telemetry or server search.
+export async function readExperimentalMessages(accountId:string,target:string,signal?:AbortSignal):Promise<TestMessageView[]>{
+  const result=await withRegisteredBrowser(accountId,async(scope,identity,_devices,machine,version)=>{
+    const sdk=await import("@matrix-org/matrix-sdk-crypto-wasm")
+    const directory=await queryPeer(machine,scope,identity,accountId,version,target,signal)
+    const roomId=directory.context.roomId
+    const ownUser="@u_"+scope+":chatplus.invalid"
+    const views:TestMessageView[]=[]
+    const seen=new Set<string>()
+    let after=0
+    for(let i=0;i<4;i++){
+      const raw=await experimentalMessageRequest(machine,scope,accountId,version,identity,target,roomId,"history",{after},signal)
+      const page=validateExperimentalHistory(raw,roomId,accountId,target,identity,after)
+      for(const event of page.events){
+        signal?.throwIfAborted()
+        const outgoing=event.senderAccountId===accountId
+        const sender=outgoing?identity:directory.devices.find(d=>d.deviceId===event.senderDeviceId&&d.comparison==="matched")
+        const view:TestMessageView={id:JSON.stringify([event.senderAccountId,event.senderDeviceId,event.eventId]),sequence:event.sequence,createdAt:event.createdAt,outgoing,body:null,status:"unavailable"}
+        if(seen.has(view.id)) throw new Error("Duplicate encrypted history identity.")
+        seen.add(view.id)
+        try{
+          if(!sender||event.content.sender_key!==sender.curve25519) throw new Error("Unverified sender.")
+          await verifyHistorySignature(event,sender.ed25519)
+          const user=outgoing?ownUser:directory.user
+          // Bind the Matrix event identifier to sender device and signed event
+          // identity, not an untrusted sequence or server timestamp.
+          const eventHash=hex(new Uint8Array(await crypto.subtle.digest("SHA-256",new TextEncoder().encode(view.id))))
+          const decrypted=await machine.decryptRoomEvent(JSON.stringify({type:"m.room.encrypted",sender:user,event_id:"$"+eventHash+":chatplus.invalid",origin_server_ts:event.createdAt,content:event.content}),new sdk.RoomId(roomId),new sdk.DecryptionSettings(sdk.TrustRequirement.Untrusted))
+          if(decrypted.sender?.toString()!==user||decrypted.senderDevice?.toString()!==sender.deviceId||
+            String(decrypted.senderCurve25519Key)!==sender.curve25519||String(decrypted.senderClaimedEd25519Key)!==sender.ed25519) throw new Error("Decrypted sender mismatch.")
+          const payload=JSON.parse(decrypted.event)
+          const content=testMessageContent.parse(payload.content)
+          if(payload.type!=="m.room.message"||content.chatplus_event_id!==event.eventId) throw new Error("Encrypted event identity mismatch.")
+          view.body=content.body
+          view.status="decrypted"
+        }catch{ /* Never show unauthenticated or undecryptable plaintext. */ }
+        signal?.throwIfAborted()
+        views.push(view)
+      }
+      after=page.nextAfter
+      if(!page.hasMore){
+        if(await experimentalRoomId(accountId,target,signal)!==roomId)throw new Error("Experimental room changed. Refresh to retry.")
+        return views
+      }
+    }
+    throw new Error("Experimental history changed during retrieval. Refresh to retry.")
+  },Boolean(signal),signal)
+  signal?.throwIfAborted()
+  if(result===null) throw new Error("Register this browser first.")
+  return result
+}
+
+
+// Signed, non-activating consent. The exact current peer roster must be
+// independently compared before proposing or accepting. The server checks
+// both full active registries again; incomplete public-key directories fail.
+export async function experimentalConsent(accountId:string,target:string,action:"status"|"propose"|"accept"|"cancel",offerId?:string,expectedGeneration?:string):Promise<ConsentStatus>{
+  const result=await withRegisteredBrowser(accountId,async(scope,identity,devices,machine,version)=>{
+    if(!Number.isSafeInteger(version)||version<0)throw new Error("Invalid device session.")
+    const sdk=await import("@matrix-org/matrix-sdk-crypto-wasm")
+    const context=await experimentalRoomContext(accountId,target)
+    if(action!=="status"&&expectedGeneration!==context.generation)throw new Error("Friendship changed. Refresh consent status and approve again.")
+    const proof:ConsentProof={action,deviceId:identity.deviceId,peerAccountId:target,generation:context.generation,timestamp:Date.now(),nonce:hex(crypto.getRandomValues(new Uint8Array(32)))}
+    if(action==="propose"||action==="accept"){
+      const peer=await queryPeer(machine,scope,identity,accountId,version,target)
+      if(peer.context.generation!==context.generation)throw new Error("Friendship changed during consent preparation.")
+      if(!peer.devices.length||peer.devices.some(d=>d.comparison!=="matched"))throw new Error("Compare every peer device before recording consent.")
+      const ownPins=await readPins(scope,identity.deviceId)
+      const active=devices.filter(d=>d.revokedAt===null)
+      if(active.some(d=>d.deviceId!==identity.deviceId&&comparisonStatus(d,ownPins.find(pin=>pin.deviceId===d.deviceId))!=="matched"))throw new Error("Compare all other active devices on your account before recording consent.")
+      proof.ownRoster=active.map(({deviceId,ed25519,curve25519})=>({deviceId,ed25519,curve25519}))
+      proof.peerRoster=recipientSnapshot(peer.devices)
+    }
+    if(action==="propose")proof.offerId=hex(crypto.getRandomValues(new Uint8Array(16)))
+    if(action==="accept"||action==="cancel")proof.offerId=offerId
+    proof.timestamp=Date.now()
+    const signature=(await machine.sign(consentStatement(location.origin,accountId,version,proof))).getSignature(new sdk.UserId("@u_"+scope+":chatplus.invalid"),new sdk.DeviceKeyId("ed25519:"+identity.deviceId))
+    if(!signature)throw new Error("Unable to sign consent request.")
+    const payload=consentRequestSchema.parse({...proof,signature:signature.toBase64()})
+    const response=await fetch("/api/e2ee/consent",{method:"POST",credentials:"same-origin",cache:"no-store",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)})
+    const data=await response.json()
+    if(!response.ok)throw new Error(data.message||"Consent request failed.")
+    const status=consentStatusSchema.parse(data)
+    if(status.generation!==context.generation||await experimentalRoomId(accountId,target)!==context.roomId)throw new Error("Friendship changed. Refresh consent status.")
+    return status
+  })
+  if(result===null)throw new Error("Register this browser first.")
+  return result
+}
+
+
+type PendingSessionEvidence=SessionEvidence & {packet:PendingProbe}
+const sessionReadinessKey=(scope:string,deviceId:string,target:string,targetId:string,roomId:string)=>JSON.stringify(["test-session-evidence",scope,deviceId,target,targetId,roomId])
+async function sha256Text(value:string){
+  return hex(new Uint8Array(await crypto.subtle.digest("SHA-256",new TextEncoder().encode(value))))
+}
+
+// The random challenge is encrypted inside Megolm, then that ciphertext is
+// carried inside authenticated Olm. Only a hash commitment and encrypted
+// packet are journalled by the sender; the receipt travels inside Olm.
+export async function challengeExperimentalSession(accountId:string,target:string,targetId:string){
+  const result=await withRegisteredBrowser(accountId,async(scope,identity,_devices,machine,version)=>{
+    const sdk=await import("@matrix-org/matrix-sdk-crypto-wasm")
+    const directory=await queryPeer(machine,scope,identity,accountId,version,target)
+    if(!directory.devices.length||directory.devices.some(d=>d.comparison!=="matched"))throw new Error("Compare all current peer devices.")
+    const snapshot=recipientSnapshot(directory.devices)
+    const recipient=snapshot.find(d=>d.deviceId===targetId)
+    const {roomId,generation}=directory.context
+    const marker=await journalRead<TestSessionMarker>(JSON.stringify(["test-session",scope,identity.deviceId,target,roomId]))
+    if(!recipient||!marker||marker.expiresAt<=Date.now()||JSON.stringify(marker.recipients)!==JSON.stringify(snapshot))throw new Error("Rotate and exchange the test room key for current devices first.")
+    const device=await machine.getDevice(new sdk.UserId(directory.user),new sdk.DeviceId(targetId))
+    if(!device||device.ed25519Key?.toBase64()!==recipient.ed25519||device.curve25519Key?.toBase64()!==recipient.curve25519)throw new Error("Compared recipient device unavailable.")
+    await pruneJournal()
+    const key=sessionReadinessKey(scope,identity.deviceId,target,targetId,roomId)
+    let evidence=await journalRead<PendingSessionEvidence>(key)
+    if(evidence&&!sessionEvidenceCurrent(evidence,{roomId,sessionId:marker.sessionId,senderDeviceId:identity.deviceId,recipient}))evidence=undefined
+    if(evidence?.confirmedAt)return "This recipient has confirmed the current experimental session."
+    if(!evidence){
+      const metadata=sessionChallengeMetadata.parse({challengeId:hex(crypto.getRandomValues(new Uint8Array(16))),roomId,sessionId:marker.sessionId,senderDeviceId:identity.deviceId,recipientDeviceId:targetId,expiresAt:Math.min(marker.expiresAt,Date.now()+SESSION_CHALLENGE_TTL_MS)})
+      const value=sessionSecretSchema.parse({...metadata,secret:hex(crypto.getRandomValues(new Uint8Array(32)))})
+      const ciphertext=megolmCiphertextSchema.parse(JSON.parse(await machine.encryptRoomEvent(new sdk.RoomId(roomId),SESSION_CHALLENGE_TYPE,JSON.stringify(value))))
+      if(ciphertext.session_id!==marker.sessionId||ciphertext.device_id!==identity.deviceId||ciphertext.sender_key!==identity.curve25519)throw new Error("SDK rotated the session. Exchange the new test key first.")
+      const sealed=await device.encryptToDeviceEvent(SESSION_CHALLENGE_TYPE,{...metadata,ciphertext})
+      const commitment=await sha256Text(sessionCommitmentInput(location.origin,accountId,target,value))
+      evidence={...sessionEvidenceSchema.parse({...metadata,recipient,commitment}),packet:{eventId:hex(crypto.getRandomValues(new Uint8Array(16))),createdAt:Date.now(),envelope:extractOlmEnvelope(JSON.parse(sealed),identity.curve25519,recipient.curve25519)}}
+      await journalWrite(key,evidence)
+    }
+    if(evidence.packet.envelope.senderKey!==identity.curve25519||evidence.packet.envelope.recipientKey!==recipient.curve25519)throw new Error("Stored challenge identity changed.")
+    const reply=await eventRequest(machine,scope,accountId,version,identity,target,targetId,generation,"send",evidence.packet)
+    if(reply.state!=="pending"&&reply.state!=="acknowledged")throw new Error("Invalid challenge queue receipt.")
+    return "Encrypted session challenge queued. The recipient must retrieve test events, then retrieve the response on this browser."
+  })
+  if(result===null)throw new Error("Register this browser first.")
+  return result
+}
+
+export async function inspectExperimentalSessionReadiness(accountId:string,target:string){
+  const result=await withRegisteredBrowser(accountId,async(scope,identity,_devices,machine,version)=>{
+    const directory=await queryPeer(machine,scope,identity,accountId,version,target)
+    const snapshot=recipientSnapshot(directory.devices)
+    const roomId=directory.context.roomId
+    const marker=await journalRead<TestSessionMarker>(JSON.stringify(["test-session",scope,identity.deviceId,target,roomId]))
+    if(!marker||marker.expiresAt<=Date.now()||!snapshot.length||directory.devices.some(d=>d.comparison!=="matched")||JSON.stringify(marker.recipients)!==JSON.stringify(snapshot))return "No current compared experimental session. Exchange a new test room key."
+    let confirmed=0
+    for(const recipient of snapshot){
+      const evidence=await journalRead<PendingSessionEvidence>(sessionReadinessKey(scope,identity.deviceId,target,recipient.deviceId,roomId))
+      if(evidence?.confirmedAt&&evidence.confirmedAt<=Date.now()&&evidence.confirmedAt<evidence.expiresAt&&sessionEvidenceCurrent(evidence,{roomId,sessionId:marker.sessionId,senderDeviceId:identity.deviceId,recipient}))confirmed++
+    }
+    return confirmed+" of "+snapshot.length+" recipient device(s) confirmed this experimental session. Real chat activation remains unavailable."
+  })
+  if(result===null)throw new Error("Register this browser first.")
+  return result
+}
+
+
+export type SasAction="refresh"|"request"|"accept-request"|"start"|"accept-sas"|"confirm"|"mismatch"|"cancel"
+export type SasView={phase:"idle"|"waiting"|"accept-request"|"start"|"accept-sas"|"compare"|"confirmed"|"done"|"cancelled";flowId:string;expiresAt:number;emoji:{symbol:string;description:string}[];decimals:number[]}
+export type SasController={act:(action:SasAction,comparedBinding?:string)=>Promise<SasView>;close:()=>void}
+
+// Keep a single native machine alive for a single interactive ceremony.
+// Never persist ephemeral SAS state or automatically confirm a comparison.
+// Existing manual pins are intentionally not modified by this experiment.
+export function openExperimentalSas(accountId:string,target:string,targetId:string,signal?:AbortSignal):Promise<SasController>{
+  const aborter=new AbortController()
+  const stop=()=>aborter.abort()
+  if(signal?.aborted)stop()
+  signal?.addEventListener("abort",stop,{once:true})
+  const deadline=Date.now()+600_000
+  let timer=window.setTimeout(stop,600_000)
+  const bounded=()=>AbortSignal.any([aborter.signal,AbortSignal.timeout(15_000)])
+  return new Promise((resolve,reject)=>{
+    let opened=false
+    void withRegisteredBrowser(accountId,async(scope,identity,_devices,machine,version,authenticatedAt)=>{
+      const sessionIdentity=sasSessionIdentity(accountId,version,authenticatedAt)
+      if(!sessionIdentity)throw Error("Verification requires a complete authenticated session.")
+      const sdk=await import("@matrix-org/matrix-sdk-crypto-wasm")
+      aborter.signal.throwIfAborted()
+      const initial=await queryPeer(machine,scope,identity,accountId,version,target,bounded())
+      aborter.signal.throwIfAborted()
+      const peer=initial.devices.find(d=>d.deviceId===targetId)
+      if(!peer||peer.comparison==="changed"||peer.comparison==="revoked")throw Error("Peer identity unavailable or changed.")
+      const generation=initial.context.generation
+      let flowId="",expiresAt=0,closed=false,running=false,finishRequested=false
+      let release!:()=>void
+      const lifetime=new Promise<void>(done=>{release=done})
+      const close=()=>{closed=true;finishRequested=true;stop();if(!running)release()}
+      aborter.signal.addEventListener("abort",close,{once:true})
+      const updateExpiry=(serverExpiry:number)=>{
+        if(expiresAt>0&&expiresAt!==serverExpiry)throw Error("Verification expiry changed.")
+        expiresAt=serverExpiry
+        window.clearTimeout(timer)
+        timer=window.setTimeout(stop,Math.max(0,sasEffectiveExpiry(deadline,expiresAt)-Date.now()))
+      }
+      const ensureLive=()=>{
+        aborter.signal.throwIfAborted()
+        if(closed||Date.now()>=sasEffectiveExpiry(deadline,expiresAt))throw Error("Verification session expired or closed.")
+      }
+      const currentDevice=async()=>{
+        ensureLive()
+        const account=await request(undefined,bounded())
+        ensureLive()
+        if(closed||account.enabled!==true||account.sasEnabled!==true||sasSessionIdentity(account.accountId,account.authVersion,account.authenticatedAt)!==sessionIdentity||
+          !Array.isArray(account.devices)||!account.devices.some((d:RemoteDevice)=>d.deviceId===identity.deviceId&&d.ed25519===identity.ed25519&&d.curve25519===identity.curve25519&&d.revokedAt===null))throw Error("Verification account or device changed.")
+        const directory=await queryPeer(machine,scope,identity,accountId,version,target,bounded())
+        ensureLive()
+        if(directory.context.generation!==generation)throw Error("Friendship changed during verification.")
+        const found=directory.devices.find(d=>d.deviceId===targetId)
+        if(!found||found.ed25519!==peer.ed25519||found.curve25519!==peer.curve25519||found.comparison==="changed"||found.comparison==="revoked")throw Error("Verification peer keys changed.")
+        const device=await machine.getDevice(new sdk.UserId(initial.user),new sdk.DeviceId(targetId))
+        if(!device||device.ed25519Key?.toBase64()!==peer.ed25519||device.curve25519Key?.toBase64()!==peer.curve25519)throw Error("Native verification device unavailable.")
+        return device
+      }
+      async function transport(action:"send"|"pull"|"ack",fields:{flowId?:string;eventId?:string;event?:SasEvent}={}){
+        ensureLive()
+        const proof:SasProof={action,deviceId:identity.deviceId,peerAccountId:target,peerDeviceId:targetId,generation,timestamp:Date.now(),nonce:hex(crypto.getRandomValues(new Uint8Array(32))),...fields}
+        const signature=(await machine.sign(sasStatement(location.origin,accountId,version,proof))).getSignature(new sdk.UserId("@u_"+scope+":chatplus.invalid"),new sdk.DeviceKeyId("ed25519:"+identity.deviceId))
+        if(!signature)throw Error("Cannot sign verification request.")
+        ensureLive()
+        const payload=sasRequestSchema.parse({...proof,signature:signature.toBase64()})
+        const response=await fetch("/api/e2ee/sas",{method:"POST",credentials:"same-origin",cache:"no-store",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload),signal:bounded()})
+        ensureLive()
+        if(!response.ok)throw Error("Verification transport rejected the request. Start a new session after expiry.")
+        const data=await response.json()
+        ensureLive()
+        return data
+      }
+      async function verifyIncoming(item:QueuedSas){
+        const signed=reconstructSasSend(item)
+        const key=await crypto.subtle.importKey("raw",decodeB64(peer!.ed25519),{name:"Ed25519"},false,["verify"])
+        if(!await crypto.subtle.verify("Ed25519",key,decodeB64(item.proof.signature),new TextEncoder().encode(sasStatement(location.origin,target,item.proof.authVersion,signed))))throw Error("Invalid peer verification signature.")
+        if(await sha256Text(sasEventIdentity(location.origin,target,signed))!==item.fingerprint)throw Error("Invalid verification event fingerprint.")
+      }
+      const req=()=>flowId?machine.getVerificationRequest(new sdk.UserId(initial.user),flowId):undefined
+      const sas=()=>{
+        const value=flowId?machine.getVerification(new sdk.UserId(initial.user),flowId):undefined
+        if(value===undefined)return undefined
+        if(!(value instanceof sdk.Sas)||value.otherUserId.toString()!==initial.user||value.otherDeviceId.toString()!==targetId||value.flowId!==flowId)throw Error("Unexpected native verification flow.")
+        return value
+      }
+      async function send(packet:unknown,mark=false){
+        ensureLive()
+        if(!(packet instanceof sdk.ToDeviceRequest))throw Error("Unsupported verification SDK request.")
+        const event=extractSasEvent(packet,initial.user,targetId,flowId,identity.deviceId)
+        const eventId=hex(crypto.getRandomValues(new Uint8Array(16)))
+        const receipt=sasQueueReceipt.parse(await transport("send",{flowId,eventId,event}))
+        if(receipt.flowId!==flowId||receipt.eventId!==eventId)throw Error("Unexpected verification receipt.")
+        if(mark){
+          if(!packet.id)throw Error("Missing native request ID.")
+          await machine.markRequestAsSent(packet.id,packet.type,"{}")
+        }
+      }
+      async function flush(){
+        // Only explicitly supported automatic key/done/cancel requests for
+        // this exact flow. Never forward unrelated SDK or signature uploads.
+        for(const packet of await machine.outgoingRequests()){
+          if(!(packet instanceof sdk.ToDeviceRequest)||!["m.key.verification.key","m.key.verification.done","m.key.verification.cancel"].includes(packet.event_type))continue
+          const body=JSON.parse(packet.body)
+          if(body.messages?.[initial.user]?.[targetId]?.transaction_id!==flowId)continue
+          await send(packet,true)
+        }
+      }
+      async function pull(){
+        const page=validateSasPull(await transport("pull",flowId?{flowId}:{}),accountId,identity.deviceId,target,targetId,generation)
+        if(!page.active){
+          if(flowId)throw Error("Verification transaction expired or invalidated.")
+          return
+        }
+        if(flowId&&flowId!==page.flowId)throw Error("Verification transaction changed.")
+        if(!flowId){
+          // A cancelled flow may have outlived the previous browser. Verify
+          // and acknowledge its sole cancellation without importing SDK state.
+          if(page.events.length===1&&page.events[0].event.type==="m.key.verification.cancel"){
+            const item=page.events[0]
+            await verifyIncoming(item)
+            ensureLive()
+            flowId=page.flowId
+            updateExpiry(page.expiresAt)
+            const receipt=sasQueueReceipt.parse(await transport("ack",{flowId,eventId:item.eventId}))
+            if(receipt.state!=="acknowledged"||receipt.flowId!==flowId||receipt.eventId!==item.eventId)throw Error("Invalid cancellation acknowledgement.")
+            return
+          }
+          if(page.events[0]?.event.type!=="m.key.verification.request")throw Error("Previous verification cannot be resumed. Wait for expiry.")
+          flowId=page.flowId
+        }
+        updateExpiry(page.expiresAt)
+        for(const item of page.events){
+          await verifyIncoming(item)
+          if(await experimentalRoomId(accountId,target,bounded())!==initial.context.roomId)throw Error("Friendship changed before importing verification.")
+          ensureLive()
+          await machine.receiveSyncChanges(JSON.stringify([{sender:initial.user,type:item.event.type,content:item.event.content}]),new sdk.DeviceLists(),new Map())
+          const request=req()
+          if(!request||request.otherUserId.toString()!==initial.user||request.otherDeviceId?.toString()!==targetId||request.flowId!==flowId)throw Error("Native verification rejected the transaction.")
+          const receipt=sasQueueReceipt.parse(await transport("ack",{flowId,eventId:item.eventId}))
+          if(receipt.state!=="acknowledged"||receipt.flowId!==flowId||receipt.eventId!==item.eventId)throw Error("Invalid verification acknowledgement.")
+        }
+        await flush()
+      }
+      function view():SasView{
+        const request=req(),session=sas()
+        const base={flowId,expiresAt:sasEffectiveExpiry(deadline,expiresAt),emoji:[] as SasView["emoji"],decimals:[] as number[]}
+        if(!flowId)return {...base,phase:"idle"}
+        if(!request||request.timedOut()||request.isCancelled()||session?.isCancelled())return {...base,phase:"cancelled"}
+        if(request.isDone()&&session?.isDone())return {...base,phase:"done"}
+        if(session?.haveWeConfirmed())return {...base,phase:"confirmed"}
+        if(session?.canBePresented()){
+          const emoji=(session.emoji()||[]).map(e=>({symbol:e.symbol,description:e.description}))
+          const decimals=Array.from(session.decimals()||[])
+          const comparison:SasView={...base,phase:"compare",emoji,decimals}
+          if(!sasComparisonBinding(comparison))throw Error("Native SAS comparison is unavailable.")
+          return comparison
+        }
+        if(session&&!session.hasBeenAccepted()&&request.weStarted())return {...base,phase:"accept-sas"}
+        if(!session&&request.isReady()&&!request.weStarted())return {...base,phase:"start"}
+        if(!session&&!request.weStarted()&&!request.isReady())return {...base,phase:"accept-request"}
+        return {...base,phase:"waiting"}
+      }
+      const act=async(action:SasAction,comparedBinding?:string)=>{
+        if(closed||running)throw Error("Verification session unavailable or busy.")
+        running=true
+        try{
+          const device=await currentDevice()
+          await pull()
+          ensureLive()
+          const state=view()
+          const request=req(),session=sas()
+          if(action==="request"){
+            if(state.phase!=="idle")throw Error("A verification transaction already exists.")
+            const [created,packet]=await device.requestVerification([sdk.VerificationMethod.SasV1])
+            flowId=created.flowId
+            await send(packet)
+            await pull()
+          }else if(action==="accept-request"){
+            if(state.phase!=="accept-request"||!request)throw Error("No incoming verification request.")
+            await send(request.acceptWithMethods([sdk.VerificationMethod.SasV1]))
+          }else if(action==="start"){
+            if(state.phase!=="start"||!request)throw Error("Verification not ready.")
+            const result=await request.startSas()
+            if(!result)throw Error("Cannot start native SAS.")
+            await send(result[1])
+          }else if(action==="accept-sas"){
+            if(state.phase!=="accept-sas"||!session)throw Error("No native SAS to accept.")
+            await send(session.accept())
+          }else if(action==="confirm"){
+            if(state.phase!=="compare"||!matchesSasComparison(state,comparedBinding)||!session||expiresAt<=Date.now())throw Error("Compare the current symbols before confirming.")
+            if(await experimentalRoomId(accountId,target,bounded())!==initial.context.roomId)throw Error("Friendship changed before verification confirmation.")
+            ensureLive()
+            const requests=await session.confirm()
+            if(requests.some(packet=>!(packet instanceof sdk.ToDeviceRequest)))throw Error("Unexpected native verification upload.")
+            for(const packet of requests)await send(packet)
+          }else if(action==="mismatch"||action==="cancel"){
+            if(!request||state.phase==="done"||state.phase==="cancelled")throw Error("No cancellable verification.")
+            if(action==="mismatch"&&(state.phase!=="compare"||!matchesSasComparison(state,comparedBinding)||!session))throw Error("No current comparison.")
+            const packet=action==="mismatch"?session!.cancelWithCode("m.mismatched_sas"):request.cancel()
+            if(packet)await send(packet)
+          }
+          await flush()
+          ensureLive()
+          const result=view()
+          if(result.phase==="done"){
+            const verified=await currentDevice()
+            if(!verified.isLocallyTrusted())throw Error("Native verification did not establish local device trust.")
+          }
+          if(result.phase==="done"||result.phase==="cancelled")close()
+          return result
+        }catch(cause){
+          // An ambiguous SDK/HTTP transition must never be replayed under a
+          // new event ID. End this ceremony, rather than guessing its state.
+          close()
+          throw cause
+        }finally{running=false;if(finishRequested)release()}
+      }
+      try{
+        await currentDevice()
+        opened=true
+        resolve({act,close})
+        await lifetime
+      }finally{aborter.signal.removeEventListener("abort",close)}
+      return true
+    },true,bounded()).then(result=>{if(!result&&!opened)reject(Error("Register this browser first."))}).catch(cause=>{if(!opened)reject(cause)}).finally(()=>{window.clearTimeout(timer);signal?.removeEventListener("abort",stop)})
+  })
+}

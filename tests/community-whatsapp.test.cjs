@@ -113,3 +113,79 @@ test("community overview retains announcements and linked chats and exposes six 
   assert.ok(panel.includes('section !== "polls"'));
   assert.match(panel, /featureFeeds\.subscribe/);
 });
+
+
+test("community legacy broadcasts and feature routes reject reserved destinations including reservation races",async()=>{
+  const features=h.loadRoute("src/app/api/community/[communityId]/features/route.ts");
+  const {conversationPolicyKey}=h.loadRoute("src/lib/e2ee/conversation-policy.ts");
+  const policy=conversationPolicyKey("group--g2");
+  const ctx={params:Promise.resolve({communityId:"c1"})};
+  for(const scenario of ["reserved","race","mfa"]){
+    for(const kind of ["announcement","feature"]){
+      h.reset({group:{communityId:"c1",memberIds:["owner","member"]}});
+      h.setGroup({id:"g2",communityId:"c1",creatorId:"owner",memberIds:["owner","member"],adminIds:["owner"]},"g2");
+      const community={id:"c1",ownerId:"owner",adminIds:["owner"],memberIds:["owner","member"],groupIds:["g1","g2"],announcements:[]};
+      h.seedKv("community:c1",community);
+      if(scenario==="reserved")h.seedKv(policy,"reserved");
+      if(scenario==="mfa")h.setSession("owner","Owner",{mfaPending:true});
+      if(scenario==="race")h.setScriptRaceHook(script=>{if(script.includes("community-announcement-cas-v1")||script.includes("local dedupeIndex"))h.seedKv(policy,"reserved");});
+      const route=kind==="announcement"?announcements:features;
+      const payload=kind==="announcement"?{text:"Release"}:{action:"createPoll",question:"Choose roadmap?",options:["A","B"]};
+      const result=await route.POST(h.request(payload),ctx);
+      assert.equal(result.status,scenario==="mfa"?401:409,scenario+" "+kind);
+      assert.deepEqual(JSON.parse(JSON.stringify(community)),JSON.parse(typeof (await h.db.get("community:c1"))==="string"?await h.db.get("community:c1"):JSON.stringify(await h.db.get("community:c1"))));
+      assert.equal(h.getMessages().length,0);
+      assert.equal(h.getMessages("g2").length,0);
+      assert.equal(h.pusherEvents.length,0);
+    }
+  }
+  h.reset();h.seedKv("community:c1",{id:"c1",ownerId:"owner",memberIds:["owner"],groupIds:["g2"],announcements:[]});h.seedKv(policy,"reserved");
+  assert.equal((await announcements.GET(new Request("http://localhost"),ctx)).status,409);
+  assert.equal((await features.GET(new Request("http://localhost"),ctx)).status,409);
+});
+
+
+test("community membership and linkage cannot bypass a reserved group, including commit races",async()=>{
+  const {conversationPolicyKey}=h.loadRoute("src/lib/e2ee/conversation-policy.ts");
+  const policy=conversationPolicyKey("group--g1");
+  const createGroup=h.loadRoute("src/app/api/community/[communityId]/groups/route.ts");
+  for(const scenario of ["reserved","race","mfa"]){
+    for(const action of ["removeGroup","delete","addMember","createGroup"]){
+      h.reset({group:{communityId:"c1",memberIds:["owner"],adminIds:["owner"],creatorId:"owner"}});
+      h.seedKv("community:c1",{id:"c1",name:"Fixture",ownerId:"owner",memberIds:["owner"],adminIds:["owner"],groupIds:["g1"],announcements:[{text:"historical"}]});
+      if(scenario==="reserved")h.seedKv(policy,"reserved");
+      if(scenario==="mfa")h.setSession("owner","Owner",{mfaPending:true});
+      if(scenario==="race")h.setScriptRaceHook(script=>{if(script.includes("community-mutation-policy-v1")||script.includes("create-community-group-cas-v1"))h.seedKv(policy,"reserved");});
+      const response=action==="createGroup"?await createGroup.POST(h.request({name:"New group"}),{params:Promise.resolve({communityId:"c1"})}):await mutate.POST(h.request({action,groupId:"g1",memberId:"member"}),{params:Promise.resolve({communityId:"c1"})});
+      assert.equal(response.status,scenario==="mfa"?401:409,scenario+" "+action);
+      assert.equal(h.getGroup().communityId,"c1");
+      const raw=await h.db.get("community:c1");
+      const community=typeof raw==="string"?JSON.parse(raw):raw;
+      assert.deepEqual(community.groupIds,["g1"]);
+      assert.deepEqual(community.memberIds,["owner"]);
+      assert.equal(h.pusherEvents.length,0);
+    }
+  }
+  for(const scenario of ["reserved","race"]){
+    h.reset();
+    if(scenario==="reserved")h.seedKv(policy,"reserved");
+    else h.setScriptRaceHook(script=>{if(script.includes("create-community-cas-v1"))h.seedKv(policy,"reserved");});
+    assert.equal((await create.POST(h.request({name:"New community",groupIds:["g1"]}))).status,409);
+    assert.equal(h.getGroup().communityId,undefined);
+  }
+});
+
+test("community list removes reserved plaintext and invitation announcement previews",async()=>{
+  h.reset({group:{communityId:"c1",memberIds:["owner"]}});
+  h.seedKv("community:c1",{id:"c1",ownerId:"owner",memberIds:["owner"],adminIds:["owner"],groupIds:["g1"],announcements:[{text:"hidden"}]});
+  h.seedKv("community:c2",{id:"c2",ownerId:"other",memberIds:["other"],groupIds:[],announcements:[{text:"invite secret"}]});
+  h.seedSet("user:owner:communities",["c1","c2"]);
+  h.seedSet("user:owner:community-invites",["c2"]);
+  h.seedKv(h.loadRoute("src/lib/e2ee/conversation-policy.ts").conversationPolicyKey("group--g1"),"reserved");
+  const result=await status(await create.GET());
+  assert.equal(result.status,200);
+  assert.equal(result.data.communities.length,1);
+  assert.equal(result.data.communities[0].legacyBlocked,true);
+  assert.deepEqual(result.data.communities[0].announcements,[]);
+  assert.deepEqual(result.data.invites[0].announcements,[]);
+});

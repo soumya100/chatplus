@@ -1,6 +1,10 @@
 import { db } from "@/lib/db"
 import { del } from "@vercel/blob"
 import { isCommunityEncryptedBlobUrl } from "@/lib/community-attachment"
+import { isLegacyBlobUrl, legacyMediaStateKey, legacyChatIdFromMessageKey, LEGACY_MEDIA_INDEX_MARKER } from "@/lib/legacy-media-state"
+import { conversationPolicyKey } from "@/lib/e2ee/conversation-policy"
+import { processLegacyCleanupJob } from "@/lib/legacy-media-cleanup"
+import { processRetiredGroups } from "@/lib/retired-group-cleanup"
 
 export const runtime = "nodejs"
 export const dynamic = "force-dynamic"
@@ -8,22 +12,29 @@ export const dynamic = "force-dynamic"
 const BATCH_SIZE = 50
 const ORPHAN_GRACE_MS = 7 * 24 * 60 * 60 * 1000
 
-function isOwnedVercelBlob(url: unknown): url is string {
-    if (typeof url !== "string") return false
-    try {
-        const parsed = new URL(url)
-        return parsed.protocol === "https:"
-            && !parsed.username
-            && !parsed.password
-            && !parsed.port
-            && /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.public\.blob\.vercel-storage\.com$/i.test(parsed.hostname)
-            && parsed.pathname.length > 1
-            && !parsed.search
-            && !parsed.hash
-    } catch {
-        return false
-    }
-}
+// Claim before the external deletion. An attachment write and this claim
+// serialize in Redis; after a claim, no new message may attach that URL.
+const atomicClaimOrphan = `
+-- chatplus-legacy-orphan-claim-v1
+local score=redis.call("ZSCORE",KEYS[1],ARGV[1])
+if not score or tonumber(score)>tonumber(ARGV[2]) then return 0 end
+if redis.call("GET",KEYS[3])~="verified-v1" then return -1 end
+local state=redis.call("GET",KEYS[2])
+if state=="attached" or state=="deleted" or redis.call("SCARD",KEYS[2]..":refs")>0 then
+  redis.call("ZREM",KEYS[1],ARGV[1])
+  return 0
+end
+if state and state~="deleting" then return 0 end
+redis.call("SET",KEYS[2],"deleting")
+return 1
+`
+const atomicFinishOrphan = `
+-- chatplus-legacy-orphan-finish-v1
+if redis.call("GET",KEYS[2])~="deleting" then return 0 end
+redis.call("SET",KEYS[2],"deleted")
+redis.call("ZREM",KEYS[1],ARGV[1])
+return 1
+`
 
 /** Vercel Cron invokes this endpoint daily; failed jobs remain in Redis. */
 export async function GET(request: Request) {
@@ -33,23 +44,31 @@ export async function GET(request: Request) {
         return new Response("Unauthorized", { status: 401 })
     }
 
+    const retired=await processRetiredGroups()
     let deleted = 0
     let failed = 0
-    const cleanupRows = await db.zrange("media:cleanup", 0, BATCH_SIZE - 1) as unknown[]
+    let deferred = 0
+    const cleanupRows = await db.zrange("media:cleanup", "-inf", Date.now(), {byScore:true,offset:0,count:BATCH_SIZE}) as unknown[]
     for (const raw of cleanupRows) {
         const serialized = typeof raw === "string" ? raw : JSON.stringify(raw)
         try {
-            const record = JSON.parse(serialized) as { url?: unknown }
-            if (!isOwnedVercelBlob(record.url)) {
+            const record = JSON.parse(serialized) as { url?: unknown; chatKey?: unknown }
+            if (!isLegacyBlobUrl(record.url)) {
                 await db.zrem("media:cleanup", serialized)
                 continue
             }
-            await del(record.url)
-            await db.zrem("media:cleanup", serialized)
-            deleted += 1
+            let policyKey:string|undefined
+            if (record.chatKey !== undefined) {
+                const chatId=legacyChatIdFromMessageKey(record.chatKey)
+                if(!chatId){await db.zrem("media:cleanup",serialized);continue}
+                policyKey=conversationPolicyKey(chatId)
+            }
+            const result=await processLegacyCleanupJob(serialized,record.url,policyKey)
+            if(result==="deleted")deleted++
+            else if(result==="deferred")deferred++
         } catch (error) {
             failed += 1
-            console.error("[media-cleanup] Deferred deletion job retained:", error)
+            console.error("[media-cleanup] Deferred deletion job retained")
         }
     }
 
@@ -60,15 +79,21 @@ export async function GET(request: Request) {
     const cutoff = Date.now() - ORPHAN_GRACE_MS
     for (const raw of orphanRows) {
         const url = typeof raw === "string" ? raw : String(raw)
-        const score = Number(await db.zscore("media:orphans", url))
-        if (!Number.isFinite(score) || score > cutoff) continue
         try {
-            if (isOwnedVercelBlob(url)) await del(url)
-            await db.zrem("media:orphans", url)
+            if (!isLegacyBlobUrl(url)) {
+                await db.zrem("media:orphans", url)
+                continue
+            }
+            const keys=["media:orphans",legacyMediaStateKey(url),LEGACY_MEDIA_INDEX_MARKER]
+            const claim=Number(await db.eval(atomicClaimOrphan,keys,[url,String(cutoff)]))
+            if(claim===-1)deferred++
+            if(claim!==1)continue
+            await del(url)
+            await db.eval(atomicFinishOrphan,keys,[url])
             deleted += 1
         } catch (error) {
             failed += 1
-            console.error("[media-cleanup] Abandoned upload retained for retry:", error)
+            console.error("[media-cleanup] Abandoned upload retained for retry")
         }
     }
 
@@ -88,5 +113,5 @@ export async function GET(request: Request) {
         }
     }
 
-    return Response.json({ deleted, failed, pendingCleanup: await db.zcard("media:cleanup"), pendingOrphans: await db.zcard("media:orphans") })
+    return Response.json({ deleted, failed, deferred, ...retired, pendingCleanup: await db.zcard("media:cleanup"), pendingOrphans: await db.zcard("media:orphans") })
 }

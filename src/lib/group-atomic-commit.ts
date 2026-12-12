@@ -1,3 +1,4 @@
+import { conversationPolicyKey } from "@/lib/e2ee/conversation-policy"
 import { db } from "@/lib/db"
 
 // Redis executes this string server-side as ONE atomic Lua transaction
@@ -11,25 +12,27 @@ import { db } from "@/lib/db"
 // documents. Result 0 = stale group document, result 2 = stale community
 // document, result 1 = committed.
 const atomicGroupMemberAdd = `
+if redis.call("EXISTS", KEYS[4]) == 1 then return -1 end
 local current = redis.call("GET", KEYS[1])
 if current ~= ARGV[1] then return 0 end
 
-local communityKey = ARGV[9]
-if communityKey ~= "" and redis.call("GET", communityKey) ~= ARGV[12] then return 2 end
+local hasCommunity = ARGV[9] ~= ""
+local communityKey = KEYS[5]
+if hasCommunity and redis.call("GET", communityKey) ~= ARGV[12] then return 2 end
 
 local addedIds = cjson.decode(ARGV[6])
 local systemMessage = cjson.decode(ARGV[7])
 
 redis.call("SET", KEYS[1], ARGV[3])
-for _, memberId in ipairs(addedIds) do
+for index, memberId in ipairs(addedIds) do
   redis.call("SADD", KEYS[2], memberId)
-  redis.call("SADD", "user:" .. memberId .. ":groups", ARGV[5])
+  redis.call("SADD", KEYS[5+index], ARGV[5])
 end
 redis.call("ZADD", KEYS[3], tonumber(systemMessage.timestamp), ARGV[7])
-if communityKey ~= "" then
+if hasCommunity then
   redis.call("SET", communityKey, ARGV[10])
-  for _, memberId in ipairs(addedIds) do
-    redis.call("SADD", "user:" .. memberId .. ":communities", ARGV[11])
+  for index, memberId in ipairs(addedIds) do
+    redis.call("SADD", KEYS[5+#addedIds+index], ARGV[11])
   end
 end
 return 1
@@ -59,7 +62,7 @@ export interface GroupMembershipCommitInput {
 export async function commitGroupMembershipAtomically(input: GroupMembershipCommitInput) {
     return db.eval(
         atomicGroupMemberAdd,
-        [input.groupKey, input.membersSetKey, input.messagesKey],
+        [input.groupKey, input.membersSetKey, input.messagesKey, conversationPolicyKey(`group--${input.groupId}`), input.community.key || input.groupKey, ...input.addedMemberIds.map(id=>`user:${id}:groups`), ...(input.community.key?input.addedMemberIds.map(id=>`user:${id}:communities`):[])],
         [
             input.expectedRaw,
             "addMembers",
