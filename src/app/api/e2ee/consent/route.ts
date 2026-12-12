@@ -18,7 +18,7 @@ async function readRequest(req:Request){
       const {done,value}=await reader.read()
       if(done)break
       size+=value.byteLength
-      if(size>8192){await reader.cancel();throw new Error("Request too large")}
+      if(size>16384){await reader.cancel();throw new Error("Request too large")}
       chunks.push(value)
     }
     return consentRequestSchema.parse(JSON.parse(Buffer.concat(chunks).toString("utf8")))

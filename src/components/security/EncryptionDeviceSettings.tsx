@@ -160,7 +160,7 @@ function SessionEncryptionDeviceSettings({sessionIdentity}:{sessionIdentity:stri
     } finally { setBusy(false) }
   }
 
-  async function consentAction(action:"status"|"propose"|"accept"|"cancel"){
+  async function consentAction(action:"status"|"propose"|"accept"|"cancel"|"attest"){
     if(!consentEnabled||busy||!accountId||!localIdentity||!peer)return
     if(action!=="status"&&!consent)return
     if((action==="propose"||action==="accept")&&!consentConfirmed)return
@@ -376,6 +376,7 @@ function SessionEncryptionDeviceSettings({sessionIdentity}:{sessionIdentity:stri
               <p className="text-xs font-semibold">Server preparation checks</p>
               {([
                 ["Mutual consent current",consent.readiness.mutualConsent],
+                ["Signed readiness from every device",consent.readiness.signedSessionReadiness],
                 ["Published keys for all agreed devices",consent.readiness.publishedDeviceKeys],
                 ["No legacy history in either chat ID",consent.readiness.legacyHistoryEmpty],
                 ["No pending legacy delivery",consent.readiness.legacyOutboxEmpty],
@@ -390,6 +391,7 @@ function SessionEncryptionDeviceSettings({sessionIdentity}:{sessionIdentity:stri
               <label className="flex items-start gap-2 text-sm"><input type="checkbox" checked={consentConfirmed} disabled={busy} onChange={event=>setConsentConfirmed(event.target.checked)}/>I agree to prepare encrypted messaging with the compared devices. I understand this does not activate encryption.</label>
               <button type="button" disabled={busy||!consentConfirmed||!peerDevices.length||peerDevices.some(d=>d.comparison!=="matched")} onClick={()=>void consentAction(consent.state==="none"?"propose":"accept")} className="min-h-[44px] rounded-xl bg-indigo-600 px-3 text-sm font-semibold text-white disabled:opacity-50">{consent.state==="none"?"Propose encryption":"Accept proposal"}</button>
             </>}
+            {consent?.state==="agreed"&&!consent.plaintextBlocked&&<div className="space-y-1"><button type="button" disabled={busy} onClick={()=>void consentAction("attest")} className="min-h-[44px] rounded-xl border px-3 text-sm font-medium disabled:opacity-50">Submit signed session readiness</button><p className="text-xs text-slate-500">After mutual consent, exchange a fresh test key and challenge every peer device. Repeat from every registered device on both accounts. This is preparation only.</p></div>}
             {consent && consent.state!=="none" && <button type="button" disabled={busy} onClick={()=>void consentAction("cancel")} className="min-h-[44px] rounded-xl border px-3 text-sm font-medium disabled:opacity-50">Withdraw consent</button>}
           </section>}
           {experimentalMessagesEnabled && peer && <section aria-label="Experimental encrypted test conversation" className="space-y-3 rounded-xl border border-indigo-200 bg-indigo-50/40 p-3 dark:border-indigo-900 dark:bg-indigo-950/20">

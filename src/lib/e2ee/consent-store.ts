@@ -4,7 +4,8 @@ import {listRegisteredDevices} from "./device-store"
 import {friendshipGenerationKey} from "./friendship-generation"
 import {conversationPolicyKey,legacyUploadWatermarkKey} from "./conversation-policy"
 import {CONSENT_TTL_MS,consentStatusSchema,type ConsentRequest} from "./consent-contract"
-import {verifyConsent} from "./consent-policy"
+import {verifyConsent,verifyReadinessConfirmations} from "./consent-policy"
+import {experimentalRoomFor} from "./message-policy"
 import {matrixUserForAccount} from "./prekey-policy"
 
 const digest=(value:string)=>createHash("sha256").update(value).digest("hex")
@@ -35,7 +36,7 @@ local function active(key,id,ed,curve)
 end
 if not active(KEYS[3],ARGV[4],ARGV[5],ARGV[6]) then return {0,"{}"} end
 local action=ARGV[7]
-if action~="status" and action~="propose" and action~="accept" and action~="cancel" then return {0,"{}"} end
+if action~="status" and action~="propose" and action~="accept" and action~="cancel" and action~="attest" then return {0,"{}"} end
 -- Signed epoch, never a server-selected replacement for an old approval.
 local generation=redis.call("GET",KEYS[10]) or ""
 if generation~=ARGV[14] then return {0,"{}"} end
@@ -126,9 +127,41 @@ local function uploadWindowClear()
   if not deadline or deadline>9007199254740991 then return false end
   return deadline<=now
 end
+-- Check evidence again at read time; the application verifies signatures
+-- before EVAL, and this transaction binds them to the current consent/roster.
+local function batchCurrent(batch,sender,receivers,receiverVersion)
+  if type(batch)~="table" or #batch~=#receivers or #batch<1 then return false end
+  local seen={}
+  local session=batch[1].sessionId
+  for _,c in ipairs(batch) do
+    if c.generation~=generation or c.roomId~=ARGV[16] or c.sessionId~=session or c.senderDeviceId~=sender.deviceId or
+       c.sender.deviceId~=sender.deviceId or c.sender.ed25519~=sender.ed25519 or c.sender.curve25519~=sender.curve25519 or
+       c.recipientAuthVersion~=receiverVersion or c.expiresAt<=now or c.expiresAt>now+660000 or c.signedAt>=c.expiresAt or
+       c.signedAt>now+60000 or c.signedAt<c.expiresAt-660000 or c.signedAt<current.acceptedAt or seen[c.recipientDeviceId] then return false end
+    local matched=false
+    for _,d in ipairs(receivers) do
+      if c.recipientDeviceId==d.deviceId and c.recipient.deviceId==d.deviceId and c.recipient.ed25519==d.ed25519 and c.recipient.curve25519==d.curve25519 then matched=true end
+    end
+    if not matched then return false end
+    seen[c.recipientDeviceId]=true
+  end
+  return true
+end
+local function allAttested()
+  if not current or current.state~="agreed" or type(current.attestations)~="table" then return false end
+  local function side(account,senders,receivers,receiverVersion)
+    local rows=current.attestations[account]
+    if type(rows)~="table" then return false end
+    for _,d in ipairs(senders) do
+      if not batchCurrent(rows[d.deviceId],d,receivers,receiverVersion) then return false end
+    end
+    return true
+  end
+  return side(current.proposedBy,current.proposerRoster,current.peerRoster,current.peerVersion) and side(current.proposedTo,current.peerRoster,current.proposerRoster,current.proposerVersion)
+end
 local function view()
   local result={state="none",generation=generation,activationAllowed=false,encryptionActive=false,plaintextBlocked=redis.call("EXISTS",KEYS[9])==1,
-    readiness={mutualConsent=current~=nil and current.state=="agreed",publishedDeviceKeys=allPublished(),
+    readiness={mutualConsent=current~=nil and current.state=="agreed",signedSessionReadiness=allAttested(),publishedDeviceKeys=allPublished(),
       legacyHistoryEmpty=redis.call("ZCARD",KEYS[11])==0 and redis.call("ZCARD",KEYS[12])==0,
       legacyOutboxEmpty=redis.call("ZCARD",KEYS[13])==0 and redis.call("ZCARD",KEYS[14])==0,legacyUploadWindowClear=uploadWindowClear()}}
   if current then
@@ -147,6 +180,20 @@ if action=="cancel" then
   return view()
 end
 if redis.call("EXISTS",KEYS[9])==1 then return {-4,"{}"} end
+if action=="attest" then
+  if not current or current.state~="agreed" or current.offerId~=offer then return {-2,"{}"} end
+  local own=current.proposedBy==actor and current.proposerRoster or current.peerRoster
+  local others=current.proposedBy==actor and current.peerRoster or current.proposerRoster
+  local sender=nil
+  for _,d in ipairs(own) do if d.deviceId==ARGV[4] then sender=d end end
+  local batch=cjson.decode(ARGV[15])
+  if not sender or not batchCurrent(batch,sender,others,peerVersion) then return {-3,"{}"} end
+  current.attestations=current.attestations or {}
+  current.attestations[actor]=current.attestations[actor] or {}
+  current.attestations[actor][sender.deviceId]=batch
+  redis.call("SET",KEYS[8],cjson.encode(current),"PX",math.max(1,tonumber(current.expiresAt)-now))
+  return view()
+end
 local ownRoster=cjson.decode(ARGV[10])
 local peerRoster=cjson.decode(ARGV[11])
 if not rosterMatches(KEYS[3],ownRoster) or not rosterMatches(KEYS[4],peerRoster) then return {-3,"{}"} end
@@ -176,6 +223,7 @@ export async function processConsent(origin:string,actor:string,version:number,r
   if(!own||!verifyConsent(origin,actor,version,request,own))return {status:0,body:{}}
   const peer=request.peerAccountId
   const peerDevices=await listRegisteredDevices(peer)
+  if(request.action==="attest"&&!verifyReadinessConfirmations(origin,actor,request,own,peerDevices))return {status:0,body:{}}
   const bundles=[...ownDevices.filter(d=>d.revokedAt===null).map(d=>({accountId:actor,deviceId:d.deviceId,matrixUser:matrixUserForAccount(origin,actor)})),...peerDevices.filter(d=>d.revokedAt===null).map(d=>({accountId:peer,deviceId:d.deviceId,matrixUser:matrixUserForAccount(origin,peer)}))]
   const canonical=[actor,peer].sort().join("--")
   const reverse=[actor,peer].sort().reverse().join("--")
@@ -186,7 +234,7 @@ export async function processConsent(origin:string,actor:string,version:number,r
     ...bundles.map(d=>"e2ee:initial-keys:"+digest(JSON.stringify([d.accountId,d.deviceId]))),legacyUploadWatermarkKey(canonical)]
   const [status,raw]=await db.eval(consentAtomic,keys,[actor,peer,String(version),own.deviceId,own.ed25519,own.curve25519,request.action,String(request.timestamp),
     "offerId" in request?request.offerId:"","ownRoster" in request?JSON.stringify(request.ownRoster):"[]",
-    "peerRoster" in request?JSON.stringify(request.peerRoster):"[]",String(CONSENT_TTL_MS),JSON.stringify(bundles),request.generation]) as [number|string,unknown]
+    "peerRoster" in request?JSON.stringify(request.peerRoster):"[]",String(CONSENT_TTL_MS),JSON.stringify(bundles),request.generation,request.action==="attest"?JSON.stringify(request.confirmations):"[]",experimentalRoomFor(origin,actor,peer,request.generation)]) as [number|string,unknown]
   if(Number(status)!==1)return {status:Number(status),body:{}}
   return {status:1,body:consentStatusSchema.parse(typeof raw==="string"?JSON.parse(raw):raw)}
 }

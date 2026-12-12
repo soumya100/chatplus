@@ -796,7 +796,7 @@ export async function readExperimentalMessages(accountId:string,target:string,si
 // Signed, non-activating consent. The exact current peer roster must be
 // independently compared before proposing or accepting. The server checks
 // both full active registries again; incomplete public-key directories fail.
-export async function experimentalConsent(accountId:string,target:string,action:"status"|"propose"|"accept"|"cancel",offerId?:string,expectedGeneration?:string):Promise<ConsentStatus>{
+export async function experimentalConsent(accountId:string,target:string,action:"status"|"propose"|"accept"|"cancel"|"attest",offerId?:string,expectedGeneration?:string):Promise<ConsentStatus>{
   const result=await withRegisteredBrowser(accountId,async(scope,identity,devices,machine,version)=>{
     if(!Number.isSafeInteger(version)||version<0)throw new Error("Invalid device session.")
     const sdk=await import("@matrix-org/matrix-sdk-crypto-wasm")
@@ -812,6 +812,21 @@ export async function experimentalConsent(accountId:string,target:string,action:
       if(active.some(d=>d.deviceId!==identity.deviceId&&comparisonStatus(d,ownPins.find(pin=>pin.deviceId===d.deviceId))!=="matched"))throw new Error("Compare all other active devices on your account before recording consent.")
       proof.ownRoster=active.map(({deviceId,ed25519,curve25519})=>({deviceId,ed25519,curve25519}))
       proof.peerRoster=recipientSnapshot(peer.devices)
+    }
+    if(action==="attest"){
+      const directory=await queryPeer(machine,scope,identity,accountId,version,target)
+      if(directory.context.generation!==context.generation||!directory.devices.length||directory.devices.some(d=>d.comparison!=="matched"))throw new Error("Compare the current peer devices first.")
+      const snapshot=recipientSnapshot(directory.devices)
+      const marker=await journalRead<TestSessionMarker>(JSON.stringify(["test-session",scope,identity.deviceId,target,context.roomId]))
+      if(!marker||marker.expiresAt<=Date.now()||JSON.stringify(marker.recipients)!==JSON.stringify(snapshot))throw new Error("Rotate and exchange the current test session first.")
+      const confirmations:SessionConfirmation[]=[]
+      for(const recipient of snapshot){
+        const evidence=await journalRead<PendingSessionEvidence>(sessionReadinessKey(scope,identity.deviceId,target,recipient.deviceId,context.roomId))
+        if(!evidence?.confirmation||!await verifiedSessionConfirmation(accountId,target,evidence,{roomId:context.roomId,sessionId:marker.sessionId,senderDeviceId:identity.deviceId,sender:identity,recipient,generation:context.generation}))throw new Error("Every peer device must confirm this test session.")
+        confirmations.push(evidence.confirmation)
+      }
+      proof.confirmations=confirmations
+      proof.offerId=offerId
     }
     if(action==="propose")proof.offerId=hex(crypto.getRandomValues(new Uint8Array(16)))
     if(action==="accept"||action==="cancel")proof.offerId=offerId
