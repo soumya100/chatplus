@@ -1198,3 +1198,13 @@ test("readiness epoch rotates before explicit session recovery and is checked at
   assert.match(browser,/await readinessMaintenance\(machine,scope,accountId,version,identity,target,generation,"invalidate"\)\s+await journalWrite\(markerKey,undefined\)/);
   assert.match(browser,/readinessEpoch:current\.readinessEpoch/);
 });
+
+
+test("sibling diagnostics require independent identity comparison and cannot acknowledge room keys",()=>{
+  const browser=read("src/lib/e2ee/browser-enrollment.ts");
+  const store=read("src/lib/e2ee/device-event-store.ts");
+  assert.match(browser,/if\(target!==accountId\)return matchedPeer/);
+  assert.match(browser,/comparisonStatus\(sibling,pins\.find/);
+  assert.match(browser,/if\(sibling&&decrypted\.type!==DEVICE_PROBE_TYPE\)throw/);
+  assert.match(store,/if ARGV\[4\]==ARGV\[7\] or ARGV\[14\]~="" then return/);
+});

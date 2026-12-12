@@ -58,6 +58,7 @@ const queuedEvent = z.object({
 }).strict()
 export type QueuedDeviceEvent = z.infer<typeof queuedEvent>
 export function validateDeviceInbox(raw: unknown, actor: string, own: { deviceId: string; curve25519: string }, peerAccount: string, peer: { deviceId: string; curve25519: string }, generation: string, now = Date.now()) {
+  if(actor===peerAccount&&(own.deviceId===peer.deviceId||generation!==""))throw new Error("Invalid same-account inbox scope.")
   const result = z.object({ events: z.array(queuedEvent).max(20), hasMore: z.boolean() }).strict().parse(raw)
   const ids = new Set<string>()
   for (const event of result.events) {

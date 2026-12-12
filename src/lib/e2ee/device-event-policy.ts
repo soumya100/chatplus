@@ -4,7 +4,7 @@ import { deviceEventStatement, DEVICE_EVENT_RETENTION_MS, type DeviceEventReques
 type Identity = { deviceId: string; ed25519: string; curve25519: string; revokedAt: number | null }
 export function verifyDeviceEventRequest(origin: string, actor: string, authVersion: number, request: DeviceEventRequest, own: Identity, peer: Identity, now = Date.now()) {
   try {
-    if (actor === request.peerAccountId || own.deviceId !== request.deviceId || peer.deviceId !== request.peerDeviceId ||
+    if ((actor === request.peerAccountId && (request.generation!=="" || request.deviceId===request.peerDeviceId)) || own.deviceId !== request.deviceId || peer.deviceId !== request.peerDeviceId ||
         own.revokedAt !== null || peer.revokedAt !== null || !Number.isSafeInteger(authVersion) || authVersion < 0 ||
         Math.abs(now - request.timestamp) > 60_000) return false
     if (request.action === "send" && (request.createdAt > now || request.createdAt <= now - DEVICE_EVENT_RETENTION_MS ||

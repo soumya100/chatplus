@@ -82,3 +82,20 @@ test("discard proof binds exact event fingerprint and cannot be reused as acknow
   const ack=contract.deviceEventRequestSchema.parse({...rest,action:"ack"});
   assert.equal(policy.verifyDeviceEventRequest(origin,"alice",2,ack,own,peer,now),false);
 });
+
+
+test("same-account encrypted device events require distinct active sibling identities and empty generation",()=>{
+  const {publicKey,privateKey}=generateKeyPairSync("ed25519");
+  const key=n=>Buffer.alloc(32,n).toString("base64").replace(/=+$/,"");
+  const own={deviceId:"current-device",ed25519:Buffer.from(publicKey.export({format:"jwk"}).x,"base64url").toString("base64").replace(/=+$/,""),curve25519:key(1),revokedAt:null};
+  const peer={deviceId:"sibling-device",ed25519:key(2),curve25519:key(3),revokedAt:null};
+  const origin="https://fixture.example",now=Date.now();
+  const base={action:"pull",deviceId:own.deviceId,peerAccountId:"alice",peerDeviceId:peer.deviceId,generation:"",timestamp:now,nonce:"a".repeat(64)};
+  const signed=req=>contract.deviceEventRequestSchema.parse({...req,signature:sign(null,Buffer.from(contract.deviceEventStatement(origin,"alice",2,req)),privateKey).toString("base64").replace(/=+$/,"")});
+  assert.equal(policy.verifyDeviceEventRequest(origin,"alice",2,signed(base),own,peer,now),true);
+  assert.equal(policy.verifyDeviceEventRequest(origin,"alice",2,signed({...base,generation:"b".repeat(64)}),own,peer,now),false);
+  assert.equal(policy.verifyDeviceEventRequest(origin,"alice",2,signed({...base,peerDeviceId:own.deviceId}),own,own,now),false);
+  assert.equal(policy.verifyDeviceEventRequest(origin,"alice",2,signed(base),own,{...peer,revokedAt:now},now),false);
+  assert.throws(()=>contract.validateDeviceInbox({events:[],hasMore:false},"alice",own,"alice",own,"",now));
+  assert.throws(()=>contract.validateDeviceInbox({events:[],hasMore:false},"alice",own,"alice",peer,"b".repeat(64),now));
+});

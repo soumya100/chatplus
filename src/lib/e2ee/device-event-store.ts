@@ -18,12 +18,17 @@ local bRaw = redis.call("GET", KEYS[2])
 if not aRaw or not bRaw then return {0,"{}"} end
 local a = cjson.decode(aRaw)
 local b = cjson.decode(bRaw)
-if a.id ~= ARGV[1] or b.id ~= ARGV[2] or ARGV[1] == ARGV[2] or
+if a.id ~= ARGV[1] or b.id ~= ARGV[2] or
    (a.suspendedAt and a.suspendedAt ~= cjson.null) or (b.suspendedAt and b.suspendedAt ~= cjson.null) or
    tonumber((a.auth or {}).sessionVersion or 0) ~= tonumber(ARGV[3]) then return {0,"{}"} end
-if redis.call("SISMEMBER", KEYS[5], ARGV[2]) ~= 1 or redis.call("SISMEMBER", KEYS[6], ARGV[1]) ~= 1 then return {0,"{}"} end
--- Bind all actions to the signed friendship epoch at commit time.
-if (redis.call("GET",KEYS[9]) or "") ~= ARGV[14] then return {0,"{}"} end
+-- Sibling transport is scoped to two distinct devices of the same active
+-- account. Cross-account transport still requires mutual friendship/epoch.
+if ARGV[1]==ARGV[2] then
+  if ARGV[4]==ARGV[7] or ARGV[14]~="" then return {0,"{}"} end
+else
+  if redis.call("SISMEMBER", KEYS[5], ARGV[2]) ~= 1 or redis.call("SISMEMBER", KEYS[6], ARGV[1]) ~= 1 then return {0,"{}"} end
+  if (redis.call("GET",KEYS[9]) or "") ~= ARGV[14] then return {0,"{}"} end
+end
 local ownRaw = redis.call("HGET", KEYS[3], ARGV[4])
 local peerRaw = redis.call("HGET", KEYS[4], ARGV[7])
 if not ownRaw or not peerRaw then return {0,"{}"} end

@@ -464,12 +464,32 @@ async function matchedPeer(machine: Machine, scope: string, identity: Enrollment
   return { peer, device, user: directory.user, context:directory.context }
 }
 
+// For sibling diagnostics, use the exact account registry and independently
+// compared local pins. Never pass a self-account through a friendship room.
+async function matchedDiagnosticDevice(machine:Machine,scope:string,identity:EnrollmentPublicIdentity,devices:RemoteDevice[],accountId:string,version:number,target:string,targetId:string){
+  if(target!==accountId)return matchedPeer(machine,scope,identity,accountId,version,target,targetId)
+  const active=devices.filter(d=>d.revokedAt===null)
+  const sibling=active.find(d=>d.deviceId===targetId&&d.deviceId!==identity.deviceId)
+  const pins=await readPins(scope,identity.deviceId)
+  if(!sibling||comparisonStatus(sibling,pins.find(p=>p.deviceId===targetId))!=="matched")throw new Error("Independently compare this sibling device first.")
+  const sdk=await import("@matrix-org/matrix-sdk-crypto-wasm")
+  const user="@u_"+scope+":chatplus.invalid"
+  const directory=validateOwnDeviceDirectory(await signedDistribution(machine,scope,accountId,version,identity.deviceId,accountId,"","query"),user,active)
+  const query=machine.queryKeysForUsers([new sdk.UserId(user)])
+  if(!query.id)throw new Error("Missing native sibling directory query.")
+  await machine.markRequestAsSent(query.id,query.type,JSON.stringify(directory))
+  const device=await machine.getDevice(new sdk.UserId(user),new sdk.DeviceId(targetId))
+  if(!device||device.ed25519Key?.toBase64()!==sibling.ed25519||device.curve25519Key?.toBase64()!==sibling.curve25519)throw new Error("Compared sibling SDK identity unavailable.")
+  const peer:PeerDevice={...sibling,comparison:"matched"}
+  return {peer,device,user,context:{peerAccountId:accountId,generation:"",roomId:""}}
+}
+
 // Fixed diagnostic payload only. This uses the SDK's native Olm device-event
 // encryption; no room key or user message is generated. Persist the exact
 // ciphertext before attempting delivery so an HTTP retry never re-encrypts.
 export async function sendDeviceProbe(accountId: string, target: string, targetId: string) {
   const result = await withRegisteredBrowser(accountId, async (scope, identity, _devices, machine, version) => {
-    const {peer, device, context} = await matchedPeer(machine, scope, identity, accountId, version, target, targetId)
+    const {peer, device, context} = await matchedDiagnosticDevice(machine,scope,identity,_devices,accountId,version,target,targetId)
     await pruneJournal()
     const {generation}=context
     const key = JSON.stringify(["out", scope, identity.deviceId, target, targetId,generation])
@@ -482,6 +502,10 @@ export async function sendDeviceProbe(accountId: string, target: string, targetI
     }
     if (pending.envelope.senderKey !== identity.curve25519 || pending.envelope.recipientKey !== peer.curve25519) throw new Error("Pending diagnostic identity changed.")
     const reply = await eventRequest(machine, scope, accountId, version, identity, target, targetId, generation, "send", pending)
+    if(reply.state==="discarded"){
+      await journalWrite(key,undefined)
+      throw new Error("Recipient discarded the interrupted diagnostic. Send a fresh diagnostic.")
+    }
     if (reply.state !== "pending" && reply.state !== "acknowledged") throw new Error("Invalid device queue receipt.")
     await journalWrite(key, undefined)
     return "Encrypted diagnostic accepted by the queue. Recipient decryption is not yet confirmed."
@@ -496,7 +520,8 @@ export async function sendDeviceProbe(accountId: string, target: string, targetI
 // leave a replay undecryptable; fail closed instead of acknowledging it.
 export async function receiveDeviceProbes(accountId: string, target: string, targetId: string, recoverInterrupted=false) {
   const result = await withRegisteredBrowser(accountId, async (scope, identity, _devices, machine, version) => {
-    const {peer, user, device, context} = await matchedPeer(machine, scope, identity, accountId, version, target, targetId)
+    const {peer, user, device, context} = await matchedDiagnosticDevice(machine,scope,identity,_devices,accountId,version,target,targetId)
+    const sibling=target===accountId
     const sdk = await import("@matrix-org/matrix-sdk-crypto-wasm")
     await pruneJournal()
     const {generation,roomId:expectedRoom}=context
@@ -505,7 +530,7 @@ export async function receiveDeviceProbes(accountId: string, target: string, tar
     let count = 0
     for (const event of page.events) {
       await verifyIncomingProbe(event, peer)
-      if(await experimentalRoomId(accountId,target)!==expectedRoom)throw new Error("Experimental room changed.")
+      if(!sibling&&await experimentalRoomId(accountId,target)!==expectedRoom)throw new Error("Experimental room changed.")
       const key = JSON.stringify(["in", scope, identity.deviceId, target, targetId,generation,event.eventId])
       const intentKey=JSON.stringify(["in-processing",scope,identity.deviceId,target,targetId,generation,event.eventId])
       let receipt = await journalRead<ProbeReceipt>(key)
@@ -516,12 +541,14 @@ export async function receiveDeviceProbes(accountId: string, target: string, tar
         // ambiguous event. Never discard an unattempted or completed event.
         if(receipt||!intent)continue
         const markerKey=JSON.stringify(["test-session",scope,identity.deviceId,target,expectedRoom])
-        await readinessMaintenance(machine,scope,accountId,version,identity,target,generation,"invalidate")
-        await journalWrite(markerKey,undefined)
+        if(!sibling){
+          await readinessMaintenance(machine,scope,accountId,version,identity,target,generation,"invalidate")
+          await journalWrite(markerKey,undefined)
+        }
         const discarded=await eventRequest(machine,scope,accountId,version,identity,target,targetId,generation,"discard",{eventId:event.eventId,fingerprint:event.fingerprint})
         if(discarded.state!=="discarded")throw new Error("Invalid interrupted event recovery receipt.")
         await journalWrite(intentKey,undefined)
-        return "Interrupted test event discarded, not acknowledged. Ask the peer to exchange a fresh test room key and repeat session challenges."
+        return sibling?"Interrupted sibling diagnostic discarded, not acknowledged. Send a fresh diagnostic.":"Interrupted test event discarded, not acknowledged. Ask the peer to exchange a fresh test room key and repeat session challenges."
       }
       if(!receipt&&intent)throw new Error("Interrupted native decryption. Recover the interrupted test event explicitly; it was not acknowledged.")
       if (!receipt) {
@@ -534,6 +561,9 @@ export async function receiveDeviceProbes(accountId: string, target: string, tar
         if (processed.length !== 1 || !(processed[0] instanceof sdk.DecryptedToDeviceEvent) || processed[0].encryptionInfo.senderCurve25519Key !== peer.curve25519) throw new Error("Diagnostic could not be decrypted; no acknowledgement sent.")
         const decrypted = JSON.parse(processed[0].rawEvent)
         if (decrypted.sender !== user) throw new Error("Unexpected decrypted sender; no acknowledgement sent.")
+        // Sibling diagnostics are not yet a conversation-scoped room-key
+        // import path. Never acknowledge arbitrary sibling event types.
+        if(sibling&&decrypted.type!==DEVICE_PROBE_TYPE)throw new Error("Unsupported sibling event; no acknowledgement sent.")
         let response:PendingProbe|undefined
         if (decrypted.type === DEVICE_PROBE_TYPE) {
           const content = deviceProbeContent.safeParse(decrypted.content)

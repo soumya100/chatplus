@@ -1511,3 +1511,34 @@ test("same-account key distribution returns the whole published directory and co
   await redis(["HSET","registry:alice",b.deviceId,JSON.stringify({...b,revokedAt:Date.now()})]);
   assert.deepEqual(JSON.parse((await call("query","revoked",[a.deviceId,b.deviceId]))[1]),{[a.deviceId]:bundle(a).device_keys});
 });
+
+
+test("sibling device transport isolates recipient inboxes, denies self delivery and preserves terminal outcomes",{skip:!enabled},async()=>{
+  await redis(["FLUSHDB"]);
+  const script=lua("src/lib/e2ee/device-event-store.ts","deviceEventAtomic");
+  const a={deviceId:"current-device",ed25519:"a-ed",curve25519:"a-curve",revokedAt:null},b={deviceId:"sibling-device",ed25519:"b-ed",curve25519:"b-curve",revokedAt:null},c={deviceId:"third-device",ed25519:"c-ed",curve25519:"c-curve",revokedAt:null};
+  const now=Date.now();
+  await redis(["SET","user:alice",JSON.stringify({id:"alice",auth:{sessionVersion:2}})]);
+  for(const d of [a,b,c])await redis(["HSET","registry:alice",d.deviceId,JSON.stringify(d)]);
+  const record={eventId:"fixture-event",senderAccountId:"alice",senderDeviceId:a.deviceId,recipientAccountId:"alice",recipientDeviceId:b.deviceId,state:"pending",generation:"",expiresAt:now+604800000,fingerprint:"fixture-fingerprint",envelope:{senderKey:a.curve25519,recipientKey:b.curve25519,body:"ciphertext"},proof:{createdAt:now,timestamp:now}};
+  async function call(action,nonce,own,other,generation="",fingerprint=""){
+    const recipient=action==="send"?other:own;
+    const keys=["user:alice","user:alice","registry:alice","registry:alice","friends:alice","friends:alice","nonce:"+nonce,"inbox:"+recipient.deviceId,"generation"];
+    const args=["alice","alice","2",own.deviceId,own.ed25519,own.curve25519,other.deviceId,other.ed25519,other.curve25519,action,String(now),"event:1",JSON.stringify(record),generation,fingerprint];
+    const [status,body]=(await evalLua(script,keys,args)).split("\n");
+    return [Number(status),JSON.parse(body)];
+  }
+  assert.equal((await call("send","self",a,a))[0],0);
+  assert.equal((await call("send","epoch",a,b,"b".repeat(64)))[0],0);
+  assert.equal(await redis(["EXISTS","nonce:self"]),"0");
+  assert.equal(await redis(["EXISTS","nonce:epoch"]),"0");
+  assert.deepEqual(await call("send","send",a,b),[1,{state:"pending"}]);
+  assert.equal((await call("pull","receive",b,a))[1].events[0].senderDeviceId,a.deviceId);
+  assert.deepEqual((await call("pull","wrong-inbox",c,a))[1].events,{});
+  assert.equal((await call("ack","wrong-sender",b,c))[0],0);
+  assert.deepEqual(await call("discard","discard",b,a,"",record.fingerprint),[1,{state:"discarded"}]);
+  assert.equal((await call("ack","false-ack",b,a))[0],-2);
+  assert.deepEqual(await call("send","retry",a,b),[1,{state:"discarded"}]);
+  await redis(["HSET","registry:alice",b.deviceId,JSON.stringify({...b,revokedAt:now})]);
+  assert.equal((await call("pull","revoked",b,a))[0],0);
+});
