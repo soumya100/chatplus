@@ -38,7 +38,10 @@ local action=ARGV[7]
 if action~="status" and action~="propose" and action~="accept" and action~="cancel" then return {0,"{}"} end
 if not redis.call("SET",KEYS[7],"1","EX",180,"NX") then return {-1,"{}"} end
 local generation=redis.call("GET",KEYS[10]) or "legacy"
-local now=tonumber(ARGV[8])
+-- Use Redis server time for security decisions, not the caller's clock.
+-- The signed request timestamp is validated in verifyConsent before this script.
+local clock=redis.call("TIME")
+local now=tonumber(clock[1])*1000+math.floor(tonumber(clock[2])/1000)
 local offer=ARGV[9]
 local function rosterMatches(key,expected)
   if type(expected)~="table" or #expected<1 or #expected>10 then return false end
