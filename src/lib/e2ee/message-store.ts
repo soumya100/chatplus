@@ -28,9 +28,26 @@ if own.deviceId~=ARGV[4] or own.ed25519~=ARGV[5] or own.curve25519~=ARGV[6] or
    (own.revokedAt and own.revokedAt~=cjson.null) then return {0,"{}"} end
 local action=ARGV[7]
 if action~="send" and action~="history" then return {0,"{}"} end
-if not redis.call("SET",KEYS[7],"1","EX",180,"NX") then return {-1,"{}"} end
-local now=tonumber(ARGV[8])
+-- Revalidate the signed request against the authoritative Redis clock before
+-- consuming a nonce, pruning history or committing a ciphertext event.
+local clock=redis.call("TIME")
+local now=tonumber(clock[1])*1000+math.floor(tonumber(clock[2])/1000)
+local signedAt=tonumber(ARGV[8])
+if not signedAt or signedAt~=math.floor(signedAt) or math.abs(now-signedAt)>60000 then return {0,"{}"} end
 local room=ARGV[9]
+local record=nil
+if action=="send" then
+  record=cjson.decode(ARGV[11])
+  local created=tonumber(record.createdAt)
+  local expires=tonumber(record.expiresAt)
+  if not created or created~=math.floor(created) or created<=0 or created>now or
+     not expires or expires~=created+604800000 or expires<=now or
+     type(record.proof)~="table" or record.proof.timestamp~=signedAt or
+     record.roomId~=room or record.senderAccountId~=ARGV[1] or record.peerAccountId~=ARGV[2] or record.senderDeviceId~=ARGV[4] or
+     record.content.device_id~=ARGV[4] or record.content.sender_key~=ARGV[6] then return {0,"{}"} end
+  record.queuedAt=now
+end
+if not redis.call("SET",KEYS[7],"1","EX",180,"NX") then return {-1,"{}"} end
 local count=0
 local visible={}
 local items=redis.call("HGETALL",KEYS[8])
@@ -57,9 +74,7 @@ if action=="history" then
   for i=1,math.min(20,#visible) do page[i]=visible[i];nextAfter=visible[i].sequence end
   return {1,cjson.encode({events=page,nextAfter=nextAfter,hasMore=#visible>20})}
 end
-local record=cjson.decode(ARGV[11])
-if record.roomId~=room or record.senderAccountId~=ARGV[1] or record.peerAccountId~=ARGV[2] or record.senderDeviceId~=ARGV[4] or
-   record.content.device_id~=ARGV[4] or record.content.sender_key~=ARGV[6] or tonumber(record.expiresAt)<=now then return {0,"{}"} end
+-- The send record was validated before any replay or history mutation.
 -- Require all current active recipient identities, including active devices
 -- that have not published keys yet. No partial fanout or admin exception.
 local roster={}
@@ -98,10 +113,9 @@ export async function processExperimentalMessage(actor:string,version:number,ori
   if(!own || !verifyExperimentalMessage(origin,actor,version,request,own)) return {status:0,body:{}}
   const peer=request.peerAccountId
   const roomDigest=digest(JSON.stringify([origin,...[actor,peer].sort()]))
-  const now=Date.now()
   const record=request.action==="send"?{
     eventId:request.eventId,roomId:request.roomId,senderAccountId:actor,peerAccountId:peer,senderDeviceId:own.deviceId,
-    content:request.content,recipients:request.recipients,createdAt:request.createdAt,queuedAt:now,
+    content:request.content,recipients:request.recipients,createdAt:request.createdAt,
     expiresAt:request.createdAt+EXPERIMENTAL_MESSAGE_RETENTION_MS,
     fingerprint:digest(experimentalMessageIdentity(origin,actor,request)),
     proof:{authVersion:version,timestamp:request.timestamp,nonce:request.nonce,signature:request.signature},
@@ -111,7 +125,7 @@ export async function processExperimentalMessage(actor:string,version:number,ori
     "e2ee:experimental-message-nonce:"+digest(JSON.stringify([actor,own.deviceId,request.nonce])),
     "e2ee:experimental-messages:"+roomDigest,"e2ee:experimental-message-sequence:"+roomDigest]
   const [status,raw]=await db.eval(experimentalMessageAtomic,keys,[actor,peer,String(version),own.deviceId,own.ed25519,own.curve25519,
-    request.action,String(now),request.roomId,eventKey,JSON.stringify(record),String(request.action==="history"?request.after:0)]) as [number|string,unknown]
+    request.action,String(request.timestamp),request.roomId,eventKey,JSON.stringify(record),String(request.action==="history"?request.after:0)]) as [number|string,unknown]
   const body=typeof raw==="string"?JSON.parse(raw):raw
   if(Number(status)===1 && request.action==="history"){
     const page=body as {events?:unknown;nextAfter?:number;hasMore?:boolean}

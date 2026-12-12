@@ -101,3 +101,16 @@ test("experimental message route publishes only after new durable send and never
     assert.equal(triggers.length,2);
   }finally{for(const [k,v] of Object.entries(old)){if(v===undefined)delete process.env[k];else process.env[k]=v;}}
 });
+
+
+test("experimental message store checks Redis time before nonce consumption and uses signed request timestamp",()=>{
+  const source=fs.readFileSync("src/lib/e2ee/message-store.ts","utf8");
+  const lua=source.match(/const experimentalMessageAtomic = `([\s\S]*?)`/)[1];
+  const freshness=lua.indexOf("math.abs(now-signedAt)>60000");
+  const nonce=lua.indexOf('redis.call("SET",KEYS[7],"1","EX",180,"NX")');
+  const prune=lua.indexOf('redis.call("HDEL",KEYS[8]');
+  assert.match(lua,/redis\.call\("TIME"\)/);
+  assert.ok(freshness>=0 && nonce>freshness && prune>nonce);
+  assert.match(lua,/record\.queuedAt=now/);
+  assert.match(source,/request\.action,String\(request\.timestamp\),request\.roomId/);
+});

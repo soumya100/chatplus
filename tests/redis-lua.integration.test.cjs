@@ -1021,7 +1021,7 @@ test("experimental ciphertext history is roster-bound, device-scoped, idempotent
   await redis(["SET","user:bob",JSON.stringify({id:"bob",auth:{sessionVersion:3}})]);
   await redis(["HSET","registry:alice",a.deviceId,JSON.stringify(a)]);
   await redis(["HSET","registry:bob",b.deviceId,JSON.stringify(b)]);
-  const record={eventId:"fixture-event",roomId:room,senderAccountId:"alice",peerAccountId:"bob",senderDeviceId:a.deviceId,content:{device_id:a.deviceId,sender_key:a.curve25519,ciphertext:"encrypted-only"},recipients:[{deviceId:b.deviceId,ed25519:b.ed25519,curve25519:b.curve25519}],fingerprint:"fixture",expiresAt:now+600000};
+  const record={eventId:"fixture-event",roomId:room,senderAccountId:"alice",peerAccountId:"bob",senderDeviceId:a.deviceId,content:{device_id:a.deviceId,sender_key:a.curve25519,ciphertext:"encrypted-only"},recipients:[{deviceId:b.deviceId,ed25519:b.ed25519,curve25519:b.curve25519}],fingerprint:"fixture",createdAt:now-1000,expiresAt:now-1000+604800000,proof:{timestamp:now}};
   async function call(action,nonce,options={}){
     const actor=options.actor||"alice",peer=actor==="alice"?"bob":"alice",own=options.device||(actor==="alice"?a:b);
     const keys=["user:"+actor,"user:"+peer,"registry:"+actor,"registry:"+peer,"friends:"+actor,"friends:"+peer,"nonce:"+nonce,"history","sequence"];
@@ -1033,10 +1033,37 @@ test("experimental ciphertext history is roster-bound, device-scoped, idempotent
   await redis(["SADD","friends:alice","bob"]);
   await redis(["SADD","friends:bob","alice"]);
   assert.equal((await call("send","stale",{version:1}))[0],0);
+  // An app worker can pass signature validation and then stall before Redis.
+  // Both send and history must reject stale/future signed requests without
+  // consuming a nonce, allocating a sequence or pruning expired rows.
+  await redis(["HSET","history","expired-fixture",JSON.stringify({...record,expiresAt:now-1})]);
+  for(const action of ["send","history"]){
+    for(const [label,signedAt] of [["past",Date.now()-120000],["future",Date.now()+120000]]){
+      const nonce=action+"-"+label;
+      assert.equal((await call(action,nonce,{now:signedAt}))[0],0);
+      assert.equal(await redis(["EXISTS","nonce:"+nonce]),"0");
+      assert.equal(await redis(["HEXISTS","history","expired-fixture"]),"1");
+      assert.equal(await redis(["EXISTS","sequence"]),"0");
+    }
+  }
+  for(const [label,invalid] of [
+    ["expired",{...record,createdAt:now-604800001,expiresAt:now-1}],
+    ["future-created",{...record,createdAt:now+120000,expiresAt:now+120000+604800000}],
+    ["bad-retention",{...record,expiresAt:record.expiresAt+1}],
+    ["bad-proof-time",{...record,proof:{timestamp:now-1}}],
+  ]){
+    assert.equal((await call("send",label,{record:invalid}))[0],0);
+    assert.equal(await redis(["EXISTS","nonce:"+label]),"0");
+    assert.equal(await redis(["HEXISTS","history","expired-fixture"]),"1");
+    assert.equal(await redis(["EXISTS","sequence"]),"0");
+  }
   const sends=await Promise.all([call("send","one"),call("send","two")]);
   assert.equal(sends.filter(result=>result[1].duplicate===false).length,1);
   assert.equal(sends.filter(result=>result[1].duplicate===true).length,1);
   assert.equal(await redis(["HLEN","history"]),"1");
+  assert.equal(await redis(["HEXISTS","history","expired-fixture"]),"0");
+  const committed=JSON.parse(await redis(["HGET","history","event:1"]));
+  assert.ok(committed.queuedAt>=now && committed.queuedAt<=Date.now()+1000);
   assert.equal((await call("send","one"))[0],-1);
   assert.equal((await call("send","conflict",{record:{...record,fingerprint:"changed"}}))[0],-2);
   const page=(await call("history","bob-history",{actor:"bob"}))[1];
