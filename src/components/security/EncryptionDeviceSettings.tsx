@@ -162,13 +162,14 @@ function SessionEncryptionDeviceSettings({sessionIdentity}:{sessionIdentity:stri
 
   async function consentAction(action:"status"|"propose"|"accept"|"cancel"){
     if(!consentEnabled||busy||!accountId||!localIdentity||!peer)return
+    if(action!=="status"&&!consent)return
     if((action==="propose"||action==="accept")&&!consentConfirmed)return
     if((action==="accept"||action==="cancel")&&(!consent||consent.state==="none"))return
     setBusy(true)
     setError("")
     setMessage("")
     try{
-      const next=await experimentalConsent(accountId,peer,action,consent&&consent.state!=="none"?consent.offerId:undefined)
+      const next=await experimentalConsent(accountId,peer,action,consent&&consent.state!=="none"?consent.offerId:undefined,consent?.generation)
       setConsent(next)
       setConsentConfirmed(false)
       setMessage(next.state==="agreed"?"Mutual consent recorded. Conversation encryption is not active.":action==="propose"?"Consent proposal recorded. Waiting for the other participant.":action==="cancel"?"Experimental consent withdrawn.":"Consent status refreshed.")
@@ -365,7 +366,7 @@ function SessionEncryptionDeviceSettings({sessionIdentity}:{sessionIdentity:stri
           {experimentalMessagesEnabled&&peer&&<div className="space-y-2 rounded-xl border p-3 dark:border-zinc-700"><p className="text-sm font-semibold">Experimental session readiness</p><p className="text-xs text-slate-500 dark:text-zinc-400">After exchanging a test room key, challenge each compared recipient device. The recipient retrieves test events to decrypt and return a response; retrieve test events here to check it. Confirmation is local, per device and expires within 10 minutes. It does not activate chat encryption.</p><button type="button" disabled={busy} onClick={()=>void sessionReadiness()} className="min-h-[44px] rounded-xl border px-3 text-xs font-semibold disabled:opacity-50">Check session confirmations</button></div>}
           {consentEnabled && peer && <section aria-label="Experimental conversation consent" className="space-y-3 rounded-xl border border-slate-200 p-3 dark:border-zinc-700">
             <p className="text-sm font-semibold">Conversation encryption consent</p>
-            <p className="text-xs text-slate-500 dark:text-zinc-400">Preparation only. Mutual consent does not activate encryption or change existing chats. Approval expires after 24 hours or when account sessions or registered device identities change.</p>
+            <p className="text-xs text-slate-500 dark:text-zinc-400">Preparation only. Mutual consent does not activate encryption or change existing chats. Approval expires after 24 hours or when friendship, account sessions or registered device identities change.</p>
             <p role="status" className="text-sm font-medium">{!consent?"Check consent status":consent.plaintextBlocked?"Conversation reserved — activation unavailable":consent.state==="none"?"No active proposal":consent.state==="agreed"?"Both participants agreed — activation unavailable":consent.proposedByMe?"Waiting for peer approval":"Peer has proposed encryption"}</p>
             {consent && consent.state!=="none" && <p className="text-xs text-slate-500">Expires {new Date(consent.expiresAt).toLocaleString()}</p>}
             {consent && <div className="space-y-2 rounded-lg border border-slate-200 p-3 dark:border-zinc-700" aria-label="Encryption preparation checks">

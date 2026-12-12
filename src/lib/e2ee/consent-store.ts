@@ -36,7 +36,9 @@ end
 if not active(KEYS[3],ARGV[4],ARGV[5],ARGV[6]) then return {0,"{}"} end
 local action=ARGV[7]
 if action~="status" and action~="propose" and action~="accept" and action~="cancel" then return {0,"{}"} end
-local generation=redis.call("GET",KEYS[10]) or "legacy"
+-- Signed epoch, never a server-selected replacement for an old approval.
+local generation=redis.call("GET",KEYS[10]) or ""
+if generation~=ARGV[14] then return {0,"{}"} end
 -- Use Redis server time for security decisions, not the caller's clock.
 -- The signed request timestamp is validated in verifyConsent before this script.
 local clock=redis.call("TIME")
@@ -75,7 +77,7 @@ if current then
   local qKey=registryFor(current.proposedTo)
   local pVersion=current.proposedBy==actor and version or peerVersion
   local qVersion=current.proposedTo==actor and version or peerVersion
-  if current.friendshipGeneration~=generation or not pKey or not qKey or pKey==qKey or tonumber(current.expiresAt)<=now or
+  if current.protocolVersion~=2 or current.friendshipGeneration~=generation or not pKey or not qKey or pKey==qKey or tonumber(current.expiresAt)<=now or
     tonumber(current.proposerVersion)~=pVersion or tonumber(current.peerVersion)~=qVersion or
     not rosterMatches(pKey,current.proposerRoster) or not rosterMatches(qKey,current.peerRoster) then
     redis.call("DEL",KEYS[8])
@@ -125,7 +127,7 @@ local function uploadWindowClear()
   return deadline<=now
 end
 local function view()
-  local result={state="none",activationAllowed=false,encryptionActive=false,plaintextBlocked=redis.call("EXISTS",KEYS[9])==1,
+  local result={state="none",generation=generation,activationAllowed=false,encryptionActive=false,plaintextBlocked=redis.call("EXISTS",KEYS[9])==1,
     readiness={mutualConsent=current~=nil and current.state=="agreed",publishedDeviceKeys=allPublished(),
       legacyHistoryEmpty=redis.call("ZCARD",KEYS[11])==0 and redis.call("ZCARD",KEYS[12])==0,
       legacyOutboxEmpty=redis.call("ZCARD",KEYS[13])==0 and redis.call("ZCARD",KEYS[14])==0,legacyUploadWindowClear=uploadWindowClear()}}
@@ -153,7 +155,7 @@ if action=="propose" then
     if current.offerId==offer and current.proposedBy==actor then return view() end
     return {-2,"{}"}
   end
-  current={state="offered",friendshipGeneration=generation,offerId=offer,proposedBy=actor,proposedTo=peer,proposerVersion=version,peerVersion=peerVersion,
+  current={state="offered",protocolVersion=2,friendshipGeneration=generation,offerId=offer,proposedBy=actor,proposedTo=peer,proposerVersion=version,peerVersion=peerVersion,
     proposerRoster=ownRoster,peerRoster=peerRoster,proposedAt=now,expiresAt=now+tonumber(ARGV[12]),proposerDevice=ARGV[4]}
   redis.call("SET",KEYS[8],cjson.encode(current),"PX",tonumber(ARGV[12]))
   return view()
@@ -184,7 +186,7 @@ export async function processConsent(origin:string,actor:string,version:number,r
     ...bundles.map(d=>"e2ee:initial-keys:"+digest(JSON.stringify([d.accountId,d.deviceId]))),legacyUploadWatermarkKey(canonical)]
   const [status,raw]=await db.eval(consentAtomic,keys,[actor,peer,String(version),own.deviceId,own.ed25519,own.curve25519,request.action,String(request.timestamp),
     "offerId" in request?request.offerId:"","ownRoster" in request?JSON.stringify(request.ownRoster):"[]",
-    "peerRoster" in request?JSON.stringify(request.peerRoster):"[]",String(CONSENT_TTL_MS),JSON.stringify(bundles)]) as [number|string,unknown]
+    "peerRoster" in request?JSON.stringify(request.peerRoster):"[]",String(CONSENT_TTL_MS),JSON.stringify(bundles),request.generation]) as [number|string,unknown]
   if(Number(status)!==1)return {status:Number(status),body:{}}
   return {status:1,body:consentStatusSchema.parse(typeof raw==="string"?JSON.parse(raw):raw)}
 }

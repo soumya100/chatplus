@@ -729,13 +729,16 @@ export async function readExperimentalMessages(accountId:string,target:string,si
 // Signed, non-activating consent. The exact current peer roster must be
 // independently compared before proposing or accepting. The server checks
 // both full active registries again; incomplete public-key directories fail.
-export async function experimentalConsent(accountId:string,target:string,action:"status"|"propose"|"accept"|"cancel",offerId?:string):Promise<ConsentStatus>{
+export async function experimentalConsent(accountId:string,target:string,action:"status"|"propose"|"accept"|"cancel",offerId?:string,expectedGeneration?:string):Promise<ConsentStatus>{
   const result=await withRegisteredBrowser(accountId,async(scope,identity,devices,machine,version)=>{
     if(!Number.isSafeInteger(version)||version<0)throw new Error("Invalid device session.")
     const sdk=await import("@matrix-org/matrix-sdk-crypto-wasm")
-    const proof:ConsentProof={action,deviceId:identity.deviceId,peerAccountId:target,timestamp:Date.now(),nonce:hex(crypto.getRandomValues(new Uint8Array(32)))}
+    const context=await experimentalRoomContext(accountId,target)
+    if(action!=="status"&&expectedGeneration!==context.generation)throw new Error("Friendship changed. Refresh consent status and approve again.")
+    const proof:ConsentProof={action,deviceId:identity.deviceId,peerAccountId:target,generation:context.generation,timestamp:Date.now(),nonce:hex(crypto.getRandomValues(new Uint8Array(32)))}
     if(action==="propose"||action==="accept"){
       const peer=await queryPeer(machine,scope,identity,accountId,version,target)
+      if(peer.context.generation!==context.generation)throw new Error("Friendship changed during consent preparation.")
       if(!peer.devices.length||peer.devices.some(d=>d.comparison!=="matched"))throw new Error("Compare every peer device before recording consent.")
       const ownPins=await readPins(scope,identity.deviceId)
       const active=devices.filter(d=>d.revokedAt===null)
@@ -752,7 +755,9 @@ export async function experimentalConsent(accountId:string,target:string,action:
     const response=await fetch("/api/e2ee/consent",{method:"POST",credentials:"same-origin",cache:"no-store",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)})
     const data=await response.json()
     if(!response.ok)throw new Error(data.message||"Consent request failed.")
-    return consentStatusSchema.parse(data)
+    const status=consentStatusSchema.parse(data)
+    if(status.generation!==context.generation||await experimentalRoomId(accountId,target)!==context.roomId)throw new Error("Friendship changed. Refresh consent status.")
+    return status
   })
   if(result===null)throw new Error("Register this browser first.")
   return result

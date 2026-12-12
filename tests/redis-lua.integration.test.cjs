@@ -1131,10 +1131,11 @@ test("E2EE consent requires both distinct participants and exact rosters, expire
   await redis(["SADD","friends:alice","bob"]);
   await redis(["SADD","friends:bob","alice"]);
   const pub=d=>({deviceId:d.deviceId,ed25519:d.ed25519,curve25519:d.curve25519});
-  async function call(action,nonce,actor="alice",id=offer,time=now){
+  let currentGeneration="";
+  async function call(action,nonce,actor="alice",id=offer,time=now,generation=currentGeneration){
     const peer=actor==="alice"?"bob":"alice",own=actor==="alice"?a:b,other=actor==="alice"?b:a;
     const keys=["user:"+actor,"user:"+peer,"registry:"+actor,"registry:"+peer,"friends:"+actor,"friends:"+peer,"nonce:"+nonce,"consent:fixture","policy:fixture","friendship:fixture","chat:a--b:messages","chat:b--a:messages","chat:a--b:outbox","chat:b--a:outbox","bundle:alice","bundle:bob","upload:watermark"];
-    const args=[actor,peer,actor==="alice"?"2":"3",own.deviceId,own.ed25519,own.curve25519,action,String(time),id,JSON.stringify([pub(own)]),JSON.stringify([pub(other)]),String(ttl),JSON.stringify([{accountId:"alice",deviceId:a.deviceId,matrixUser:"@alice:test"},{accountId:"bob",deviceId:b.deviceId,matrixUser:"@bob:test"}])];
+    const args=[actor,peer,actor==="alice"?"2":"3",own.deviceId,own.ed25519,own.curve25519,action,String(time),id,JSON.stringify([pub(own)]),JSON.stringify([pub(other)]),String(ttl),JSON.stringify([{accountId:"alice",deviceId:a.deviceId,matrixUser:"@alice:test"},{accountId:"bob",deviceId:b.deviceId,matrixUser:"@bob:test"}]),generation];
     const [status,body]=(await evalLua(script,keys,args)).split("\n");return [Number(status),JSON.parse(body)];
   }
   assert.equal((await call("status","initial"))[1].state,"none");
@@ -1181,12 +1182,28 @@ test("E2EE consent requires both distinct participants and exact rosters, expire
   assert.equal(await redis(["ZCARD","chat:b--a:messages"]),"1");
   assert.equal(await redis(["ZCARD","chat:a--b:outbox"]),"1");
   assert.equal(await redis(["EXISTS","policy:fixture"]),"0");
-  await redis(["SET","friendship:fixture","new-generation"]);
-  assert.equal((await call("status","new-friendship"))[1].state,"none");
+  currentGeneration="a".repeat(64);
+  await redis(["SET","friendship:fixture",currentGeneration]);
+  const oldConsent=await redis(["GET","consent:fixture"]);
+  for(const action of ["status","propose","accept","cancel"]){
+    const nonce="old-epoch-"+action;
+    assert.equal((await call(action,nonce,"bob",offer,now,""))[0],0);
+    assert.equal(await redis(["EXISTS","nonce:"+nonce]),"0");
+    assert.equal(await redis(["GET","consent:fixture"]),oldConsent);
+  }
+  const newStatus=(await call("status","new-friendship"))[1];
+  assert.equal(newStatus.state,"none");
+  assert.equal(newStatus.generation,currentGeneration);
   assert.equal((await call("accept","old-offer","bob"))[0],-2);
   assert.equal((await call("propose","renewed"))[1].state,"offered");
   assert.equal((await call("cancel","withdraw","bob"))[1].state,"none");
   assert.equal((await call("propose","p2"))[1].state,"offered");
+  // Pre-v2 approvals do not have a generation-bound signature and must be invalidated.
+  const oldVersion=JSON.parse(await redis(["GET","consent:fixture"]));
+  delete oldVersion.protocolVersion;
+  await redis(["SET","consent:fixture",JSON.stringify(oldVersion),"KEEPTTL"]);
+  assert.equal((await call("status","unbound-old-version"))[1].state,"none");
+  assert.equal((await call("propose","v2-proposal"))[1].state,"offered");
   await redis(["HSET","registry:bob","new-device",JSON.stringify({deviceId:"new-device",ed25519:"new-sign",curve25519:"new-curve",revokedAt:null})]);
   assert.equal((await call("status","roster-change"))[1].state,"none");
   assert.equal((await call("propose","partial"))[0],-3);

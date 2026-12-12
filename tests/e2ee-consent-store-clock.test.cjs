@@ -32,3 +32,13 @@ test("signed consent freshness is checked before replay nonce consumption", () =
   assert.ok(lua.indexOf(nonce)>lua.indexOf(freshness));
   assert.ok(source.includes("request.action,String(request.timestamp),"));
 });
+
+
+test("consent rejects stale friendship proofs before nonce use and state invalidation",()=>{
+  const lua=script[1];
+  const gate='if generation~=ARGV[14] then return {0,"{}"} end';
+  assert.ok(lua.includes(gate));
+  assert.ok(lua.indexOf(gate)<lua.indexOf('redis.call("SET",KEYS[7]'));
+  assert.ok(lua.indexOf(gate)<lua.indexOf('redis.call("DEL",KEYS[8])'));
+  assert.match(lua,/current\.protocolVersion~=2/);
+});
