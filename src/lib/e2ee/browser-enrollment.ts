@@ -5,7 +5,7 @@ import { comparePublicIdentity, publicIdentityCode, comparisonStatus, type Ident
 import { distributionStatement, validateDeviceQuery, validatePrekeyClaim, type DistributionProof } from "./distribution-contract"
 import {sasSessionIdentity,sasEffectiveExpiry,matchesSasComparison,sasComparisonBinding,extractSasEvent,sasRequestSchema,sasStatement,sasEventIdentity,validateSasPull,reconstructSasSend,sasQueueReceipt,type SasProof,type SasEvent,type QueuedSas} from "./sas-contract"
 import { consentRequestSchema,consentStatement,consentStatusSchema,type ConsentProof,type ConsentStatus } from "./consent-contract"
-import { experimentalMessageRequestSchema, experimentalMessageStatement, experimentalMessageIdentity, experimentalRoomInput, megolmCiphertextSchema, testMessageContent, validateExperimentalHistory, reconstructExperimentalSend, EXPERIMENTAL_MESSAGE_RETENTION_MS, type ExperimentalMessageProof, type ExperimentalSend, type ExperimentalHistoryEvent } from "./message-contract"
+import { experimentalMessageRequestSchema, experimentalMessageStatement, experimentalMessageIdentity, experimentalRoomInput, experimentalRoomContextSchema, megolmCiphertextSchema, testMessageContent, validateExperimentalHistory, reconstructExperimentalSend, EXPERIMENTAL_MESSAGE_RETENTION_MS, type ExperimentalMessageProof, type ExperimentalSend, type ExperimentalHistoryEvent } from "./message-contract"
 import { SESSION_CHALLENGE_TYPE,SESSION_RECEIPT_TYPE,SESSION_CHALLENGE_TTL_MS,sessionChallengeMetadata,sessionSecretSchema,sessionEvidenceSchema,sessionCommitmentInput,sameSession,validateSessionChallenge,sessionEvidenceCurrent,type SessionEvidence,type SessionSecret } from "./session-readiness"
 import { DEVICE_PROBE_TYPE, DEVICE_EVENT_RETENTION_MS, deviceProbeContent, deviceEventStatement, deviceEventIdentity, deviceEventRequestSchema, validateDeviceInbox, reconstructSendProof, olmEventContent, extractOlmEnvelope, validateRoomKeyPackets, validateTestRoomKey, type DeviceEventProof, type DeviceEnvelope, type QueuedDeviceEvent } from "./device-event-contract"
 
@@ -486,8 +486,8 @@ export async function receiveDeviceProbes(accountId: string, target: string, tar
         } else if(decrypted.type===SESSION_RECEIPT_TYPE){
           const value=sessionSecretSchema.parse(decrypted.content)
           if(value.roomId!==expectedRoom||value.senderDeviceId!==identity.deviceId||value.recipientDeviceId!==peer.deviceId)throw new Error("Unexpected session receipt identity.")
-          const marker=await journalRead<TestSessionMarker>(JSON.stringify(["test-session",scope,identity.deviceId,target]))
-          const receiptKey=sessionReadinessKey(scope,identity.deviceId,target,targetId)
+          const marker=await journalRead<TestSessionMarker>(JSON.stringify(["test-session",scope,identity.deviceId,target,expectedRoom]))
+          const receiptKey=sessionReadinessKey(scope,identity.deviceId,target,targetId,expectedRoom)
           const evidence=await journalRead<PendingSessionEvidence>(receiptKey)
           const expected=marker?.recipients.find(d=>d.deviceId===peer.deviceId)
           // Obsolete receipts may be acknowledged, but never become evidence
@@ -518,10 +518,15 @@ export async function receiveDeviceProbes(accountId: string, target: string, tar
 }
 
 
-async function experimentalRoomId(accountId: string, target: string) {
+async function experimentalRoomId(accountId: string, target: string, signal?:AbortSignal) {
   if (accountId === target) throw new Error("Test room requires a distinct peer.")
-  const bytes = new TextEncoder().encode(experimentalRoomInput(location.origin,accountId,target))
-  return "!chatplus-test-" + hex(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes))) + ":chatplus.invalid"
+  const response=await fetch("/api/e2ee/experimental-messages?peerAccountId="+encodeURIComponent(target),{credentials:"same-origin",cache:"no-store",signal})
+  if(!response.ok)throw new Error("Experimental room unavailable.")
+  const context=experimentalRoomContextSchema.parse(await response.json())
+  const bytes = new TextEncoder().encode(experimentalRoomInput(location.origin,accountId,target,context.generation))
+  const expected="!chatplus-test-" + hex(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes))) + ":chatplus.invalid"
+  if(context.peerAccountId!==target||context.roomId!==expected)throw new Error("Unexpected experimental room identity.")
+  return expected
 }
 type RoomKeyBatch = {
   createdAt: number
@@ -553,13 +558,13 @@ export async function shareExperimentalRoomKey(accountId: string, target: string
     }
     await pruneJournal()
     const roomId = await experimentalRoomId(accountId,target)
-    const key = JSON.stringify(["test-room-out",scope,identity.deviceId,target])
+    const key = JSON.stringify(["test-room-out",scope,identity.deviceId,target,roomId])
     let batch = await journalRead<RoomKeyBatch>(key)
     if (batch && (batch.roomId !== roomId || JSON.stringify(batch.recipients) !== JSON.stringify(snapshot))) throw new Error("Pending test room-key recipient set changed. No further keys sent; allow the old batch to expire.")
     if (!batch) {
       if (await machine.getMissingSessions([new sdk.UserId(directory.user)])) throw new Error("Prepare peer sessions before exchanging a test room key.")
       const room = new sdk.RoomId(roomId)
-      await journalWrite(JSON.stringify(["test-session",scope,identity.deviceId,target]),undefined)
+      await journalWrite(JSON.stringify(["test-session",scope,identity.deviceId,target,roomId]),undefined)
       await machine.invalidateGroupSession(room)
       const settings = new sdk.EncryptionSettings()
       settings.historyVisibility = sdk.HistoryVisibility.Joined
@@ -588,7 +593,7 @@ export async function shareExperimentalRoomKey(accountId: string, target: string
     // Consume one local, never-transmitted event to capture the exact session
     // identity. The sender must refuse implicit SDK rotation or roster changes.
     const marker = megolmCiphertextSchema.parse(JSON.parse(await machine.encryptRoomEvent(new sdk.RoomId(roomId),"m.room.message",JSON.stringify({msgtype:"m.text",body:"local session marker"}))))
-    await journalWrite(JSON.stringify(["test-session",scope,identity.deviceId,target]),{sessionId:marker.session_id,recipients:snapshot,expiresAt:Date.now()+3600000})
+    await journalWrite(JSON.stringify(["test-session",scope,identity.deviceId,target,roomId]),{sessionId:marker.session_id,recipients:snapshot,expiresAt:Date.now()+3600000})
     await journalWrite(key,undefined)
     return "Rotated experimental room key queued for " + snapshot.length + " compared device(s). Recipient import is not confirmed; chat encryption remains inactive."
   })
@@ -626,12 +631,12 @@ export async function sendExperimentalMessage(accountId:string,target:string,tex
     const snapshot=recipientSnapshot(directory.devices)
     await pruneJournal()
     const roomId=await experimentalRoomId(accountId,target)
-    const key=JSON.stringify(["test-message-out",scope,identity.deviceId,target])
+    const key=JSON.stringify(["test-message-out",scope,identity.deviceId,target,roomId])
     let pending=await journalRead<PendingTestMessage>(key)
     if(pending&&text!==undefined) throw new Error("An encrypted message is pending. Use retry before composing another.")
     if(!pending&&text===undefined) return "No pending encrypted message."
     if(!pending){
-      const marker=await journalRead<TestSessionMarker>(JSON.stringify(["test-session",scope,identity.deviceId,target]))
+      const marker=await journalRead<TestSessionMarker>(JSON.stringify(["test-session",scope,identity.deviceId,target,roomId]))
       if(!marker||marker.expiresAt<=Date.now()||JSON.stringify(marker.recipients)!==JSON.stringify(snapshot)) throw new Error("Rotate and exchange a test room key for the current devices first.")
       const eventId=hex(crypto.getRandomValues(new Uint8Array(16)))
       const body=testMessageContent.parse({msgtype:"m.text",body:text?.trim(),chatplus_event_id:eventId})
@@ -666,7 +671,7 @@ export async function readExperimentalMessages(accountId:string,target:string,si
   const result=await withRegisteredBrowser(accountId,async(scope,identity,_devices,machine,version)=>{
     const sdk=await import("@matrix-org/matrix-sdk-crypto-wasm")
     const directory=await queryPeer(machine,scope,identity,accountId,version,target,signal)
-    const roomId=await experimentalRoomId(accountId,target)
+    const roomId=await experimentalRoomId(accountId,target,signal)
     const ownUser="@u_"+scope+":chatplus.invalid"
     const views:TestMessageView[]=[]
     const seen=new Set<string>()
@@ -701,7 +706,10 @@ export async function readExperimentalMessages(accountId:string,target:string,si
         views.push(view)
       }
       after=page.nextAfter
-      if(!page.hasMore) return views
+      if(!page.hasMore){
+        if(await experimentalRoomId(accountId,target,signal)!==roomId)throw new Error("Experimental room changed. Refresh to retry.")
+        return views
+      }
     }
     throw new Error("Experimental history changed during retrieval. Refresh to retry.")
   },Boolean(signal),signal)
@@ -745,7 +753,7 @@ export async function experimentalConsent(accountId:string,target:string,action:
 
 
 type PendingSessionEvidence=SessionEvidence & {packet:PendingProbe}
-const sessionReadinessKey=(scope:string,deviceId:string,target:string,targetId:string)=>JSON.stringify(["test-session-evidence",scope,deviceId,target,targetId])
+const sessionReadinessKey=(scope:string,deviceId:string,target:string,targetId:string,roomId:string)=>JSON.stringify(["test-session-evidence",scope,deviceId,target,targetId,roomId])
 async function sha256Text(value:string){
   return hex(new Uint8Array(await crypto.subtle.digest("SHA-256",new TextEncoder().encode(value))))
 }
@@ -761,12 +769,12 @@ export async function challengeExperimentalSession(accountId:string,target:strin
     const snapshot=recipientSnapshot(directory.devices)
     const recipient=snapshot.find(d=>d.deviceId===targetId)
     const roomId=await experimentalRoomId(accountId,target)
-    const marker=await journalRead<TestSessionMarker>(JSON.stringify(["test-session",scope,identity.deviceId,target]))
+    const marker=await journalRead<TestSessionMarker>(JSON.stringify(["test-session",scope,identity.deviceId,target,roomId]))
     if(!recipient||!marker||marker.expiresAt<=Date.now()||JSON.stringify(marker.recipients)!==JSON.stringify(snapshot))throw new Error("Rotate and exchange the test room key for current devices first.")
     const device=await machine.getDevice(new sdk.UserId(directory.user),new sdk.DeviceId(targetId))
     if(!device||device.ed25519Key?.toBase64()!==recipient.ed25519||device.curve25519Key?.toBase64()!==recipient.curve25519)throw new Error("Compared recipient device unavailable.")
     await pruneJournal()
-    const key=sessionReadinessKey(scope,identity.deviceId,target,targetId)
+    const key=sessionReadinessKey(scope,identity.deviceId,target,targetId,roomId)
     let evidence=await journalRead<PendingSessionEvidence>(key)
     if(evidence&&!sessionEvidenceCurrent(evidence,{roomId,sessionId:marker.sessionId,senderDeviceId:identity.deviceId,recipient}))evidence=undefined
     if(evidence?.confirmedAt)return "This recipient has confirmed the current experimental session."
@@ -794,11 +802,11 @@ export async function inspectExperimentalSessionReadiness(accountId:string,targe
     const directory=await queryPeer(machine,scope,identity,accountId,version,target)
     const snapshot=recipientSnapshot(directory.devices)
     const roomId=await experimentalRoomId(accountId,target)
-    const marker=await journalRead<TestSessionMarker>(JSON.stringify(["test-session",scope,identity.deviceId,target]))
+    const marker=await journalRead<TestSessionMarker>(JSON.stringify(["test-session",scope,identity.deviceId,target,roomId]))
     if(!marker||marker.expiresAt<=Date.now()||!snapshot.length||directory.devices.some(d=>d.comparison!=="matched")||JSON.stringify(marker.recipients)!==JSON.stringify(snapshot))return "No current compared experimental session. Exchange a new test room key."
     let confirmed=0
     for(const recipient of snapshot){
-      const evidence=await journalRead<PendingSessionEvidence>(sessionReadinessKey(scope,identity.deviceId,target,recipient.deviceId))
+      const evidence=await journalRead<PendingSessionEvidence>(sessionReadinessKey(scope,identity.deviceId,target,recipient.deviceId,roomId))
       if(evidence?.confirmedAt&&evidence.confirmedAt<=Date.now()&&evidence.confirmedAt<evidence.expiresAt&&sessionEvidenceCurrent(evidence,{roomId,sessionId:marker.sessionId,senderDeviceId:identity.deviceId,recipient}))confirmed++
     }
     return confirmed+" of "+snapshot.length+" recipient device(s) confirmed this experimental session. Real chat activation remains unavailable."

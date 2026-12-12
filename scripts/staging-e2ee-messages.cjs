@@ -246,7 +246,12 @@ async function revokeCreated(account,base){
   assert.equal(response.status(),200,"Fixture device cleanup failed; revoke the uniquely named QA device manually");
 }
 async function auditStorage(redis,prefix,base,alice,bob,send,sentinel){
-  const roomDigest=digest([base,...[alice.id,bob.id].sort()]);
+  const response=await alice.context.request.get(base+endpoint+"?peerAccountId="+encodeURIComponent(bob.id));
+  assert.equal(response.status(),200);
+  const context=await response.json();
+  assert.equal(context.roomId,send.roomId,"Current friendship room must match the committed ciphertext");
+  assert.ok(context.generation===""||/^[a-f0-9]{64}$/.test(context.generation),"Invalid friendship generation");
+  const roomDigest=digest(context.generation?[base,...[alice.id,bob.id].sort(),context.generation]:[base,...[alice.id,bob.id].sort()]);
   const eventKey=digest([alice.id,alice.deviceId,send.eventId]);
   const raw=await redis.hget(prefix+"e2ee:experimental-messages:"+roomDigest,eventKey);
   assert.ok(raw,"Read-only Redis audit must find the committed ciphertext record");

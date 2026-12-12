@@ -31,8 +31,13 @@ export const experimentalMessageRequestSchema = z.discriminatedUnion("action",[
 export type ExperimentalMessageRequest = z.infer<typeof experimentalMessageRequestSchema>
 export type ExperimentalSend = Extract<ExperimentalMessageRequest,{action:"send"}>
 export type ExperimentalMessageProof = Omit<ExperimentalMessageRequest,"signature"> & Partial<Pick<ExperimentalSend,"eventId"|"createdAt"|"recipients"|"content">> & {after?:number}
-export function experimentalRoomInput(origin:string,actor:string,peer:string) {
-  return JSON.stringify(["chatplus-e2ee-test-room-v1",origin,...[actor,peer].sort()])
+export const experimentalGenerationSchema=z.union([z.literal(""),z.string().regex(/^[a-f0-9]{64}$/)])
+export const experimentalRoomContextSchema=z.object({peerAccountId:account,generation:experimentalGenerationSchema,roomId:experimentalRoomSchema}).strict()
+export function experimentalRoomInput(origin:string,actor:string,peer:string,generation="") {
+  experimentalGenerationSchema.parse(generation)
+  return generation
+    ? JSON.stringify(["chatplus-e2ee-test-room-v2",origin,...[actor,peer].sort(),generation])
+    : JSON.stringify(["chatplus-e2ee-test-room-v1",origin,...[actor,peer].sort()])
 }
 function sendFields(request:Pick<ExperimentalSend,"eventId"|"createdAt"|"recipients"|"content">) {
   const c=request.content

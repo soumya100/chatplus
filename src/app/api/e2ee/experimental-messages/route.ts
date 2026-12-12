@@ -3,7 +3,7 @@ import { authOptions } from "@/lib/auth"
 import { rateLimit } from "@/lib/ratelimit"
 import { deviceRegistryOrigin } from "@/lib/e2ee/device-policy"
 import { experimentalMessageRequestSchema } from "@/lib/e2ee/message-contract"
-import { processExperimentalMessage } from "@/lib/e2ee/message-store"
+import { getExperimentalRoomContext, processExperimentalMessage } from "@/lib/e2ee/message-store"
 import { pusherServer } from "@/lib/pusher"
 import { e2eeWakeupChannel, E2EE_WAKEUP_EVENT, experimentalSendReceiptSchema } from "@/lib/e2ee/wakeup-contract"
 
@@ -26,6 +26,23 @@ async function readRequest(req:Request){
     }
     return experimentalMessageRequestSchema.parse(JSON.parse(Buffer.concat(chunks).toString("utf8")))
   }finally{reader.releaseLock()}
+}
+
+// Read-only routing metadata. POST independently checks the signed room and generation.
+export async function GET(req:Request){
+  try{
+    const session=await getServerSession(authOptions)
+    if(!session?.user?.id||session.user.mfaPending)return json({message:"Unauthorized"},401)
+    const origin=deviceRegistryOrigin()
+    if(!origin||new URL(req.url).origin!==origin||process.env.E2EE_KEY_DISTRIBUTION_ENABLED!=="true"||
+       process.env.E2EE_DEVICE_EVENTS_ENABLED!=="true"||process.env.E2EE_EXPERIMENTAL_MESSAGES_ENABLED!=="true"||
+       !Number.isSafeInteger(session.user.authVersion)||Number(session.user.authVersion)<0)return json({message:"Experimental messaging unavailable."},403)
+    const peer=new URL(req.url).searchParams.get("peerAccountId")||""
+    if(!/^[A-Za-z0-9_-]{1,128}$/.test(peer)||peer===session.user.id)return json({message:"Invalid peer."},400)
+    if(!(await rateLimit(session.user.id,"e2ee-experimental-room",{limit:120,windowSeconds:60})).success)return json({message:"Too many requests."},429)
+    const context=await getExperimentalRoomContext(origin,session.user.id,peer)
+    return context?json(context):json({message:"Encrypted message request denied."},403)
+  }catch{return json({message:"Experimental room unavailable."},503)}
 }
 
 export async function POST(req:Request){

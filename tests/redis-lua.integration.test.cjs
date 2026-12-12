@@ -1024,8 +1024,8 @@ test("experimental ciphertext history is roster-bound, device-scoped, idempotent
   const record={eventId:"fixture-event",roomId:room,senderAccountId:"alice",peerAccountId:"bob",senderDeviceId:a.deviceId,content:{device_id:a.deviceId,sender_key:a.curve25519,ciphertext:"encrypted-only"},recipients:[{deviceId:b.deviceId,ed25519:b.ed25519,curve25519:b.curve25519}],fingerprint:"fixture",createdAt:now-1000,expiresAt:now-1000+604800000,proof:{timestamp:now}};
   async function call(action,nonce,options={}){
     const actor=options.actor||"alice",peer=actor==="alice"?"bob":"alice",own=options.device||(actor==="alice"?a:b);
-    const keys=["user:"+actor,"user:"+peer,"registry:"+actor,"registry:"+peer,"friends:"+actor,"friends:"+peer,"nonce:"+nonce,"history","sequence"];
-    const args=[actor,peer,String(options.version??(actor==="alice"?2:3)),own.deviceId,own.ed25519,own.curve25519,action,String(options.now??now),room,options.key||"event:1",JSON.stringify(options.record||record),String(options.after??0)];
+    const keys=["user:"+actor,"user:"+peer,"registry:"+actor,"registry:"+peer,"friends:"+actor,"friends:"+peer,"nonce:"+nonce,options.generation?"history:"+options.generation:"history",options.generation?"sequence:"+options.generation:"sequence","friendship:message"];
+    const args=[actor,peer,String(options.version??(actor==="alice"?2:3)),own.deviceId,own.ed25519,own.curve25519,action,String(options.now??now),room,options.key||"event:1",JSON.stringify(options.record||record),String(options.after??0),options.generation??""];
     const [status,body]=(await evalLua(script,keys,args)).split("\n");
     return [Number(status),JSON.parse(body)];
   }
@@ -1081,6 +1081,15 @@ test("experimental ciphertext history is roster-bound, device-scoped, idempotent
   assert.equal((await call("send","revoked-roster",{key:"event:3",record:revised}))[0],-3);
   await redis(["SREM","friends:alice","bob"]);
   assert.equal((await call("history","removed-friend",{actor:"bob",device:other}))[0],0);
+  await redis(["SADD","friends:alice","bob"]);
+  await redis(["SET","friendship:message","a".repeat(64)]);
+  assert.equal((await call("history","old-epoch-read",{actor:"bob",device:other}))[0],0);
+  assert.equal((await call("send","old-epoch-write",{record:revised}))[0],0);
+  assert.equal(await redis(["EXISTS","nonce:old-epoch-read","nonce:old-epoch-write"]),"0");
+  assert.equal(await redis(["HLEN","history"]),"2");
+  const fresh=await call("history","current-epoch",{actor:"bob",device:other,generation:"a".repeat(64)});
+  assert.equal(fresh[0],1);
+  assert.deepEqual(fresh[1].events,{});
 });
 
 

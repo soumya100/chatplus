@@ -22,6 +22,18 @@ test("experimental ciphertext signatures bind room, audience, sender and payload
   const signature=sign(null,Buffer.from(c.experimentalMessageStatement(origin,"alice",2,req)),privateKey).toString("base64").replace(/=+$/,"");
   const parsed=c.experimentalMessageRequestSchema.parse({...req,signature});
   assert.equal(p.verifyExperimentalMessage(origin,"alice",2,parsed,own,now),true);
+  const generation="1".repeat(64),newGeneration="2".repeat(64);
+  const newRoom=p.experimentalRoomFor(origin,"alice","bob",generation);
+  assert.equal(newRoom,p.experimentalRoomFor(origin,"bob","alice",generation));
+  assert.notEqual(newRoom,room);
+  assert.notEqual(newRoom,p.experimentalRoomFor(origin,"alice","bob",newGeneration));
+  assert.equal(p.verifyExperimentalMessage(origin,"alice",2,parsed,own,now,generation),false);
+  const updated={...req,roomId:newRoom};
+  const updatedSignature=sign(null,Buffer.from(c.experimentalMessageStatement(origin,"alice",2,updated)),privateKey).toString("base64").replace(/=+$/,"");
+  const signedNew=c.experimentalMessageRequestSchema.parse({...updated,signature:updatedSignature});
+  assert.equal(p.verifyExperimentalMessage(origin,"alice",2,signedNew,own,now,generation),true);
+  assert.equal(p.verifyExperimentalMessage(origin,"alice",2,signedNew,own,now,newGeneration),false);
+  assert.throws(()=>p.experimentalRoomFor(origin,"alice","bob","invalid"));
   for(const changed of [{...parsed,peerAccountId:"other"},{...parsed,roomId:p.experimentalRoomFor(origin,"alice","other")},{...parsed,content:{...parsed.content,ciphertext:"Y2hhbmdlZA"}},{...parsed,recipients:[{...parsed.recipients[0],curve25519:key(5)}]}]) assert.equal(p.verifyExperimentalMessage(origin,"alice",2,changed,own,now),false);
   assert.equal(p.verifyExperimentalMessage(origin,"alice",3,parsed,own,now),false);
   assert.equal(p.verifyExperimentalMessage(origin,"alice",2,parsed,{...own,revokedAt:now},now),false);
@@ -68,7 +80,7 @@ test("experimental message route publishes only after new durable send and never
   const now=Date.now(),key=Buffer.alloc(32,1).toString("base64").replace(/=+$/,"");
   const eventId="a".repeat(32);
   const request={action:"send",deviceId:"alice-device",peerAccountId:"bob",roomId:p.experimentalRoomFor("https://fixture.example","alice","bob"),timestamp:now,nonce:"b".repeat(64),signature:Buffer.alloc(64,2).toString("base64").replace(/=+$/,""),eventId,createdAt:now,recipients:[{deviceId:"bob-device",ed25519:key,curve25519:key}],content:{algorithm:"m.megolm.v1.aes-sha2",ciphertext:"Y2lwaGVydGV4dA",device_id:"alice-device",sender_key:key,session_id:key}};
-  let status=1,duplicate=false,failure=false,commits=0;
+  let status=1,duplicate=false,failure=false,commits=0,roomAllowed=true;
   const triggers=[];
   const flags=["E2EE_KEY_DISTRIBUTION_ENABLED","E2EE_DEVICE_EVENTS_ENABLED","E2EE_EXPERIMENTAL_MESSAGES_ENABLED"];
   const old=Object.fromEntries(flags.map(k=>[k,process.env[k]]));
@@ -80,11 +92,17 @@ test("experimental message route publishes only after new durable send and never
       "@/lib/ratelimit":{rateLimit:async()=>({success:true})},
       "@/lib/e2ee/device-policy":{deviceRegistryOrigin:()=>"https://fixture.example"},
       "@/lib/e2ee/message-contract":c,
-      "@/lib/e2ee/message-store":{processExperimentalMessage:async(_a,_v,_o,body)=>{commits++;return {status,body:body.action==="send"?{eventId,sequence:1,duplicate}:{events:[],nextAfter:0,hasMore:false}}}},
+      "@/lib/e2ee/message-store":{getExperimentalRoomContext:async(_o,_a,peer)=>roomAllowed?{peerAccountId:peer,generation:"",roomId:request.roomId}:null,processExperimentalMessage:async(_a,_v,_o,body)=>{commits++;return {status,body:body.action==="send"?{eventId,sequence:1,duplicate}:{events:[],nextAfter:0,hasMore:false}}}},
       "@/lib/e2ee/wakeup-contract":w,
       "@/lib/pusher":{pusherServer:{trigger:async(...args)=>{assert.ok(commits>0);triggers.push(args);if(failure)throw Error("provider offline")}}},
     });
     const post=body=>route.POST(new Request("https://fixture.example/api/e2ee/experimental-messages",{method:"POST",headers:{"Content-Type":"application/json",origin:"https://fixture.example"},body:JSON.stringify(body)}));
+    const get=peer=>route.GET(new Request("https://fixture.example/api/e2ee/experimental-messages?peerAccountId="+peer));
+    assert.equal((await get("bob")).status,200);
+    assert.equal((await get("alice")).status,400);
+    roomAllowed=false;
+    assert.equal((await get("bob")).status,403);
+    roomAllowed=true;
     assert.equal((await post(request)).status,202);
     assert.deepEqual(triggers,[["private-e2ee-wakeup__bob","experimental_ciphertext_pending",{version:1}]]);
     duplicate=true;
