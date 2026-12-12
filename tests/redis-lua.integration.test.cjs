@@ -1099,6 +1099,18 @@ test("E2EE consent requires both distinct participants and exact rosters, expire
   assert.equal((await call("status","invalid-window"))[1].readiness.legacyUploadWindowClear,false);
   await redis(["SET","upload:watermark","1"]);
   assert.equal((await call("status","expired-window"))[1].readiness.legacyUploadWindowClear,true);
+  // Once any legacy upload token was issued, expiration of the watermark is
+  // insufficient to establish provider quiescence; durable evidence wins.
+  await redis(["SET","upload:watermark:issued","1"]);
+  const stillPending=(await call("status","issued-token"))[1];
+  assert.equal(stillPending.readiness.legacyUploadWindowClear,false);
+  assert.equal(stillPending.activationAllowed,false);
+  assert.equal(stillPending.encryptionActive,false);
+  assert.equal(await redis(["GET","upload:watermark:issued"]),"1");
+  // A future audited reconciliation is necessary to remove this marker.
+  // Neither status nor acceptance may remove or expire it.
+  assert.equal((await call("accept","issued-accept","bob"))[1].readiness.legacyUploadWindowClear,false);
+  assert.equal(await redis(["TTL","upload:watermark:issued"]),"-1");
   await redis(["ZADD","chat:b--a:messages","1","legacy fixture"]);
   await redis(["ZADD","chat:a--b:outbox","1","pending fixture"]);
   const blocked=(await call("status","legacy-data","bob"))[1];
