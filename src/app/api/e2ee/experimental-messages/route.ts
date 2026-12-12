@@ -67,7 +67,10 @@ export async function POST(req:Request){
       if(!receipt.duplicate){
         // Only a wakeup, after durable ciphertext commit. No sender, room,
         // event ID, sequence, ciphertext, keys or message text leaves here.
-        try{await pusherServer.trigger(e2eeWakeupChannel(body.peerAccountId),E2EE_WAKEUP_EVENT,{version:1})}catch{
+        try{
+          const channels=[e2eeWakeupChannel(body.peerAccountId),...(body.ownRecipients?.length?[e2eeWakeupChannel(session.user.id)]:[])]
+          await Promise.allSettled(channels.map(channel=>pusherServer.trigger(channel,E2EE_WAKEUP_EVENT,{version:1})))
+        }catch{
           // Polling recovers missed hints; never turn a committed send into a
           // failure or log provider errors that could contain routing data.
         }

@@ -12,6 +12,7 @@ export function verifyExperimentalMessage(origin:string,actor:string,version:num
        request.roomId!==experimentalRoomFor(origin,actor,request.peerAccountId,generation)) return false
     if(request.action==="send" && (request.createdAt>now || request.createdAt<=now-EXPERIMENTAL_MESSAGE_RETENTION_MS ||
        request.content.device_id!==own.deviceId || request.content.sender_key!==own.curve25519)) return false
+    if(request.action==="send"&&request.ownRecipients?.some(d=>d.deviceId===own.deviceId||d.curve25519===own.curve25519||d.ed25519===own.ed25519))return false
     const publicKey=createPublicKey({key:{kty:"OKP",crv:"Ed25519",x:Buffer.from(own.ed25519,"base64").toString("base64url")},format:"jwk"})
     return verify(null,Buffer.from(experimentalMessageStatement(origin,actor,version,request)),publicKey,Buffer.from(request.signature,"base64"))
   } catch { return false }

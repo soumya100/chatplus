@@ -132,3 +132,27 @@ test("experimental message store checks Redis time before nonce consumption and 
   assert.match(lua,/record\.queuedAt=now/);
   assert.match(source,/request\.action,String\(request\.timestamp\),request\.roomId/);
 });
+
+
+test("sibling ciphertext audience is explicitly signed and cannot be added to legacy history",()=>{
+  const {publicKey,privateKey}=generateKeyPairSync("ed25519");
+  const key=n=>Buffer.alloc(32,n).toString("base64").replace(/=+$/,"");
+  const own={deviceId:"alice-device",ed25519:Buffer.from(publicKey.export({format:"jwk"}).x,"base64url").toString("base64").replace(/=+$/,""),curve25519:key(1),revokedAt:null};
+  const sibling={deviceId:"alice-sibling",ed25519:key(2),curve25519:key(3)};
+  const origin="https://fixture.example",now=Date.now(),room=p.experimentalRoomFor(origin,"alice","bob");
+  const base={action:"send",deviceId:own.deviceId,peerAccountId:"bob",roomId:room,timestamp:now,nonce:"a".repeat(64),eventId:"b".repeat(32),createdAt:now,recipients:[{deviceId:"bob-device",ed25519:key(4),curve25519:key(5)}],content:{algorithm:"m.megolm.v1.aes-sha2",ciphertext:"Y2lwaGVydGV4dA",device_id:own.deviceId,sender_key:own.curve25519,session_id:key(6)}};
+  const signed=req=>c.experimentalMessageRequestSchema.parse({...req,signature:sign(null,Buffer.from(c.experimentalMessageStatement(origin,"alice",2,req)),privateKey).toString("base64").replace(/=+$/,"")});
+  const legacy=signed(base),multi=signed({...base,ownRecipients:[sibling]});
+  assert.equal(p.verifyExperimentalMessage(origin,"alice",2,multi,own,now),true);
+  assert.equal(p.verifyExperimentalMessage(origin,"alice",2,{...legacy,ownRecipients:[sibling]},own,now),false);
+  assert.equal(p.verifyExperimentalMessage(origin,"alice",2,{...multi,ownRecipients:[]},own,now),false);
+  assert.notEqual(c.experimentalMessageIdentity(origin,"alice",legacy),c.experimentalMessageIdentity(origin,"alice",multi));
+  assert.equal(p.verifyExperimentalMessage(origin,"alice",2,signed({...base,ownRecipients:[{deviceId:own.deviceId,ed25519:own.ed25519,curve25519:own.curve25519}]}),own,now),false);
+  const event={eventId:base.eventId,roomId:room,senderAccountId:"alice",peerAccountId:"bob",senderDeviceId:own.deviceId,content:base.content,recipients:base.recipients,ownRecipients:[sibling],createdAt:now,queuedAt:now,expiresAt:now+c.EXPERIMENTAL_MESSAGE_RETENTION_MS,sequence:1,fingerprint:"c".repeat(64),proof:{authVersion:2,timestamp:now,nonce:base.nonce,signature:multi.signature}};
+  const check=(e,reader=sibling)=>c.validateExperimentalHistory({events:[e],hasMore:false,nextAfter:1},room,"alice","bob",reader,0,now);
+  assert.equal(check(event).events.length,1);
+  assert.deepEqual(c.reconstructExperimentalSend(event).ownRecipients,[sibling]);
+  assert.throws(()=>check({...event,ownRecipients:undefined}));
+  assert.throws(()=>check(event,{...sibling,deviceId:"new-device"}));
+  assert.throws(()=>check(event,{...sibling,ed25519:key(7)}));
+});

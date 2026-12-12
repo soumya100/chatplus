@@ -63,8 +63,11 @@ for i=1,#items,2 do
     count=count+1
     if action=="history" and item.roomId==room and tonumber(item.sequence)>tonumber(ARGV[12]) then
       local permitted=item.senderAccountId==ARGV[1] and item.peerAccountId==ARGV[2] and item.senderDeviceId==ARGV[4] and item.content.sender_key==ARGV[6]
-      if item.senderAccountId==ARGV[2] and item.peerAccountId==ARGV[1] then
-        for _,recipient in ipairs(item.recipients) do
+      local audience=nil
+      if item.senderAccountId==ARGV[2] and item.peerAccountId==ARGV[1] then audience=item.recipients
+      elseif item.senderAccountId==ARGV[1] and item.peerAccountId==ARGV[2] and item.senderDeviceId~=ARGV[4] then audience=item.ownRecipients end
+      if audience then
+        for _,recipient in ipairs(audience) do
           if recipient.deviceId==ARGV[4] and recipient.ed25519==ARGV[5] and recipient.curve25519==ARGV[6] then permitted=true end
         end
       end
@@ -99,6 +102,27 @@ for i=1,#devices,2 do
   end
 end
 if actual==0 or actual~=#record.recipients then return {-3,"{}"} end
+-- Sender's other active devices must be covered too, even when an old
+-- client omits ownRecipients. A legacy send can only cover a single-device
+-- account. Historical rows are never retroactively expanded.
+local siblings=record.ownRecipients or {}
+local ownRoster={}
+for _,recipient in ipairs(siblings) do
+  if recipient.deviceId==ARGV[4] or ownRoster[recipient.deviceId] then return {-3,"{}"} end
+  ownRoster[recipient.deviceId]=recipient
+end
+local ownCount=0
+local ownDevices=redis.call("HGETALL",KEYS[3])
+for i=1,#ownDevices,2 do
+  local id=ownDevices[i]
+  local d=cjson.decode(ownDevices[i+1])
+  if id~=ARGV[4] and (not d.revokedAt or d.revokedAt==cjson.null) then
+    ownCount=ownCount+1
+    local expected=ownRoster[id]
+    if d.deviceId~=id or not expected or expected.ed25519~=d.ed25519 or expected.curve25519~=d.curve25519 then return {-3,"{}"} end
+  end
+end
+if ownCount~=#siblings then return {-3,"{}"} end
 local existing=redis.call("HGET",KEYS[8],ARGV[10])
 if existing then
   local old=cjson.decode(existing)
@@ -130,7 +154,7 @@ export async function processExperimentalMessage(actor:string,version:number,ori
   const roomDigest=digest(JSON.stringify(generation.data?[origin,...[actor,peer].sort(),generation.data]:[origin,...[actor,peer].sort()]))
   const record=request.action==="send"?{
     eventId:request.eventId,roomId:request.roomId,senderAccountId:actor,peerAccountId:peer,senderDeviceId:own.deviceId,
-    content:request.content,recipients:request.recipients,createdAt:request.createdAt,
+    content:request.content,recipients:request.recipients,...(request.ownRecipients===undefined?{}:{ownRecipients:request.ownRecipients}),createdAt:request.createdAt,
     expiresAt:request.createdAt+EXPERIMENTAL_MESSAGE_RETENTION_MS,
     fingerprint:digest(experimentalMessageIdentity(origin,actor,request)),
     proof:{authVersion:version,timestamp:request.timestamp,nonce:request.nonce,signature:request.signature},

@@ -1120,6 +1120,16 @@ test("experimental ciphertext history is roster-bound, device-scoped, idempotent
   await redis(["HSET","registry:bob",b.deviceId,JSON.stringify({...b,revokedAt:now})]);
   assert.equal((await call("history","revoked",{actor:"bob"}))[0],0);
   assert.equal((await call("send","revoked-roster",{key:"event:3",record:revised}))[0],-3);
+  const sibling={deviceId:"alice-sibling",ed25519:"sign-sibling",curve25519:"curve-sibling",revokedAt:null};
+  await redis(["HSET","registry:alice",sibling.deviceId,JSON.stringify(sibling)]);
+  assert.deepEqual((await call("history","sibling-legacy",{device:sibling}))[1].events,{});
+  const peerOnly={...record,eventId:"third",fingerprint:"third",recipients:[revised.recipients[1]]};
+  assert.equal((await call("send","sibling-omitted",{key:"event:3",record:peerOnly}))[0],-3);
+  const multi={...peerOnly,ownRecipients:[{deviceId:sibling.deviceId,ed25519:sibling.ed25519,curve25519:sibling.curve25519}]};
+  assert.equal((await call("send","sibling-complete",{key:"event:3",record:multi}))[0],1);
+  assert.equal((await call("history","sibling-authorized",{device:sibling}))[1].events.length,1);
+  await redis(["HSET","registry:alice",sibling.deviceId,JSON.stringify({...sibling,revokedAt:now})]);
+  assert.equal((await call("history","sibling-revoked",{device:sibling}))[0],0);
   await redis(["SREM","friends:alice","bob"]);
   assert.equal((await call("history","removed-friend",{actor:"bob",device:other}))[0],0);
   await redis(["SADD","friends:alice","bob"]);
@@ -1127,7 +1137,7 @@ test("experimental ciphertext history is roster-bound, device-scoped, idempotent
   assert.equal((await call("history","old-epoch-read",{actor:"bob",device:other}))[0],0);
   assert.equal((await call("send","old-epoch-write",{record:revised}))[0],0);
   assert.equal(await redis(["EXISTS","nonce:old-epoch-read","nonce:old-epoch-write"]),"0");
-  assert.equal(await redis(["HLEN","history"]),"2");
+  assert.equal(await redis(["HLEN","history"]),"3");
   const fresh=await call("history","current-epoch",{actor:"bob",device:other,generation:"a".repeat(64)});
   assert.equal(fresh[0],1);
   assert.deepEqual(fresh[1].events,{});
