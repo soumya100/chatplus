@@ -1484,3 +1484,30 @@ test("Redis legacy upload watermark is monotonic and serialized with policy and 
   await redis(["SET","generation","g2"]);assert.equal(await call(),-3);
   assert.equal(Number(await redis(["GET","watermark"])),future);
 });
+
+
+test("same-account key distribution returns the whole published directory and consumes only sibling keys",{skip:!enabled},async()=>{
+  await redis(["FLUSHDB"]);
+  const script=lua("src/lib/e2ee/distribution-store.ts","distributeKeysAtomic");
+  const a={deviceId:"current-device",ed25519:"sign-a",curve25519:"curve-a",revokedAt:null},b={deviceId:"sibling-device",ed25519:"sign-b",curve25519:"curve-b",revokedAt:null};
+  const bundle=d=>({device_keys:{device_id:d.deviceId,keys:{["ed25519:"+d.deviceId]:d.ed25519,["curve25519:"+d.deviceId]:d.curve25519}},one_time_keys:{"signed_curve25519:a":{key:"fixture"}}});
+  await redis(["SET","user:alice",JSON.stringify({id:"alice",auth:{sessionVersion:2}})]);
+  for(const d of [a,b]){
+    await redis(["HSET","registry:alice",d.deviceId,JSON.stringify(d)]);
+    await redis(["SET","bundle:"+d.deviceId,JSON.stringify(bundle(d))]);
+  }
+  const base=["user:alice","user:alice","registry:alice","registry:alice","friends:alice","friends:alice"];
+  const call=async(action,nonce,ids,generation="")=>(await evalLua(script,[...base,"nonce:"+nonce,...ids.map(id=>"bundle:"+id),...(action==="claim"?["claimed:"+ids[0],"refill:"+ids[0]]:[]),"generation"],["alice","alice","2",a.deviceId,a.ed25519,a.curve25519,action,...ids,String(Date.now()),generation])).split("\n");
+  const query=await call("query","directory",[a.deviceId,b.deviceId]);
+  assert.equal(query[0],"1");
+  assert.deepEqual(JSON.parse(query[1]),{[a.deviceId]:bundle(a).device_keys,[b.deviceId]:bundle(b).device_keys});
+  assert.equal((await call("claim","self",[a.deviceId]))[0],"0");
+  assert.equal(await redis(["EXISTS","nonce:self"]),"0");
+  assert.equal(await redis(["HLEN","claimed:"+a.deviceId]),"0");
+  assert.equal((await call("claim","epoch",[b.deviceId],"a".repeat(64)))[0],"0");
+  assert.equal(await redis(["EXISTS","nonce:epoch"]),"0");
+  assert.equal((await call("claim","sibling",[b.deviceId]))[0],"1");
+  assert.deepEqual(JSON.parse((await call("claim","retry",[b.deviceId]))[1]),{});
+  await redis(["HSET","registry:alice",b.deviceId,JSON.stringify({...b,revokedAt:Date.now()})]);
+  assert.deepEqual(JSON.parse((await call("query","revoked",[a.deviceId,b.deviceId]))[1]),{[a.deviceId]:bundle(a).device_keys});
+});

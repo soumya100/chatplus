@@ -44,3 +44,17 @@ export function validatePrekeyClaim(raw: unknown, user: string, deviceId: string
       !value.signatures[user]?.["ed25519:" + deviceId]) throw new Error("Unexpected prekey signer.")
   return keys
 }
+
+// A same-account query must include the current browser and every active
+// sibling before it is imported into the native SDK. Partial responses must
+// not cause native device deletion or silently exclude a recipient.
+export function validateOwnDeviceDirectory(raw:unknown,user:string,expected:readonly {deviceId:string;ed25519:string;curve25519:string}[]){
+  const result=validateDeviceQuery(raw,user)
+  const rows=result.device_keys[user]
+  if(!expected.length||expected.length>10||Object.keys(rows).length!==expected.length||new Set(expected.map(d=>d.deviceId)).size!==expected.length)throw new Error("Incomplete own-account device directory.")
+  for(const d of expected){
+    const bundle=rows[d.deviceId]
+    if(!bundle||bundle.keys["ed25519:"+d.deviceId]!==d.ed25519||bundle.keys["curve25519:"+d.deviceId]!==d.curve25519)throw new Error("Own-account device keys changed.")
+  }
+  return result
+}

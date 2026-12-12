@@ -40,7 +40,7 @@ if ARGV[7]=="claim" and (lastDevice~=8 or #KEYS~=lastDevice+3) then return {0,"{
 if ARGV[7]=="query" and #KEYS~=lastDevice+1 then return {0,"{}"} end
 local generation=ARGV[#ARGV]
 if ARGV[1]==ARGV[2] then
-  if generation~="" then return {0,"{}"} end
+  if generation~="" or (ARGV[7]=="claim" and ARGV[8]==ARGV[4]) then return {0,"{}"} end
 elseif (redis.call("GET",KEYS[#KEYS]) or "")~=generation then return {0,"{}"} end
 local clock=redis.call("TIME")
 local now=tonumber(clock[1])*1000+math.floor(tonumber(clock[2])/1000)
@@ -50,7 +50,7 @@ if not redis.call("SET", KEYS[7], "1", "EX", 180, "NX") then return {-1, "{}"} e
 local output = {}
 for i = 8, lastDevice do
   local id = ARGV[i]
-  if id ~= ARGV[4] or ARGV[1] ~= ARGV[2] then
+  if ARGV[7]=="query" or id ~= ARGV[4] or ARGV[1] ~= ARGV[2] then
     local deviceRaw = redis.call("HGET", KEYS[4], id)
     local raw = redis.call("GET", KEYS[i])
     if deviceRaw and raw then

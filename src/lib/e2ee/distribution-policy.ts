@@ -23,6 +23,7 @@ export function verifyDistributionRequest(origin: string, actor: string, authVer
   try {
     if (!Number.isSafeInteger(authVersion) || authVersion < 0 || Math.abs(now - request.timestamp) > 60_000 ||
         !/^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]$/.test(signingKey)) return false
+    if(actor===request.targetAccountId&&(request.generation!==""||(request.action==="claim"&&request.targetDeviceId===request.senderDeviceId)))return false
     const publicKey = createPublicKey({ key: { kty: "OKP", crv: "Ed25519", x: Buffer.from(signingKey, "base64").toString("base64url") }, format: "jwk" })
     return verify(null, Buffer.from(distributionStatement(origin, actor, authVersion, request)), publicKey, Buffer.from(request.signature, "base64"))
   } catch { return false }

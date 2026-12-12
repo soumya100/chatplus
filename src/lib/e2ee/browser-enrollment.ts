@@ -2,7 +2,7 @@
 
 import { validateEnrollmentStatement, type EnrollmentPublicIdentity, type EnrollmentChallenge } from "./enrollment-contract"
 import { comparePublicIdentity, publicIdentityCode, comparisonStatus, type IdentityPin } from "./identity-comparison"
-import { distributionStatement, validateDeviceQuery, validatePrekeyClaim, type DistributionProof } from "./distribution-contract"
+import { distributionStatement, validateDeviceQuery, validateOwnDeviceDirectory, validatePrekeyClaim, type DistributionProof } from "./distribution-contract"
 import {sasSessionIdentity,sasEffectiveExpiry,matchesSasComparison,sasComparisonBinding,extractSasEvent,sasRequestSchema,sasStatement,sasEventIdentity,validateSasPull,reconstructSasSend,sasQueueReceipt,type SasProof,type SasEvent,type QueuedSas} from "./sas-contract"
 import { consentRequestSchema,consentStatement,consentStatusSchema,type ConsentProof,type ConsentStatus } from "./consent-contract"
 import { experimentalMessageRequestSchema, experimentalMessageStatement, experimentalMessageIdentity, experimentalRoomInput, experimentalRoomContextSchema, megolmCiphertextSchema, testMessageContent, validateExperimentalHistory, reconstructExperimentalSend, EXPERIMENTAL_MESSAGE_RETENTION_MS, type ExperimentalMessageProof, type ExperimentalSend, type ExperimentalHistoryEvent } from "./message-contract"
@@ -218,7 +218,7 @@ type Machine = import("@matrix-org/matrix-sdk-crypto-wasm").OlmMachine
 export type PeerDevice = EnrollmentPublicIdentity & { comparison: ReturnType<typeof comparisonStatus> }
 
 async function signedDistribution(machine: Machine, scope: string, accountId: string, authVersion: number, senderDeviceId: string, targetAccountId: string, generation: string, action: "query" | "claim", targetDeviceId?: string, signal?:AbortSignal): Promise<unknown> {
-  if (!Number.isSafeInteger(authVersion) || authVersion < 0 || !/^[A-Za-z0-9_-]{1,128}$/.test(targetAccountId) || targetAccountId === accountId) throw new Error("Invalid peer account or session.")
+  if (!Number.isSafeInteger(authVersion) || authVersion < 0 || !/^[A-Za-z0-9_-]{1,128}$/.test(targetAccountId) || (targetAccountId===accountId&&(generation!==""||(action==="claim"&&targetDeviceId===senderDeviceId)))) throw new Error("Invalid target account or session.")
   const sdk = await import("@matrix-org/matrix-sdk-crypto-wasm")
   const proof: DistributionProof = { action, senderDeviceId, targetAccountId, generation, timestamp: Date.now(), nonce: hex(crypto.getRandomValues(new Uint8Array(32))), ...(targetDeviceId ? { targetDeviceId } : {}) }
   const statement = distributionStatement(location.origin, accountId, authVersion, proof)
@@ -300,6 +300,50 @@ export async function preparePeerSessions(accountId: string, target: string) {
     return "Peer session preparation completed. Message encryption remains inactive."
   })
   if (result === null) throw new Error("Register this browser first.")
+  return result
+}
+
+
+// Same-account preparation is separate from peer authorization. The local
+// identity comparison pins, not a shared login, authorize sibling sessions.
+export async function prepareOwnDeviceSessions(accountId:string){
+  const result=await withRegisteredBrowser(accountId,async(scope,identity,devices,machine,version)=>{
+    const sdk=await import("@matrix-org/matrix-sdk-crypto-wasm")
+    const user="@u_"+scope+":chatplus.invalid"
+    const active=devices.filter(d=>d.revokedAt===null)
+    const siblings=active.filter(d=>d.deviceId!==identity.deviceId)
+    if(!siblings.length)return "No other active devices to prepare."
+    const pins=await readPins(scope,identity.deviceId)
+    if(siblings.some(d=>comparisonStatus(d,pins.find(p=>p.deviceId===d.deviceId))!=="matched"))throw new Error("Independently compare every other active device on your account first.")
+    const raw=await signedDistribution(machine,scope,accountId,version,identity.deviceId,accountId,"","query")
+    const directory=validateOwnDeviceDirectory(raw,user,active)
+    const query=machine.queryKeysForUsers([new sdk.UserId(user)])
+    if(!query.id)throw new Error("Missing native own-device query.")
+    await machine.markRequestAsSent(query.id,query.type,JSON.stringify(directory))
+    for(const d of siblings){
+      const device=await machine.getDevice(new sdk.UserId(user),new sdk.DeviceId(d.deviceId))
+      if(!device||device.ed25519Key?.toBase64()!==d.ed25519||device.curve25519Key?.toBase64()!==d.curve25519)throw new Error("Native SDK rejected a compared sibling identity.")
+    }
+    const pending=await machine.getMissingSessions([new sdk.UserId(user)])
+    if(!pending)return "No missing own-device sessions. Message encryption remains inactive."
+    if(!pending.id)throw new Error("Missing native own-device claim.")
+    const body=JSON.parse(pending.body)
+    const requested=body.one_time_keys?.[user]
+    if(!requested||Object.keys(body.one_time_keys).length!==1||!Object.keys(requested).length||
+      Object.entries(requested).some(([id,algorithm])=>algorithm!=="signed_curve25519"||!siblings.some(d=>d.deviceId===id)))throw new Error("Native SDK requested an unexpected or uncompared sibling device.")
+    const claimed:Record<string,unknown>=Object.create(null)
+    for(const id of Object.keys(requested)){
+      const raw=await signedDistribution(machine,scope,accountId,version,identity.deviceId,accountId,"","claim",id)
+      claimed[id]=validatePrekeyClaim(raw,user,id)
+    }
+    // Recheck the full roster after claims, before the native transition.
+    // Claimed keys remain single-use if a race or interruption occurs.
+    validateOwnDeviceDirectory(await signedDistribution(machine,scope,accountId,version,identity.deviceId,accountId,"","query"),user,active)
+    await machine.markRequestAsSent(pending.id,pending.type,JSON.stringify({one_time_keys:{[user]:claimed},failures:{}}))
+    if(await machine.getMissingSessions([new sdk.UserId(user)]))throw new Error("Native SDK still requires own-device sessions.")
+    return "Compared own-device sessions prepared. Message encryption remains inactive."
+  })
+  if(result===null)throw new Error("Register this browser first.")
   return result
 }
 

@@ -6,7 +6,7 @@ import { QRCodeSVG } from "qrcode.react"
 import { useSession } from "next-auth/react"
 import { sasSessionIdentity } from "@/lib/e2ee/sas-contract"
 import ExperimentalSasDialog from "./ExperimentalSasDialog"
-import { enrollCurrentBrowser, inspectBrowserIdentity, saveIdentityComparison, forgetIdentityComparison, publishBrowserInitialKeys, replenishBrowserKeys, inspectPeerDevices, comparePeerDevice, preparePeerSessions, sendDeviceProbe, receiveDeviceProbes, shareExperimentalRoomKey, sendExperimentalMessage, readExperimentalMessages, experimentalConsent, challengeExperimentalSession, inspectExperimentalSessionReadiness, type TestMessageView, type PeerDevice } from "@/lib/e2ee/browser-enrollment"
+import { enrollCurrentBrowser, inspectBrowserIdentity, saveIdentityComparison, forgetIdentityComparison, publishBrowserInitialKeys, replenishBrowserKeys, inspectPeerDevices, comparePeerDevice, preparePeerSessions, prepareOwnDeviceSessions, sendDeviceProbe, receiveDeviceProbes, shareExperimentalRoomKey, sendExperimentalMessage, readExperimentalMessages, experimentalConsent, challengeExperimentalSession, inspectExperimentalSessionReadiness, type TestMessageView, type PeerDevice } from "@/lib/e2ee/browser-enrollment"
 import type { ConsentStatus } from "@/lib/e2ee/consent-contract"
 import type { ComparisonStatus } from "@/lib/e2ee/identity-comparison"
 import type { EnrollmentPublicIdentity } from "@/lib/e2ee/enrollment-contract"
@@ -136,6 +136,16 @@ function SessionEncryptionDeviceSettings({sessionIdentity}:{sessionIdentity:stri
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Unable to enroll browser.")
     } finally { setBusy(false) }
+  }
+
+  async function prepareOwnSessions(){
+    if(busy||!accountId||!localIdentity)return
+    setBusy(true)
+    setError("")
+    setMessage("")
+    try{setMessage(await prepareOwnDeviceSessions(accountId))}
+    catch(cause){setError(cause instanceof Error?cause.message:"Own-device session preparation failed.")}
+    finally{setBusy(false)}
   }
 
   async function peerOperation(action: "query" | "compare" | "prepare") {
@@ -418,6 +428,7 @@ function SessionEncryptionDeviceSettings({sessionIdentity}:{sessionIdentity:stri
         </section>}
         <p className="text-sm font-medium text-slate-800 dark:text-zinc-200">{active.length} of 10 active registrations</p>
         {!active.length && <p className="rounded-xl border border-dashed border-slate-200 p-4 text-sm text-slate-500 dark:border-zinc-700">No active encryption device registrations.</p>}
+        {distributionEnabled&&localIdentity&&active.length>1&&<div className="space-y-1 rounded-xl border p-3 dark:border-zinc-700"><button type="button" disabled={busy||active.some(d=>d.deviceId!==localIdentity.deviceId&&comparisons[d.deviceId]!=="matched")} onClick={()=>void prepareOwnSessions()} className="min-h-[44px] rounded-xl border px-3 text-sm font-semibold disabled:opacity-50">Prepare my other device sessions</button><p className="text-xs text-slate-500 dark:text-zinc-400">Compare each device independently and publish its keys first. This prepares Olm sessions only; it does not synchronize chat history or activate encryption.</p></div>}
         <ul className="space-y-2">
           {active.map(device => <li key={device.deviceId} className="flex flex-wrap items-center gap-3 rounded-xl border border-slate-200 p-3 dark:border-zinc-700">
             <Smartphone size={21} className="shrink-0 text-slate-400" aria-hidden="true"/>
