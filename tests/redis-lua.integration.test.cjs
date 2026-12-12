@@ -1119,7 +1119,16 @@ test("E2EE consent requires both distinct participants and exact rosters, expire
   assert.equal((await call("propose","partial"))[0],-3);
   await redis(["HDEL","registry:bob","new-device"]);
   assert.equal((await call("propose","p3"))[1].state,"offered");
-  assert.equal((await call("status","expired","alice",offer,now+ttl+1))[1].state,"none");
+  assert.equal((await call("status","future","alice",offer,Date.now()+120000))[0],0);
+  assert.equal((await call("status","stale","alice",offer,Date.now()-120000))[0],0);
+  assert.equal(await redis(["EXISTS","nonce:future"]),"0");
+  assert.equal(await redis(["EXISTS","nonce:stale"]),"0");
+  assert.equal((await call("status","still-valid"))[1].state,"offered");
+  const expired=JSON.parse(await redis(["GET","consent:fixture"]));
+  expired.expiresAt=Date.now()-120000;
+  await redis(["SET","consent:fixture",JSON.stringify(expired),"PX",String(ttl)]);
+  assert.equal((await call("status","expired"))[1].state,"none");
+  assert.equal(await redis(["EXISTS","consent:fixture"]),"0");
   await redis(["SET","policy:fixture","reserved"]);
   assert.equal((await call("propose","reserved"))[0],-4);
   assert.equal((await call("status","reserved-status"))[1].plaintextBlocked,true);
