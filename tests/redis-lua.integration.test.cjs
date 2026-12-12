@@ -989,10 +989,10 @@ test("E2EE device inbox scopes delivery, preserves pending events until acknowle
   await redis(["HSET","registry:alice",a.deviceId,JSON.stringify(a)]);
   await redis(["HSET","registry:bob",b.deviceId,JSON.stringify(b)]);
   const record={eventId:"fixture-event",senderAccountId:"alice",senderDeviceId:a.deviceId,recipientAccountId:"bob",recipientDeviceId:b.deviceId,state:"pending",generation:"",queuedAt:now,expiresAt:now+604800000,fingerprint:"fixture-fingerprint",envelope:{senderKey:a.curve25519,recipientKey:b.curve25519,body:"ciphertext-only"},proof:{signature:"signature",createdAt:now,timestamp:now}};
-  async function call(action, nonce, payload=record, key="event:1", time=now, version,generation="") {
+  async function call(action, nonce, payload=record, key="event:1", time=now, version,generation="",fingerprint="") {
     const sending=action==="send", actor=sending?"alice":"bob", peer=sending?"bob":"alice", own=sending?a:b, other=sending?b:a;
     const keys=["user:"+actor,"user:"+peer,"registry:"+actor,"registry:"+peer,"friends:"+actor,"friends:"+peer,"nonce:"+nonce,inbox,"friendship:device-event"];
-    const args=[actor,peer,String(version??(sending?2:3)),own.deviceId,own.ed25519,own.curve25519,other.deviceId,other.ed25519,other.curve25519,action,String(time),key,JSON.stringify(payload),generation];
+    const args=[actor,peer,String(version??(sending?2:3)),own.deviceId,own.ed25519,own.curve25519,other.deviceId,other.ed25519,other.curve25519,action,String(time),key,JSON.stringify(payload),generation,fingerprint];
     const [status,body]=(await evalLua(script,keys,args)).split("\n");
     return [Number(status),JSON.parse(body)];
   }
@@ -1030,6 +1030,22 @@ test("E2EE device inbox scopes delivery, preserves pending events until acknowle
   assert.equal((await call("send","new-epoch-send",fresh,"event:new",now,undefined,generation))[0],1);
   assert.equal((await call("pull","new-epoch-pull",fresh,"event:new",now,undefined,generation))[1].events[0].generation,generation);
   assert.equal(JSON.parse(await redis(["HGET",inbox,"event:old"])).state,"pending");
+  const beforeDiscard=await redis(["HGET",inbox,"event:new"]);
+  assert.equal((await call("discard","wrong-fingerprint",fresh,"event:new",now,undefined,generation,"wrong"))[0],-2);
+  assert.equal(await redis(["HGET",inbox,"event:new"]),beforeDiscard);
+  assert.equal((await call("discard","wrong-generation",fresh,"event:new",now,undefined,"",fresh.fingerprint))[0],0);
+  assert.equal(await redis(["EXISTS","nonce:wrong-generation"]),"0");
+  assert.deepEqual(await call("discard","recover",fresh,"event:new",now,undefined,generation,fresh.fingerprint),[1,{state:"discarded"}]);
+  assert.deepEqual(await call("discard","recover-retry",fresh,"event:new",now,undefined,generation,fresh.fingerprint),[1,{state:"discarded"}]);
+  assert.equal((await call("ack","no-false-ack",fresh,"event:new",now,undefined,generation))[0],-2);
+  assert.deepEqual(await call("send","sender-retry",fresh,"event:new",now,undefined,generation),[1,{state:"discarded"}]);
+  assert.deepEqual((await call("pull","after-discard",fresh,"event:new",now,undefined,generation))[1].events,{});
+  const discarded=JSON.parse(await redis(["HGET",inbox,"event:new"]));
+  assert.equal(discarded.envelope,undefined);
+  assert.equal(discarded.proof,undefined);
+  assert.equal(discarded.acknowledgedAt,undefined);
+  assert.ok(discarded.discardedAt>=now);
+  assert.equal((await call("discard","already-acked",record,"event:1",now,undefined,generation,record.fingerprint))[0],0);
   await redis(["HSET","registry:alice",a.deviceId,JSON.stringify({...a,revokedAt:now})]);
   assert.equal((await call("pull","revoked"))[0],0);
 });

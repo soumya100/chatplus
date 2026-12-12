@@ -218,13 +218,13 @@ function SessionEncryptionDeviceSettings({sessionIdentity}:{sessionIdentity:stri
     finally{setBusy(false)}
   }
 
-  async function deviceDiagnostic(deviceId: string, action: "send" | "receive") {
+  async function deviceDiagnostic(deviceId: string, action: "send" | "receive" | "recover") {
     if (!deviceEventsEnabled || busy || !accountId || !peer) return
     setBusy(true)
     setError("")
     setMessage("")
     try {
-      setMessage(await (action === "send" ? sendDeviceProbe(accountId, peer, deviceId) : receiveDeviceProbes(accountId, peer, deviceId)))
+      setMessage(await (action === "send" ? sendDeviceProbe(accountId, peer, deviceId) : receiveDeviceProbes(accountId, peer, deviceId, action==="recover")))
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Encrypted diagnostic failed.")
     } finally { setBusy(false) }
@@ -349,6 +349,8 @@ function SessionEncryptionDeviceSettings({sessionIdentity}:{sessionIdentity:stri
             {deviceEventsEnabled && device.comparison === "matched" && <div className="mt-2 flex flex-wrap gap-2">
               <button type="button" disabled={busy} onClick={() => void deviceDiagnostic(device.deviceId, "send")} className="min-h-[44px] rounded-xl border px-3 text-xs font-semibold disabled:opacity-50">Send encrypted diagnostic</button>
               <button type="button" disabled={busy} onClick={() => void deviceDiagnostic(device.deviceId, "receive")} className="min-h-[44px] rounded-xl border px-3 text-xs font-semibold disabled:opacity-50">Retrieve test events</button>
+              <button type="button" disabled={busy} onClick={()=>void deviceDiagnostic(device.deviceId,"recover")} className="min-h-[44px] rounded-xl border px-3 text-xs font-semibold disabled:opacity-50">Discard interrupted test event</button>
+              <p className="basis-full text-xs text-slate-500 dark:text-zinc-400">Recovery discards only an interrupted test event without acknowledging it. Exchange a fresh test key afterward.</p>
               <button type="button" disabled={busy||!experimentalMessagesEnabled} onClick={()=>void sessionReadiness(device.deviceId)} className="min-h-[44px] rounded-xl border px-3 text-xs font-semibold disabled:opacity-50">Challenge test session</button>
             </div>}
             {device.comparison === "uncompared" && <button type="button" disabled={busy} onClick={() => { setPeerDevice(device.deviceId); setRemoteCode(""); setRemoteConfirmed(false) }} className="min-h-[44px] text-sm font-semibold text-indigo-600 dark:text-indigo-300">Compare peer identity</button>}

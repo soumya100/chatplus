@@ -23,12 +23,16 @@ export const deviceEventRequestSchema = z.discriminatedUnion("action", [
   z.object({ ...proof, action: z.literal("send"), eventId, createdAt: ms, envelope: encryptedDeviceEnvelope }).strict(),
   z.object({ ...proof, action: z.literal("pull") }).strict(),
   z.object({ ...proof, action: z.literal("ack"), eventId }).strict(),
+  z.object({ ...proof, action: z.literal("discard"), eventId, fingerprint:z.string().regex(/^[a-f0-9]{64}$/) }).strict(),
 ])
 export type DeviceEventRequest = z.infer<typeof deviceEventRequestSchema>
 export type DeviceEnvelope = z.infer<typeof encryptedDeviceEnvelope>
-export type DeviceEventProof = Omit<DeviceEventRequest, "signature"> & { eventId?: string; createdAt?: number; envelope?: DeviceEnvelope }
+export type DeviceEventProof = Omit<DeviceEventRequest, "signature"> & { eventId?: string; createdAt?: number; envelope?: DeviceEnvelope; fingerprint?:string }
 export function deviceEventStatement(origin: string, actor: string, authVersion: number, request: DeviceEventProof) {
   const e = request.envelope
+  // Preserve the existing send/pull/ack signatures, including queued v2
+  // ciphertext. A discard signs the exact fingerprint in a separate domain.
+  if(request.action==="discard")return JSON.stringify(["chatplus-e2ee-device-event-discard-v1",origin,actor,authVersion,request.deviceId,request.generation,request.peerAccountId,request.peerDeviceId,request.timestamp,request.nonce,request.eventId,request.fingerprint])
   return JSON.stringify(["chatplus-e2ee-device-event-v2", origin, actor, authVersion, request.action, request.deviceId, request.generation,
     request.peerAccountId, request.peerDeviceId, request.timestamp, request.nonce, request.eventId || "",
     request.createdAt || 0, e ? [e.algorithm, e.senderKey, e.recipientKey, e.type, e.body] : null])

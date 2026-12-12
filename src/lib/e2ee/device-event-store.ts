@@ -33,7 +33,7 @@ if own.deviceId ~= ARGV[4] or own.ed25519 ~= ARGV[5] or own.curve25519 ~= ARGV[6
    peer.deviceId ~= ARGV[7] or peer.ed25519 ~= ARGV[8] or peer.curve25519 ~= ARGV[9] or
    (own.revokedAt and own.revokedAt ~= cjson.null) or (peer.revokedAt and peer.revokedAt ~= cjson.null) then return {0,"{}"} end
 local action = ARGV[10]
-if action ~= "send" and action ~= "pull" and action ~= "ack" then return {0,"{}"} end
+if action ~= "send" and action ~= "pull" and action ~= "ack" and action ~= "discard" then return {0,"{}"} end
 local clock=redis.call("TIME")
 local now=tonumber(clock[1])*1000+math.floor(tonumber(clock[2])/1000)
 local signedAt=tonumber(ARGV[11])
@@ -79,18 +79,25 @@ if action == "pull" then
 end
 local eventKey = ARGV[12]
 local existingRaw = redis.call("HGET", KEYS[8], eventKey)
-if action == "ack" then
+if action == "ack" or action == "discard" then
   if not existingRaw then return {-3,"{}"} end
   local item = cjson.decode(existingRaw)
   if item.generation ~= ARGV[14] or item.senderAccountId ~= ARGV[2] or item.senderDeviceId ~= ARGV[7] or item.recipientAccountId ~= ARGV[1] or item.recipientDeviceId ~= ARGV[4] then return {0,"{}"} end
+  local terminal="acknowledged"
+  if action=="discard" then
+    if item.fingerprint~=ARGV[15] then return {-2,"{}"} end
+    terminal="discarded"
+  end
+  if item.state~="pending" and item.state~=terminal then return {-2,"{}"} end
   if item.state == "pending" then
-    item.state = "acknowledged"
-    item.acknowledgedAt = now
+    if item.envelope.senderKey~=ARGV[9] or item.envelope.recipientKey~=ARGV[6] then return {0,"{}"} end
+    item.state = terminal
+    if terminal=="discarded" then item.discardedAt=now else item.acknowledgedAt=now end
     item.envelope = nil
     item.proof = nil
     redis.call("HSET", KEYS[8], eventKey, cjson.encode(item))
   end
-  return {1,cjson.encode({state="acknowledged"})}
+  return {1,cjson.encode({state=terminal})}
 end
 -- The signed send was validated before mutating nonce or inbox state.
 if existingRaw then
@@ -130,7 +137,7 @@ export async function processDeviceEvent(actor: string, authVersion: number, ori
     "e2ee:device-inbox:" + digest(JSON.stringify([recipientAccount, recipientDevice])), friendshipGenerationKey(actor,peerAccount)]
   const [status, raw] = await db.eval(deviceEventAtomic, keys,
     [actor, peerAccount, String(authVersion), own.deviceId, own.ed25519, own.curve25519,
-      peer.deviceId, peer.ed25519, peer.curve25519, request.action, String(request.timestamp), eventKey, JSON.stringify(record), request.generation]) as [number | string, unknown]
+      peer.deviceId, peer.ed25519, peer.curve25519, request.action, String(request.timestamp), eventKey, JSON.stringify(record), request.generation, request.action==="discard"?request.fingerprint:""]) as [number | string, unknown]
   const body = typeof raw === "string" ? JSON.parse(raw) : raw
   if (Number(status) === 1 && request.action === "pull") {
     // Redis cjson encodes an empty Lua table as {} rather than [].

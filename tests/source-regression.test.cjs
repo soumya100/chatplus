@@ -995,7 +995,7 @@ test("experimental session readiness requires native decryption and an encrypted
   assert.match(browser,/origin_server_ts:event\.proof\.createdAt,content:challenge\.ciphertext/);
   assert.doesNotMatch(browser,/origin_server_ts:event\.createdAt,content:challenge\.ciphertext/);
   assert.match(browser,/evidence\.commitment!==await sha256Text/);
-  assert.match(browser,/await journalWrite\(key,receipt\)[\s\S]*?if\(receipt\.response\)/);
+  assert.match(browser,/await journalUpdate\(\[\[key,receipt\],\[intentKey,undefined\],\.\.\.evidenceUpdates\]\)[\s\S]*?if\(receipt\.response\)/);
   assert.match(contract,/SESSION_CHALLENGE_TTL_MS=10\*60\*1000/);
   assert.match(browser,/Real chat activation remains unavailable/);
 });
@@ -1166,4 +1166,16 @@ test("room-key batch persists native transition intent and atomically publishes 
   assert.match(browser,/if\(packet\.progress==="marked"\)continue/);
   assert.match(browser,/roomKeyRecoveryDecision\(batch,recoverInterrupted\)/);
   assert.match(browser,/await machine\.invalidateGroupSession\(room\)/);
+});
+
+
+test("inbound interrupted decryptions cannot be replayed or falsely acknowledged",()=>{
+  const browser=read("src/lib/e2ee/browser-enrollment.ts");
+  const store=read("src/lib/e2ee/device-event-store.ts");
+  assert.match(browser,/if\(!receipt&&intent\)throw new Error/);
+  assert.match(browser,/await journalWrite\(intentKey,\{fingerprint:event\.fingerprint,expiresAt:event\.expiresAt,state:"processing"\}\)[\s\S]*?await machine\.receiveSyncChangesMsc4186/);
+  assert.match(browser,/if\(receipt\|\|!intent\)continue/);
+  assert.match(browser,/generation,"discard",\{eventId:event\.eventId,fingerprint:event\.fingerprint\}/);
+  assert.match(store,/item\.state~="pending" and item\.state~=terminal/);
+  assert.match(store,/item\.fingerprint~=ARGV\[15\]/);
 });

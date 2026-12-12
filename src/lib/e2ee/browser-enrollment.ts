@@ -339,6 +339,7 @@ export async function replenishBrowserKeys(accountId: string): Promise<string> {
 
 type PendingProbe = { eventId: string; createdAt: number; envelope: DeviceEnvelope }
 type ProbeReceipt = { fingerprint: string; expiresAt: number; response?: PendingProbe }
+type InboundIntent = { fingerprint:string; expiresAt:number; state:"processing" }
 async function journalRead<T>(key: string): Promise<T | undefined> {
   const db = await openDatabase()
   try {
@@ -386,7 +387,7 @@ async function pruneJournal() {
     })
   } finally { db.close() }
 }
-async function eventRequest(machine: Machine, scope: string, actor: string, version: number, own: EnrollmentPublicIdentity, target: string, peerId: string, generation: string, action: "send" | "pull" | "ack", payload?: {eventId: string; createdAt?: number; envelope?: DeviceEnvelope}) {
+async function eventRequest(machine: Machine, scope: string, actor: string, version: number, own: EnrollmentPublicIdentity, target: string, peerId: string, generation: string, action: "send" | "pull" | "ack" | "discard", payload?: {eventId: string; createdAt?: number; envelope?: DeviceEnvelope; fingerprint?:string}) {
   if (!Number.isSafeInteger(version) || version < 0) throw new Error("Invalid device session.")
   const sdk = await import("@matrix-org/matrix-sdk-crypto-wasm")
   const proof: DeviceEventProof = { action, deviceId: own.deviceId, peerAccountId: target, peerDeviceId: peerId, generation,
@@ -449,7 +450,7 @@ export async function sendDeviceProbe(accountId: string, target: string, targetI
 // successful SDK decryption and content/identity validation, before the ACK.
 // SDK state and the journal are separate stores: a crash between them can
 // leave a replay undecryptable; fail closed instead of acknowledging it.
-export async function receiveDeviceProbes(accountId: string, target: string, targetId: string) {
+export async function receiveDeviceProbes(accountId: string, target: string, targetId: string, recoverInterrupted=false) {
   const result = await withRegisteredBrowser(accountId, async (scope, identity, _devices, machine, version) => {
     const {peer, user, device, context} = await matchedPeer(machine, scope, identity, accountId, version, target, targetId)
     const sdk = await import("@matrix-org/matrix-sdk-crypto-wasm")
@@ -462,9 +463,28 @@ export async function receiveDeviceProbes(accountId: string, target: string, tar
       await verifyIncomingProbe(event, peer)
       if(await experimentalRoomId(accountId,target)!==expectedRoom)throw new Error("Experimental room changed.")
       const key = JSON.stringify(["in", scope, identity.deviceId, target, targetId,generation,event.eventId])
+      const intentKey=JSON.stringify(["in-processing",scope,identity.deviceId,target,targetId,generation,event.eventId])
       let receipt = await journalRead<ProbeReceipt>(key)
-      if (receipt && receipt.fingerprint !== event.fingerprint) throw new Error("Conflicting device event identity.")
+      const intent=await journalRead<InboundIntent>(intentKey)
+      if ((receipt && receipt.fingerprint !== event.fingerprint)||(intent&&(intent.fingerprint!==event.fingerprint||intent.state!=="processing"||intent.expiresAt!==event.expiresAt))) throw new Error("Conflicting device event identity.")
+      if(recoverInterrupted){
+        // Recovery is explicit and limited to the first locally recorded
+        // ambiguous event. Never discard an unattempted or completed event.
+        if(receipt||!intent)continue
+        const markerKey=JSON.stringify(["test-session",scope,identity.deviceId,target,expectedRoom])
+        await journalWrite(markerKey,undefined)
+        const discarded=await eventRequest(machine,scope,accountId,version,identity,target,targetId,generation,"discard",{eventId:event.eventId,fingerprint:event.fingerprint})
+        if(discarded.state!=="discarded")throw new Error("Invalid interrupted event recovery receipt.")
+        await journalWrite(intentKey,undefined)
+        return "Interrupted test event discarded, not acknowledged. Ask the peer to exchange a fresh test room key and repeat session challenges."
+      }
+      if(!receipt&&intent)throw new Error("Interrupted native decryption. Recover the interrupted test event explicitly; it was not acknowledged.")
       if (!receipt) {
+        // Native SDK state and the app journal are separate databases.
+        // Persist intent before calling native code. After a crash, do not
+        // replay an ambiguous ratchet transition or invent a receipt.
+        await journalWrite(intentKey,{fingerprint:event.fingerprint,expiresAt:event.expiresAt,state:"processing"})
+        const evidenceUpdates:(readonly [string,unknown])[]=[]
         const processed = await machine.receiveSyncChangesMsc4186(JSON.stringify([{type:"m.room.encrypted", sender:user, content:olmEventContent(event.envelope)}]), new sdk.DeviceLists(), new Map())
         if (processed.length !== 1 || !(processed[0] instanceof sdk.DecryptedToDeviceEvent) || processed[0].encryptionInfo.senderCurve25519Key !== peer.curve25519) throw new Error("Diagnostic could not be decrypted; no acknowledgement sent.")
         const decrypted = JSON.parse(processed[0].rawEvent)
@@ -505,11 +525,12 @@ export async function receiveDeviceProbes(accountId: string, target: string, tar
           if(marker&&marker.expiresAt>Date.now()&&expected&&evidence&&sessionEvidenceCurrent(evidence,{roomId:expectedRoom,sessionId:marker.sessionId,senderDeviceId:identity.deviceId,recipient:expected})&&sameSession(evidence,value)){
             if(expected.ed25519!==peer.ed25519||expected.curve25519!==peer.curve25519||
               evidence.commitment!==await sha256Text(sessionCommitmentInput(location.origin,accountId,target,value)))throw new Error("Session receipt commitment mismatch.")
-            await journalWrite(receiptKey,{...evidence,confirmedAt:Date.now()})
+            evidenceUpdates.push([receiptKey,{...evidence,confirmedAt:Date.now()}])
           }
         } else throw new Error("Unexpected decrypted device event; no acknowledgement sent.")
         receipt={fingerprint:event.fingerprint, expiresAt:event.expiresAt,...(response?{response}:{})}
-        await journalWrite(key,receipt)
+        // The receipt and any readiness confirmation become durable together.
+        await journalUpdate([[key,receipt],[intentKey,undefined],...evidenceUpdates])
       }
       if(receipt.response){
         const response=receipt.response
@@ -521,6 +542,7 @@ export async function receiveDeviceProbes(accountId: string, target: string, tar
       if (ack.state !== "acknowledged") throw new Error("Invalid device acknowledgement.")
       count++
     }
+    if(recoverInterrupted)return "No interrupted test event found in the current inbox page. Retrieve test events normally."
     return count + " encrypted test event(s) processed and acknowledged." + (page.hasMore ? " More events remain; retrieve again." : "")
   })
   if (result === null) throw new Error("Register this browser first.")

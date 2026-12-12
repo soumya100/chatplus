@@ -64,3 +64,21 @@ test("native room-key fanout must exactly cover independently compared devices",
   assert.deepEqual(contract.validateTestRoomKey({room_id:room,algorithm:"m.megolm.v1.aes-sha2",session_id:"fixture-session"},room),{sessionId:"fixture-session"});
   assert.throws(()=>contract.validateTestRoomKey({room_id:"!real:chatplus.invalid",algorithm:"m.megolm.v1.aes-sha2",session_id:"fixture-session"},room));
 });
+
+
+test("discard proof binds exact event fingerprint and cannot be reused as acknowledgement",()=>{
+  const {publicKey,privateKey}=generateKeyPairSync("ed25519");
+  const key=n=>Buffer.alloc(32,n).toString("base64").replace(/=+$/,"");
+  const own={deviceId:"alice-device",ed25519:Buffer.from(publicKey.export({format:"jwk"}).x,"base64url").toString("base64").replace(/=+$/,""),curve25519:key(1),revokedAt:null};
+  const peer={deviceId:"bob-device",ed25519:key(2),curve25519:key(3),revokedAt:null};
+  const origin="https://fixture.example",now=Date.now();
+  const req={action:"discard",deviceId:own.deviceId,peerAccountId:"bob",peerDeviceId:peer.deviceId,generation:"a".repeat(64),eventId:"b".repeat(32),fingerprint:"c".repeat(64),timestamp:now,nonce:"d".repeat(64)};
+  const signature=sign(null,Buffer.from(contract.deviceEventStatement(origin,"alice",2,req)),privateKey).toString("base64").replace(/=+$/,"");
+  const signed=contract.deviceEventRequestSchema.parse({...req,signature});
+  assert.equal(policy.verifyDeviceEventRequest(origin,"alice",2,signed,own,peer,now),true);
+  assert.equal(policy.verifyDeviceEventRequest(origin,"alice",2,{...signed,fingerprint:"e".repeat(64)},own,peer,now),false);
+  const {fingerprint,...rest}=signed;
+  assert.equal(contract.deviceEventRequestSchema.safeParse(rest).success,false);
+  const ack=contract.deviceEventRequestSchema.parse({...rest,action:"ack"});
+  assert.equal(policy.verifyDeviceEventRequest(origin,"alice",2,ack,own,peer,now),false);
+});
