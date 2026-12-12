@@ -1156,3 +1156,14 @@ test("legacy media tokens require conversation scope and policy rechecks before 
   assert.equal((input.match(/uploadMedia\(file, chatId\)/g)||[]).length,2);
   assert.match(input,/uploadMedia\(attachment\.file, chatId\)/);
 });
+
+
+test("room-key batch persists native transition intent and atomically publishes readiness",()=>{
+  const browser=read("src/lib/e2ee/browser-enrollment.ts");
+  assert.match(browser,/packet\.progress="marking"\s+await journalWrite\(key,batch\)\s+await machine\.markRequestAsSent\(packet\.requestId,sdk\.RequestType\.ToDevice,"\{\}"\)\s+packet\.progress="marked"\s+await journalWrite\(key,batch\)/);
+  assert.match(browser,/batch\.stage="finalizing"\s+await journalWrite\(key,batch\)/);
+  assert.match(browser,/await journalUpdate\(\[\[markerKey,\{sessionId:marker\.session_id,[^\n]+\],\[key,undefined\]\]\)/);
+  assert.match(browser,/if\(packet\.progress==="marked"\)continue/);
+  assert.match(browser,/roomKeyRecoveryDecision\(batch,recoverInterrupted\)/);
+  assert.match(browser,/await machine\.invalidateGroupSession\(room\)/);
+});

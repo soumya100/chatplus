@@ -198,12 +198,12 @@ function SessionEncryptionDeviceSettings({sessionIdentity}:{sessionIdentity:stri
     }finally{setBusy(false)}
   }
 
-  async function exchangeTestRoomKey() {
+  async function exchangeTestRoomKey(recoverInterrupted=false) {
     if (!deviceEventsEnabled || busy || !accountId || !peer) return
     setBusy(true)
     setError("")
     setMessage("")
-    try { setMessage(await shareExperimentalRoomKey(accountId,peer)) }
+    try { setMessage(await shareExperimentalRoomKey(accountId,peer,recoverInterrupted)) }
     catch (cause) { setError(cause instanceof Error ? cause.message : "Test room-key exchange failed.") }
     finally { setBusy(false) }
   }
@@ -362,6 +362,7 @@ function SessionEncryptionDeviceSettings({sessionIdentity}:{sessionIdentity:stri
           </form>}
           <button type="button" disabled={busy || !peerDevices.length || peerDevices.some(device => device.comparison !== "matched")} onClick={() => void peerOperation("prepare")} className="min-h-[44px] rounded-xl border border-indigo-200 px-3 text-sm font-semibold text-indigo-700 disabled:opacity-50 dark:border-indigo-900 dark:text-indigo-300">Prepare peer sessions</button>
           {deviceEventsEnabled && <button type="button" disabled={busy || !peerDevices.length || peerDevices.some(device => device.comparison !== "matched")} onClick={() => void exchangeTestRoomKey()} className="min-h-[44px] rounded-xl border border-indigo-200 px-3 text-sm font-semibold text-indigo-700 disabled:opacity-50 dark:border-indigo-900 dark:text-indigo-300">Rotate and exchange test room key</button>}
+          {deviceEventsEnabled && <div className="space-y-1"><button type="button" disabled={busy || !peerDevices.length || peerDevices.some(device => device.comparison !== "matched")} onClick={() => void exchangeTestRoomKey(true)} className="min-h-[44px] rounded-xl border px-3 text-xs font-semibold disabled:opacity-50">Recover interrupted test key exchange</button><p className="text-xs text-slate-500 dark:text-zinc-400">Abandons an unfinished test key exchange and rotates a fresh session. Pending encrypted messages are preserved; already delivered keys cannot be recalled.</p></div>}
           {deviceEventsEnabled && <p className="text-xs text-slate-500 dark:text-zinc-400">Test room only. Queue acceptance is not confirmation that a recipient imported the key. Existing chat messages remain unencrypted.</p>}
           {experimentalMessagesEnabled&&peer&&<div className="space-y-2 rounded-xl border p-3 dark:border-zinc-700"><p className="text-sm font-semibold">Experimental session readiness</p><p className="text-xs text-slate-500 dark:text-zinc-400">After exchanging a test room key, challenge each compared recipient device. The recipient retrieves test events to decrypt and return a response; retrieve test events here to check it. Confirmation is local, per device and expires within 10 minutes. It does not activate chat encryption.</p><button type="button" disabled={busy} onClick={()=>void sessionReadiness()} className="min-h-[44px] rounded-xl border px-3 text-xs font-semibold disabled:opacity-50">Check session confirmations</button></div>}
           {consentEnabled && peer && <section aria-label="Experimental conversation consent" className="space-y-3 rounded-xl border border-slate-200 p-3 dark:border-zinc-700">

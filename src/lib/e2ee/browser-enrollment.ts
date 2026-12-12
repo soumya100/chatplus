@@ -7,6 +7,7 @@ import {sasSessionIdentity,sasEffectiveExpiry,matchesSasComparison,sasComparison
 import { consentRequestSchema,consentStatement,consentStatusSchema,type ConsentProof,type ConsentStatus } from "./consent-contract"
 import { experimentalMessageRequestSchema, experimentalMessageStatement, experimentalMessageIdentity, experimentalRoomInput, experimentalRoomContextSchema, megolmCiphertextSchema, testMessageContent, validateExperimentalHistory, reconstructExperimentalSend, EXPERIMENTAL_MESSAGE_RETENTION_MS, type ExperimentalMessageProof, type ExperimentalSend, type ExperimentalHistoryEvent } from "./message-contract"
 import { SESSION_CHALLENGE_TYPE,SESSION_RECEIPT_TYPE,SESSION_CHALLENGE_TTL_MS,sessionChallengeMetadata,sessionSecretSchema,sessionEvidenceSchema,sessionCommitmentInput,sameSession,validateSessionChallenge,sessionEvidenceCurrent,type SessionEvidence,type SessionSecret } from "./session-readiness"
+import { roomKeyRecoveryDecision,type RoomKeyPacketProgress,type RoomKeyBatchStage } from "./room-key-recovery"
 import { DEVICE_PROBE_TYPE, DEVICE_EVENT_RETENTION_MS, deviceProbeContent, deviceEventStatement, deviceEventIdentity, deviceEventRequestSchema, validateDeviceInbox, reconstructSendProof, olmEventContent, extractOlmEnvelope, validateRoomKeyPackets, validateTestRoomKey, type DeviceEventProof, type DeviceEnvelope, type QueuedDeviceEvent } from "./device-event-contract"
 
 type LocalDevice = { scope: string; deviceId: string; storeSecret: string }
@@ -349,18 +350,23 @@ async function journalRead<T>(key: string): Promise<T | undefined> {
     })
   } finally { db.close() }
 }
-async function journalWrite(key: string, value: unknown) {
+async function journalUpdate(entries:readonly (readonly [string,unknown])[]) {
   const db = await openDatabase()
   try {
     await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(EVENT_JOURNAL, "readwrite")
+      const tx = db.transaction(EVENT_JOURNAL, "readwrite",{durability:"strict"})
       const store = tx.objectStore(EVENT_JOURNAL)
-      if (value === undefined) store.delete(key)
-      else store.put(value, key)
+      for(const [key,value] of entries){
+        if (value === undefined) store.delete(key)
+        else store.put(value, key)
+      }
       tx.oncomplete = () => resolve()
       tx.onabort = tx.onerror = () => reject(new Error("Unable to persist device-event journal."))
     })
   } finally { db.close() }
+}
+async function journalWrite(key:string,value:unknown){
+  await journalUpdate([[key,value]])
 }
 async function pruneJournal() {
   const db = await openDatabase()
@@ -536,10 +542,12 @@ async function experimentalRoomId(accountId:string,target:string,signal?:AbortSi
   return (await experimentalRoomContext(accountId,target,signal)).roomId
 }
 type RoomKeyBatch = {
+  version: 2
+  stage: RoomKeyBatchStage
   createdAt: number
   roomId: string
   recipients: {deviceId:string; ed25519:string; curve25519:string}[]
-  packets: {requestId:string; recipients: (PendingProbe & {deviceId:string})[]}[]
+  packets: {requestId:string; progress:RoomKeyPacketProgress; recipients: (PendingProbe & {deviceId:string})[]}[]
 }
 
 function recipientSnapshot(devices: PeerDevice[]) {
@@ -549,7 +557,7 @@ function recipientSnapshot(devices: PeerDevice[]) {
 // Test namespace only, never invoked by normal message send. Every explicit
 // new exchange rotates the outbound test session. All SDK requests are checked
 // before storing or transmitting any packet, including unexpected cached devices.
-export async function shareExperimentalRoomKey(accountId: string, target: string) {
+export async function shareExperimentalRoomKey(accountId: string, target: string, recoverInterrupted=false) {
   const result = await withRegisteredBrowser(accountId, async (scope, identity, _devices, machine, version) => {
     const sdk = await import("@matrix-org/matrix-sdk-crypto-wasm")
     const directory = await queryPeer(machine, scope, identity, accountId, version, target)
@@ -566,12 +574,22 @@ export async function shareExperimentalRoomKey(accountId: string, target: string
     await pruneJournal()
     const {roomId,generation}=directory.context
     const key = JSON.stringify(["test-room-out",scope,identity.deviceId,target,roomId])
+    const markerKey=JSON.stringify(["test-session",scope,identity.deviceId,target,roomId])
     let batch = await journalRead<RoomKeyBatch>(key)
-    if (batch && (batch.roomId !== roomId || JSON.stringify(batch.recipients) !== JSON.stringify(snapshot))) throw new Error("Pending test room-key recipient set changed. No further keys sent; allow the old batch to expire.")
+    const decision=roomKeyRecoveryDecision(batch,recoverInterrupted)
+    if(decision==="no-recovery")throw new Error("No interrupted test room-key exchange exists.")
+    if(decision==="blocked")throw new Error("Room-key exchange was interrupted. Recover the exchange explicitly to rotate a fresh test session.")
+    if(decision==="restart"){
+      // Do not replay a potentially consumed native request. Clear only the
+      // experimental batch and its readiness marker; preserve pending messages.
+      await journalUpdate([[key,undefined],[markerKey,undefined]])
+      batch=undefined
+    }
+    if (batch && (batch.roomId !== roomId || JSON.stringify(batch.recipients) !== JSON.stringify(snapshot))) throw new Error("Pending test room-key recipient set changed. Recover the exchange to rotate for the current devices.")
     if (!batch) {
       if (await machine.getMissingSessions([new sdk.UserId(directory.user)])) throw new Error("Prepare peer sessions before exchanging a test room key.")
       const room = new sdk.RoomId(roomId)
-      await journalWrite(JSON.stringify(["test-session",scope,identity.deviceId,target,roomId]),undefined)
+      await journalWrite(markerKey,undefined)
       await machine.invalidateGroupSession(room)
       const settings = new sdk.EncryptionSettings()
       settings.historyVisibility = sdk.HistoryVisibility.Joined
@@ -581,11 +599,13 @@ export async function shareExperimentalRoomKey(accountId: string, target: string
       if (requests.some(request => request.type !== sdk.RequestType.ToDevice)) throw new Error("Unexpected SDK request type.")
       const packets = validateRoomKeyPackets(requests,directory.user,identity.curve25519,snapshot)
       const createdAt = Date.now()
-      batch = {createdAt,roomId,recipients:snapshot,packets:packets.map(packet=>({requestId:packet.requestId,
+      batch = {version:2,stage:"sending",createdAt,roomId,recipients:snapshot,packets:packets.map(packet=>({requestId:packet.requestId,progress:"queued",
         recipients:packet.recipients.map(recipient=>({...recipient,createdAt,eventId:hex(crypto.getRandomValues(new Uint8Array(16)))}))}))}
       await journalWrite(key,batch)
     }
     for (const packet of batch.packets) {
+      if(packet.progress==="marked")continue
+      if(packet.progress!=="queued")throw new Error("Ambiguous native room-key delivery. Recover the exchange explicitly.")
       for (const recipient of packet.recipients) {
         const expected = snapshot.find(item=>item.deviceId===recipient.deviceId)
         if (!expected || recipient.envelope.senderKey!==identity.curve25519 || recipient.envelope.recipientKey!==expected.curve25519) throw new Error("Stored room-key recipient identity changed.")
@@ -595,13 +615,25 @@ export async function shareExperimentalRoomKey(accountId: string, target: string
       }
       // The server accepted every intended packet. This is not recipient
       // decryption confirmation. Mark only this complete SDK request sent.
+      // A crash after this intent, including after the native call, cannot
+      // safely be distinguished from a crash before it. Never repeat the call.
+      packet.progress="marking"
+      await journalWrite(key,batch)
       await machine.markRequestAsSent(packet.requestId,sdk.RequestType.ToDevice,"{}")
+      packet.progress="marked"
+      await journalWrite(key,batch)
     }
+    if(await experimentalRoomId(accountId,target)!==roomId)throw new Error("Friendship changed during room-key delivery.")
+    // A crash during marker creation also requires explicit session rotation.
+    batch.stage="finalizing"
+    await journalWrite(key,batch)
     // Consume one local, never-transmitted event to capture the exact session
     // identity. The sender must refuse implicit SDK rotation or roster changes.
     const marker = megolmCiphertextSchema.parse(JSON.parse(await machine.encryptRoomEvent(new sdk.RoomId(roomId),"m.room.message",JSON.stringify({msgtype:"m.text",body:"local session marker"}))))
-    await journalWrite(JSON.stringify(["test-session",scope,identity.deviceId,target,roomId]),{sessionId:marker.session_id,recipients:snapshot,expiresAt:Date.now()+3600000})
-    await journalWrite(key,undefined)
+    if(marker.device_id!==identity.deviceId||marker.sender_key!==identity.curve25519)throw new Error("Unexpected native room-key marker identity.")
+    if(await experimentalRoomId(accountId,target)!==roomId)throw new Error("Friendship changed during room-key finalization.")
+    // Publish the marker and retire the batch in one local transaction.
+    await journalUpdate([[markerKey,{sessionId:marker.session_id,recipients:snapshot,expiresAt:Date.now()+3600000}],[key,undefined]])
     return "Rotated experimental room key queued for " + snapshot.length + " compared device(s). Recipient import is not confirmed; chat encryption remains inactive."
   })
   if (result === null) throw new Error("Register this browser first.")
