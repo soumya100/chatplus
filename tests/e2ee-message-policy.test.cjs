@@ -117,6 +117,12 @@ test("experimental message route publishes only after new durable send and never
     const {eventId:ignored,createdAt,recipients,content,...proof}=request;
     assert.equal((await post({...proof,action:"history",after:0})).status,200);
     assert.equal(triggers.length,2);
+    const multi={...request,ownRecipients:[{deviceId:"alice-sibling",ed25519:key,curve25519:key}]};
+    assert.equal((await post(multi)).status,202);
+    assert.deepEqual(triggers.slice(2),[["private-e2ee-wakeup__bob","experimental_ciphertext_pending",{version:1}],["private-e2ee-wakeup__alice","experimental_ciphertext_pending",{version:1}]]);
+    duplicate=true;
+    assert.equal((await post(multi)).status,202);
+    assert.equal(triggers.length,4);
   }finally{for(const [k,v] of Object.entries(old)){if(v===undefined)delete process.env[k];else process.env[k]=v;}}
 });
 

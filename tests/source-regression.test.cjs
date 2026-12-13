@@ -1134,7 +1134,8 @@ test("experimental ciphertext delivery uses only an account-scoped wakeup and bo
   const ui=read("src/components/Chat/ExperimentalConversation.tsx");
   const auth=read("src/app/api/pusher/auth/route.ts");
   assert.match(route,/if\(!receipt\.duplicate\)/);
-  assert.match(route,/pusherServer\.trigger\(e2eeWakeupChannel\(body\.peerAccountId\),E2EE_WAKEUP_EVENT,\{version:1\}\)/);
+  assert.match(route,/const channels=\[e2eeWakeupChannel\(body\.peerAccountId\),\.\.\.\(body\.ownRecipients\?\.length\?\[e2eeWakeupChannel\(session\.user\.id\)\]:\[\]\)\]/);
+  assert.match(route,/Promise\.allSettled\(channels\.map\(channel=>pusherServer\.trigger\(channel,E2EE_WAKEUP_EVENT,\{version:1\}\)\)\)/);
   assert.match(auth,/isOwnE2eeWakeupChannel\(channelName, session\.user\.id\)/);
   assert.match(ui,/e2eeWakeupSchema\.safeParse\(raw\)\.success/);
   assert.match(ui,/window\.setInterval\(schedule,30000\)/);
