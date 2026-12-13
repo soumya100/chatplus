@@ -66,3 +66,27 @@ test("server verifies full recipient-signed session batch and sender-signed offe
   assert.equal(p.verifyReadinessConfirmations(origin,"alice",signed,own,[{...peer,revokedAt:now}],now),false);
   assert.equal(p.verifyReadinessConfirmations(origin,"alice",signed,own,[peer],proof.expiresAt),false);
 });
+
+
+test("readiness requires sibling attestations for the exact same outbound session and scope",()=>{
+  const keys=()=>generateKeyPairSync("ed25519"),a=keys(),b=keys(),s=keys();
+  const pub=k=>Buffer.from(k.publicKey.export({format:"jwk"}).x,"base64url").toString("base64").replace(/=+$/,"");
+  const key=n=>Buffer.alloc(32,n).toString("base64").replace(/=+$/,"");
+  const sender={deviceId:"alice-device",ed25519:pub(a),curve25519:key(1)},recipient={deviceId:"bob-device",ed25519:pub(b),curve25519:key(2)},sibling={deviceId:"alice-sibling",ed25519:pub(s),curve25519:key(3)};
+  const own={...sender,revokedAt:null},peer={...recipient,revokedAt:null},ownSibling={...sibling,revokedAt:null};
+  const origin="https://fixture.example",now=Date.now(),generation="a".repeat(64);
+  const make=(receiver,k,account,challengeId,sessionId=key(4))=>{
+    const proof={readinessEpoch:"e".repeat(32),challengeId,roomId:mp.experimentalRoomFor(origin,"alice","bob",generation),sessionId,senderDeviceId:sender.deviceId,recipientDeviceId:receiver.deviceId,expiresAt:now+300000,generation,sender,recipient:receiver,commitment:"c".repeat(64),recipientAuthVersion:3,signedAt:now};
+    return {...proof,signature:sign(null,Buffer.from(sr.sessionConfirmationStatement(origin,"alice",account,proof)),k.privateKey).toString("base64").replace(/=+$/,"")};
+  };
+  const peerProof=make(recipient,b,"bob","b".repeat(32)),siblingProof=make(sibling,s,"alice","c".repeat(32));
+  const req={action:"attest",deviceId:sender.deviceId,peerAccountId:"bob",generation,timestamp:now,nonce:"d".repeat(64),offerId:"e".repeat(32),confirmations:[peerProof],siblingConfirmations:[siblingProof]};
+  const signed=c.consentRequestSchema.parse({...req,signature:sign(null,Buffer.from(c.consentStatement(origin,"alice",2,req)),a.privateKey).toString("base64").replace(/=+$/,"")});
+  const check=request=>p.verifyReadinessConfirmations(origin,"alice",request,own,[peer],now,[own,ownSibling]);
+  assert.equal(check(signed),true);
+  assert.equal(check({...signed,siblingConfirmations:undefined}),false);
+  assert.equal(check({...signed,siblingConfirmations:[make(sibling,s,"alice","c".repeat(32),key(5))]}),false);
+  assert.equal(check({...signed,siblingConfirmations:[make(sibling,s,"bob","c".repeat(32))]}),false);
+  assert.equal(check({...signed,siblingConfirmations:[make(sibling,s,"alice","b".repeat(32))]}),false);
+  assert.equal(p.verifyConsent(origin,"alice",2,{...signed,siblingConfirmations:[]},own,now),false);
+});

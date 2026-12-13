@@ -218,12 +218,12 @@ function SessionEncryptionDeviceSettings({sessionIdentity}:{sessionIdentity:stri
     finally { setBusy(false) }
   }
 
-  async function sessionReadiness(deviceId?:string){
+  async function sessionReadiness(deviceId?:string,sibling=false){
     if(!deviceEventsEnabled||busy||!accountId||!peer)return
     setBusy(true)
     setError("")
     setMessage("")
-    try{setMessage(await (deviceId?challengeExperimentalSession(accountId,peer,deviceId):inspectExperimentalSessionReadiness(accountId,peer)))}
+    try{setMessage(await (deviceId?challengeExperimentalSession(accountId,peer,deviceId,sibling):inspectExperimentalSessionReadiness(accountId,peer)))}
     catch(cause){setError(cause instanceof Error?cause.message:"Experimental session readiness check failed.")}
     finally{setBusy(false)}
   }
@@ -402,7 +402,7 @@ function SessionEncryptionDeviceSettings({sessionIdentity}:{sessionIdentity:stri
               <label className="flex items-start gap-2 text-sm"><input type="checkbox" checked={consentConfirmed} disabled={busy} onChange={event=>setConsentConfirmed(event.target.checked)}/>I agree to prepare encrypted messaging with the compared devices. I understand this does not activate encryption.</label>
               <button type="button" disabled={busy||!consentConfirmed||!peerDevices.length||peerDevices.some(d=>d.comparison!=="matched")} onClick={()=>void consentAction(consent.state==="none"?"propose":"accept")} className="min-h-[44px] rounded-xl bg-indigo-600 px-3 text-sm font-semibold text-white disabled:opacity-50">{consent.state==="none"?"Propose encryption":"Accept proposal"}</button>
             </>}
-            {consent?.state==="agreed"&&!consent.plaintextBlocked&&<div className="space-y-1"><button type="button" disabled={busy} onClick={()=>void consentAction("attest")} className="min-h-[44px] rounded-xl border px-3 text-sm font-medium disabled:opacity-50">Submit signed session readiness</button><p className="text-xs text-slate-500">After mutual consent, finish all test key exchanges on both accounts first. Then challenge every peer device and submit from each registered device. Any rotation or recovery resets readiness for both accounts. This is preparation only.</p></div>}
+            {consent?.state==="agreed"&&!consent.plaintextBlocked&&<div className="space-y-1"><button type="button" disabled={busy} onClick={()=>void consentAction("attest")} className="min-h-[44px] rounded-xl border px-3 text-sm font-medium disabled:opacity-50">Submit signed session readiness</button><p className="text-xs text-slate-500">After mutual consent, finish all test key exchanges on both accounts first. Then challenge every peer and sibling device and submit from each registered device. Any rotation or recovery resets readiness for both accounts. This is preparation only.</p></div>}
             {consent && consent.state!=="none" && <button type="button" disabled={busy} onClick={()=>void consentAction("cancel")} className="min-h-[44px] rounded-xl border px-3 text-sm font-medium disabled:opacity-50">Withdraw consent</button>}
           </section>}
           {experimentalMessagesEnabled && peer && <section aria-label="Experimental encrypted test conversation" className="space-y-3 rounded-xl border border-indigo-200 bg-indigo-50/40 p-3 dark:border-indigo-900 dark:bg-indigo-950/20">
@@ -446,7 +446,7 @@ function SessionEncryptionDeviceSettings({sessionIdentity}:{sessionIdentity:stri
             {deviceEventsEnabled&&localIdentity&&localIdentity.deviceId!==device.deviceId&&comparisons[device.deviceId]==="matched"&&<div className="basis-full flex flex-wrap gap-2">
               <button type="button" disabled={busy} onClick={()=>void deviceDiagnostic(device.deviceId,"send",true)} className="min-h-[44px] rounded-xl border px-3 text-xs font-semibold disabled:opacity-50">Send own-device diagnostic</button>
               <button type="button" disabled={busy} onClick={()=>void deviceDiagnostic(device.deviceId,"receive",true)} className="min-h-[44px] rounded-xl border px-3 text-xs font-semibold disabled:opacity-50">Retrieve own-device diagnostics</button>
-              {peer&&experimentalMessagesEnabled&&<><button type="button" disabled={busy} onClick={()=>void deviceDiagnostic(device.deviceId,"receive",true,true)} className="min-h-[44px] rounded-xl border px-3 text-xs font-semibold disabled:opacity-50">Retrieve selected conversation keys</button><button type="button" disabled={busy} onClick={()=>void deviceDiagnostic(device.deviceId,"recover",true,true)} className="min-h-[44px] rounded-xl border px-3 text-xs font-semibold disabled:opacity-50">Discard interrupted conversation key</button></>}
+              {peer&&experimentalMessagesEnabled&&<><button type="button" disabled={busy} onClick={()=>void deviceDiagnostic(device.deviceId,"receive",true,true)} className="min-h-[44px] rounded-xl border px-3 text-xs font-semibold disabled:opacity-50">Retrieve conversation keys and confirmations</button><button type="button" disabled={busy} onClick={()=>void sessionReadiness(device.deviceId,true)} className="min-h-[44px] rounded-xl border px-3 text-xs font-semibold disabled:opacity-50">Challenge sibling test session</button><button type="button" disabled={busy} onClick={()=>void deviceDiagnostic(device.deviceId,"recover",true,true)} className="min-h-[44px] rounded-xl border px-3 text-xs font-semibold disabled:opacity-50">Discard interrupted conversation key</button></>}
               <button type="button" disabled={busy} onClick={()=>void deviceDiagnostic(device.deviceId,"recover",true)} className="min-h-[44px] rounded-xl border px-3 text-xs font-semibold disabled:opacity-50">Discard interrupted diagnostic</button>
             </div>}
             <button type="button" aria-label={"Revoke encryption device " + device.name} disabled={busy || !!pending || !!comparing || !!forgetting} onClick={() => setPending(device)} className="min-h-[44px] rounded-xl border border-rose-200 px-3 text-xs font-semibold text-rose-700 disabled:opacity-50 dark:border-rose-900 dark:text-rose-300">Revoke</button>

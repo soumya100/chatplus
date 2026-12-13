@@ -1582,3 +1582,40 @@ test("scoped sibling room-key transport enforces conversation friendship and iso
   await redis(["SREM","friends:bob","alice"]);
   assert.equal((await call("ack","removed",b,a))[0],0);
 });
+
+
+test("consent readiness requires every sibling to attest to the same session with current auth version",{skip:!enabled},async()=>{
+  await redis(["FLUSHDB"]);
+  const script=lua("src/lib/e2ee/consent-store.ts","consentAtomic");
+  const a={deviceId:"alice-device",ed25519:"sign-a",curve25519:"curve-a",revokedAt:null},s={deviceId:"alice-sibling",ed25519:"sign-s",curve25519:"curve-s",revokedAt:null},b={deviceId:"bob-device",ed25519:"sign-b",curve25519:"curve-b",revokedAt:null};
+  const pub=({deviceId,ed25519,curve25519})=>({deviceId,ed25519,curve25519});
+  for(const [account,version,devices] of [["alice",2,[a,s]],["bob",3,[b]]]){
+    await redis(["SET","user:"+account,JSON.stringify({id:account,auth:{sessionVersion:version}})]);
+    for(const d of devices)await redis(["HSET","registry:"+account,d.deviceId,JSON.stringify(d)]);
+  }
+  await redis(["SADD","friends:alice","bob"]);await redis(["SADD","friends:bob","alice"]);
+  const now=Date.now(),epoch="a".repeat(32),offer="offer";
+  async function call(action,nonce,actor="alice",device=a,batch=[],siblings=[]){
+    const peer=actor==="alice"?"bob":"alice",own=actor==="alice"?[a,s]:[b],others=actor==="alice"?[b]:[a,s];
+    const keys=["user:"+actor,"user:"+peer,"registry:"+actor,"registry:"+peer,"friends:"+actor,"friends:"+peer,"nonce:"+nonce,"consent","policy","generation","legacy:a","legacy:b","outbox:a","outbox:b","upload"];
+    const args=[actor,peer,actor==="alice"?"2":"3",device.deviceId,device.ed25519,device.curve25519,action,String(now),offer,JSON.stringify(own.map(pub)),JSON.stringify(others.map(pub)),"86400000","[]","",JSON.stringify(batch),"test-room",epoch,JSON.stringify(siblings)];
+    const [status,body]=(await evalLua(script,keys,args)).split("\n");return [Number(status),JSON.parse(body)];
+  }
+  assert.equal((await call("propose","propose"))[0],1);
+  assert.equal((await call("accept","accept","bob",b))[0],1);
+  const agreed=JSON.parse(await redis(["GET","consent"]));
+  const proof=(sender,recipient,recipientAuthVersion,sessionId="session-"+sender.deviceId)=>({readinessEpoch:epoch,generation:"",roomId:"test-room",sessionId,senderDeviceId:sender.deviceId,recipientDeviceId:recipient.deviceId,sender:pub(sender),recipient:pub(recipient),recipientAuthVersion,signedAt:agreed.acceptedAt,expiresAt:agreed.acceptedAt+300000});
+  const ab=proof(a,b,3),as=proof(a,s,2),sb=proof(s,b,3),sa=proof(s,a,2);
+  assert.equal((await call("attest","missing","alice",a,[ab]))[0],-3);
+  assert.equal((await call("attest","wrong-session","alice",a,[ab],[{...as,sessionId:"wrong"}]))[0],-3);
+  assert.equal((await call("attest","wrong-version","alice",a,[ab],[{...as,recipientAuthVersion:3}]))[0],-3);
+  assert.equal((await call("attest","alice-a","alice",a,[ab],[as]))[1].readiness.signedSessionReadiness,false);
+  assert.equal((await call("attest","alice-s","alice",s,[sb],[sa]))[1].readiness.signedSessionReadiness,false);
+  const complete=(await call("attest","bob","bob",b,[proof(b,a,2),proof(b,s,2)]))[1];
+  assert.equal(complete.readiness.signedSessionReadiness,true);
+  assert.equal(complete.activationAllowed,false);
+  const stored=JSON.parse(await redis(["GET","consent"]));
+  delete stored.siblingAttestations;
+  await redis(["SET","consent",JSON.stringify(stored),"KEEPTTL"]);
+  assert.equal((await call("status","old-format"))[1].readiness.signedSessionReadiness,false);
+});

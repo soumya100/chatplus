@@ -566,7 +566,7 @@ export async function receiveDeviceProbes(accountId: string, target: string, tar
         // Sibling diagnostics are not yet a conversation-scoped room-key
         // import path. Never acknowledge arbitrary sibling event types.
         if(sibling&&!conversationAccountId&&decrypted.type!==DEVICE_PROBE_TYPE)throw new Error("Unsupported sibling event; no acknowledgement sent.")
-        if(conversationAccountId&&decrypted.type!=="m.room_key")throw new Error("Unsupported scoped sibling event; no acknowledgement sent.")
+        if(conversationAccountId&&decrypted.type!=="m.room_key"&&decrypted.type!==SESSION_CHALLENGE_TYPE&&decrypted.type!==SESSION_RECEIPT_TYPE)throw new Error("Unsupported scoped sibling event; no acknowledgement sent.")
         let response:PendingProbe|undefined
         if (decrypted.type === DEVICE_PROBE_TYPE) {
           const content = deviceProbeContent.safeParse(decrypted.content)
@@ -603,10 +603,10 @@ export async function receiveDeviceProbes(accountId: string, target: string, tar
         } else if(decrypted.type===SESSION_RECEIPT_TYPE){
           const {confirmation,...value}=signedSessionReceiptSchema.parse(decrypted.content)
           if(value.roomId!==expectedRoom||value.senderDeviceId!==identity.deviceId||value.recipientDeviceId!==peer.deviceId)throw new Error("Unexpected session receipt identity.")
-          const marker=await journalRead<TestSessionMarker>(JSON.stringify(["test-session",scope,identity.deviceId,target,expectedRoom]))
-          const receiptKey=sessionReadinessKey(scope,identity.deviceId,target,targetId,expectedRoom)
+          const marker=await journalRead<TestSessionMarker>(JSON.stringify(["test-session",scope,identity.deviceId,conversationAccountId||target,expectedRoom]))
+          const receiptKey=sessionReadinessKey(scope,identity.deviceId,conversationAccountId||target,targetId,expectedRoom,Boolean(conversationAccountId))
           const evidence=await journalRead<PendingSessionEvidence>(receiptKey)
-          const expected=marker?.recipients.find(d=>d.deviceId===peer.deviceId)
+          const expected=(conversationAccountId?marker?.ownRecipients:marker?.recipients)?.find(d=>d.deviceId===peer.deviceId)
           // Obsolete receipts may be acknowledged, but never become evidence
           // for a rotated session, different device or expired challenge.
           if(marker&&marker.expiresAt>Date.now()&&expected&&evidence&&sessionEvidenceCurrent(evidence,{roomId:expectedRoom,sessionId:marker.sessionId,senderDeviceId:identity.deviceId,recipient:expected})&&sameSession(evidence,value)){
@@ -626,7 +626,8 @@ export async function receiveDeviceProbes(accountId: string, target: string, tar
       if(receipt.response){
         const response=receipt.response
         if(response.envelope.senderKey!==identity.curve25519||response.envelope.recipientKey!==peer.curve25519)throw new Error("Stored receipt device identity changed.")
-        const queued=await eventRequest(machine,scope,accountId,version,identity,target,targetId,generation,"send",response)
+        const queued=await eventRequest(machine,scope,accountId,version,identity,target,targetId,generation,"send",response,conversationAccountId)
+        if(queued.state==="discarded")throw new Error("Encrypted response discarded by recipient. Recover and rotate the test session.")
         if(queued.state!=="pending"&&queued.state!=="acknowledged")throw new Error("Invalid encrypted receipt queue response.")
       }
       const ack = await eventRequest(machine, scope, accountId, version, identity, target, targetId, generation, "ack", {eventId:event.eventId},conversationAccountId)
@@ -965,7 +966,16 @@ export async function experimentalConsent(accountId:string,target:string,action:
         if(!evidence?.confirmation||!await verifiedSessionConfirmation(accountId,target,evidence,{roomId:context.roomId,sessionId:marker.sessionId,senderDeviceId:identity.deviceId,sender:identity,recipient,generation:context.generation,readinessEpoch:current.readinessEpoch}))throw new Error("Every peer device must confirm this test session for the current readiness epoch.")
         confirmations.push(evidence.confirmation)
       }
+      const siblings=await comparedSiblingSnapshot(scope,identity,devices)
+      if(JSON.stringify(marker.ownRecipients||[])!==JSON.stringify(siblings))throw new Error("Rotate and exchange the test key for the current sibling devices.")
+      const siblingConfirmations:SessionConfirmation[]=[]
+      for(const recipient of siblings){
+        const evidence=await journalRead<PendingSessionEvidence>(sessionReadinessKey(scope,identity.deviceId,target,recipient.deviceId,context.roomId,true))
+        if(!evidence?.confirmation||!await verifiedSessionConfirmation(accountId,accountId,evidence,{roomId:context.roomId,sessionId:marker.sessionId,senderDeviceId:identity.deviceId,sender:identity,recipient,generation:context.generation,readinessEpoch:current.readinessEpoch}))throw new Error("Every sibling device must confirm the same test session for the current readiness epoch.")
+        siblingConfirmations.push(evidence.confirmation)
+      }
       proof.confirmations=confirmations
+      proof.siblingConfirmations=siblingConfirmations
       proof.offerId=offerId
     }
     if(action==="propose")proof.offerId=hex(crypto.getRandomValues(new Uint8Array(16)))
@@ -987,7 +997,13 @@ export async function experimentalConsent(accountId:string,target:string,action:
 
 
 type PendingSessionEvidence=SessionEvidence & {packet:PendingProbe}
-const sessionReadinessKey=(scope:string,deviceId:string,target:string,targetId:string,roomId:string)=>JSON.stringify(["test-session-evidence",scope,deviceId,target,targetId,roomId])
+const sessionReadinessKey=(scope:string,deviceId:string,target:string,targetId:string,roomId:string,sibling=false)=>JSON.stringify(["test-session-evidence",scope,deviceId,target,targetId,roomId,...(sibling?["sibling"]:[])])
+async function comparedSiblingSnapshot(scope:string,identity:EnrollmentPublicIdentity,devices:RemoteDevice[]){
+  const pins=await readPins(scope,identity.deviceId)
+  const siblings:PeerDevice[]=devices.filter(d=>d.revokedAt===null&&d.deviceId!==identity.deviceId).map(d=>({...d,comparison:comparisonStatus(d,pins.find(p=>p.deviceId===d.deviceId))}))
+  if(siblings.some(d=>d.comparison!=="matched"))throw new Error("Compare all active sibling devices first.")
+  return recipientSnapshot(siblings)
+}
 async function sha256Text(value:string){
   return hex(new Uint8Array(await crypto.subtle.digest("SHA-256",new TextEncoder().encode(value))))
 }
@@ -1003,26 +1019,28 @@ async function verifiedSessionConfirmation(accountId:string,target:string,eviden
 // The random challenge is encrypted inside Megolm, then that ciphertext is
 // carried inside authenticated Olm. Only a hash commitment and encrypted
 // packet are journalled by the sender; the receipt travels inside Olm.
-export async function challengeExperimentalSession(accountId:string,target:string,targetId:string){
+export async function challengeExperimentalSession(accountId:string,target:string,targetId:string,sibling=false){
   const result=await withRegisteredBrowser(accountId,async(scope,identity,_devices,machine,version)=>{
     const sdk=await import("@matrix-org/matrix-sdk-crypto-wasm")
     const directory=await queryPeer(machine,scope,identity,accountId,version,target)
     if(!directory.devices.length||directory.devices.some(d=>d.comparison!=="matched"))throw new Error("Compare all current peer devices.")
     const snapshot=recipientSnapshot(directory.devices)
-    const recipient=snapshot.find(d=>d.deviceId===targetId)
+    const siblings=await comparedSiblingSnapshot(scope,identity,_devices)
+    const recipient=(sibling?siblings:snapshot).find(d=>d.deviceId===targetId)
+    const recipientAccount=sibling?accountId:target
     const {roomId,generation}=directory.context
     const marker=await journalRead<TestSessionMarker>(JSON.stringify(["test-session",scope,identity.deviceId,target,roomId]))
-    if(!recipient||!marker||marker.expiresAt<=Date.now()||JSON.stringify(marker.recipients)!==JSON.stringify(snapshot))throw new Error("Rotate and exchange the test room key for current devices first.")
-    const device=await machine.getDevice(new sdk.UserId(directory.user),new sdk.DeviceId(targetId))
+    if(!recipient||!marker||marker.expiresAt<=Date.now()||JSON.stringify(marker.recipients)!==JSON.stringify(snapshot)||JSON.stringify(marker.ownRecipients||[])!==JSON.stringify(siblings))throw new Error("Rotate and exchange the test room key for all current devices first.")
+    const device=sibling?(await matchedDiagnosticDevice(machine,scope,identity,_devices,accountId,version,accountId,targetId)).device:await machine.getDevice(new sdk.UserId(directory.user),new sdk.DeviceId(targetId))
     if(!device||device.ed25519Key?.toBase64()!==recipient.ed25519||device.curve25519Key?.toBase64()!==recipient.curve25519)throw new Error("Compared recipient device unavailable.")
     await pruneJournal()
-    const key=sessionReadinessKey(scope,identity.deviceId,target,targetId,roomId)
+    const key=sessionReadinessKey(scope,identity.deviceId,target,targetId,roomId,sibling)
     const current=await readinessMaintenance(machine,scope,accountId,version,identity,target,generation,"readiness-context")
     const readinessEpoch=current.state==="agreed"?current.readinessEpoch:""
     let evidence=await journalRead<PendingSessionEvidence>(key)
     if(evidence&&!sessionEvidenceCurrent(evidence,{roomId,sessionId:marker.sessionId,senderDeviceId:identity.deviceId,recipient,readinessEpoch}))evidence=undefined
     const binding={roomId,sessionId:marker.sessionId,senderDeviceId:identity.deviceId,sender:identity,recipient,generation,readinessEpoch}
-    if(await verifiedSessionConfirmation(accountId,target,evidence,binding))return "This recipient has confirmed the current experimental session."
+    if(await verifiedSessionConfirmation(accountId,recipientAccount,evidence,binding))return "This recipient has confirmed the current experimental session."
     if(evidence?.confirmedAt||evidence?.confirmation)evidence=undefined
     if(!evidence){
       const metadata=sessionChallengeMetadata.parse({readinessEpoch,challengeId:hex(crypto.getRandomValues(new Uint8Array(16))),roomId,sessionId:marker.sessionId,senderDeviceId:identity.deviceId,recipientDeviceId:targetId,expiresAt:Math.min(marker.expiresAt,Date.now()+SESSION_CHALLENGE_TTL_MS)})
@@ -1034,12 +1052,12 @@ export async function challengeExperimentalSession(accountId:string,target:strin
         throw new Error("SDK rotated the session. Exchange the new test key first.")
       }
       const sealed=await device.encryptToDeviceEvent(SESSION_CHALLENGE_TYPE,{...metadata,ciphertext})
-      const commitment=await sha256Text(sessionCommitmentInput(location.origin,accountId,target,value))
+      const commitment=await sha256Text(sessionCommitmentInput(location.origin,accountId,recipientAccount,value))
       evidence={...sessionEvidenceSchema.parse({...metadata,recipient,commitment}),packet:{eventId:hex(crypto.getRandomValues(new Uint8Array(16))),createdAt:Date.now(),envelope:extractOlmEnvelope(JSON.parse(sealed),identity.curve25519,recipient.curve25519)}}
       await journalWrite(key,evidence)
     }
     if(evidence.packet.envelope.senderKey!==identity.curve25519||evidence.packet.envelope.recipientKey!==recipient.curve25519)throw new Error("Stored challenge identity changed.")
-    const reply=await eventRequest(machine,scope,accountId,version,identity,target,targetId,generation,"send",evidence.packet)
+    const reply=await eventRequest(machine,scope,accountId,version,identity,recipientAccount,targetId,generation,"send",evidence.packet,sibling?target:undefined)
     if(reply.state==="discarded"){
       await journalWrite(key,undefined)
       throw new Error("Peer discarded the interrupted challenge. Start a fresh challenge.")
@@ -1057,7 +1075,8 @@ export async function inspectExperimentalSessionReadiness(accountId:string,targe
     const snapshot=recipientSnapshot(directory.devices)
     const roomId=directory.context.roomId
     const marker=await journalRead<TestSessionMarker>(JSON.stringify(["test-session",scope,identity.deviceId,target,roomId]))
-    if(!marker||marker.expiresAt<=Date.now()||!snapshot.length||directory.devices.some(d=>d.comparison!=="matched")||JSON.stringify(marker.recipients)!==JSON.stringify(snapshot))return "No current compared experimental session. Exchange a new test room key."
+    const siblings=await comparedSiblingSnapshot(scope,identity,_devices)
+    if(!marker||marker.expiresAt<=Date.now()||!snapshot.length||directory.devices.some(d=>d.comparison!=="matched")||JSON.stringify(marker.recipients)!==JSON.stringify(snapshot)||JSON.stringify(marker.ownRecipients||[])!==JSON.stringify(siblings))return "No current compared experimental session. Exchange a new test room key."
     const current=await readinessMaintenance(machine,scope,accountId,version,identity,target,directory.context.generation,"readiness-context")
     const readinessEpoch=current.state==="agreed"?current.readinessEpoch:""
     let confirmed=0
@@ -1066,7 +1085,13 @@ export async function inspectExperimentalSessionReadiness(accountId:string,targe
       if(await verifiedSessionConfirmation(accountId,target,evidence,{roomId,sessionId:marker.sessionId,senderDeviceId:identity.deviceId,sender:identity,recipient,generation:directory.context.generation,readinessEpoch}))confirmed++
     }
     if(await experimentalRoomId(accountId,target)!==roomId)throw new Error("Friendship changed during readiness inspection.")
-    return confirmed+" of "+snapshot.length+" recipient device(s) confirmed this experimental session. Real chat activation remains unavailable."
+    let siblingConfirmed=0
+    for(const recipient of siblings){
+      const evidence=await journalRead<PendingSessionEvidence>(sessionReadinessKey(scope,identity.deviceId,target,recipient.deviceId,roomId,true))
+      if(await verifiedSessionConfirmation(accountId,accountId,evidence,{roomId,sessionId:marker.sessionId,senderDeviceId:identity.deviceId,sender:identity,recipient,generation:directory.context.generation,readinessEpoch}))siblingConfirmed++
+    }
+    if(await experimentalRoomId(accountId,target)!==roomId)throw new Error("Friendship changed during sibling readiness inspection.")
+    return confirmed+" of "+snapshot.length+" peer and "+siblingConfirmed+" of "+siblings.length+" sibling device(s) confirmed this experimental session. Real chat activation remains unavailable."
   })
   if(result===null)throw new Error("Register this browser first.")
   return result

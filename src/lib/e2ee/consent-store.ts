@@ -90,6 +90,7 @@ end
 local function resetReadiness()
   current.readinessEpoch=ARGV[17]
   current.attestations=nil
+  current.siblingAttestations=nil
   redis.call("SET",KEYS[8],cjson.encode(current),"PX",math.max(1,tonumber(current.expiresAt)-now))
 end
 if current and current.state=="agreed" and (type(current.readinessEpoch)~="string" or #current.readinessEpoch~=32) then resetReadiness() end
@@ -137,10 +138,11 @@ local function uploadWindowClear()
 end
 -- Check evidence again at read time; the application verifies signatures
 -- before EVAL, and this transaction binds them to the current consent/roster.
-local function batchCurrent(batch,sender,receivers,receiverVersion)
-  if type(batch)~="table" or #batch~=#receivers or #batch<1 then return false end
+local function batchCurrent(batch,sender,receivers,receiverVersion,expectedSession)
+  if type(batch)~="table" or #batch~=#receivers then return false end
+  if #batch==0 then return #receivers==0 and expectedSession~=nil end
   local seen={}
-  local session=batch[1].sessionId
+  local session=expectedSession or batch[1].sessionId
   for _,c in ipairs(batch) do
     if c.readinessEpoch~=current.readinessEpoch or c.generation~=generation or c.roomId~=ARGV[16] or c.sessionId~=session or c.senderDeviceId~=sender.deviceId or
        c.sender.deviceId~=sender.deviceId or c.sender.ed25519~=sender.ed25519 or c.sender.curve25519~=sender.curve25519 or
@@ -155,17 +157,25 @@ local function batchCurrent(batch,sender,receivers,receiverVersion)
   end
   return true
 end
+local function siblingsOf(roster,sender)
+  local siblings={}
+  for _,d in ipairs(roster) do if d.deviceId~=sender.deviceId then table.insert(siblings,d) end end
+  return siblings
+end
 local function allAttested()
   if not current or current.state~="agreed" or type(current.attestations)~="table" then return false end
-  local function side(account,senders,receivers,receiverVersion)
+  local function side(account,senders,receivers,receiverVersion,senderVersion)
     local rows=current.attestations[account]
+    local siblingRows=(current.siblingAttestations or {})[account] or {}
     if type(rows)~="table" then return false end
     for _,d in ipairs(senders) do
-      if not batchCurrent(rows[d.deviceId],d,receivers,receiverVersion) then return false end
+      local batch=rows[d.deviceId]
+      if not batchCurrent(batch,d,receivers,receiverVersion) then return false end
+      if not batchCurrent(siblingRows[d.deviceId] or {},d,siblingsOf(senders,d),senderVersion,batch[1].sessionId) then return false end
     end
     return true
   end
-  return side(current.proposedBy,current.proposerRoster,current.peerRoster,current.peerVersion) and side(current.proposedTo,current.peerRoster,current.proposerRoster,current.proposerVersion)
+  return side(current.proposedBy,current.proposerRoster,current.peerRoster,current.peerVersion,current.proposerVersion) and side(current.proposedTo,current.peerRoster,current.proposerRoster,current.proposerVersion,current.peerVersion)
 end
 local function view()
   local result={state="none",generation=generation,activationAllowed=false,encryptionActive=false,plaintextBlocked=redis.call("EXISTS",KEYS[9])==1,
@@ -203,9 +213,14 @@ if action=="attest" then
   for _,d in ipairs(own) do if d.deviceId==ARGV[4] then sender=d end end
   local batch=cjson.decode(ARGV[15])
   if not sender or not batchCurrent(batch,sender,others,peerVersion) then return {-3,"{}"} end
+  local siblingBatch=cjson.decode(ARGV[18] or "[]")
+  if not batchCurrent(siblingBatch,sender,siblingsOf(own,sender),version,batch[1].sessionId) then return {-3,"{}"} end
   current.attestations=current.attestations or {}
   current.attestations[actor]=current.attestations[actor] or {}
   current.attestations[actor][sender.deviceId]=batch
+  current.siblingAttestations=current.siblingAttestations or {}
+  current.siblingAttestations[actor]=current.siblingAttestations[actor] or {}
+  current.siblingAttestations[actor][sender.deviceId]=siblingBatch
   redis.call("SET",KEYS[8],cjson.encode(current),"PX",math.max(1,tonumber(current.expiresAt)-now))
   return view()
 end
@@ -239,7 +254,7 @@ export async function processConsent(origin:string,actor:string,version:number,r
   if(!own||!verifyConsent(origin,actor,version,request,own))return {status:0,body:{}}
   const peer=request.peerAccountId
   const peerDevices=await listRegisteredDevices(peer)
-  if(request.action==="attest"&&!verifyReadinessConfirmations(origin,actor,request,own,peerDevices))return {status:0,body:{}}
+  if(request.action==="attest"&&!verifyReadinessConfirmations(origin,actor,request,own,peerDevices,Date.now(),ownDevices))return {status:0,body:{}}
   const bundles=[...ownDevices.filter(d=>d.revokedAt===null).map(d=>({accountId:actor,deviceId:d.deviceId,matrixUser:matrixUserForAccount(origin,actor)})),...peerDevices.filter(d=>d.revokedAt===null).map(d=>({accountId:peer,deviceId:d.deviceId,matrixUser:matrixUserForAccount(origin,peer)}))]
   const canonical=[actor,peer].sort().join("--")
   const reverse=[actor,peer].sort().reverse().join("--")
@@ -250,7 +265,7 @@ export async function processConsent(origin:string,actor:string,version:number,r
     ...bundles.map(d=>"e2ee:initial-keys:"+digest(JSON.stringify([d.accountId,d.deviceId]))),legacyUploadWatermarkKey(canonical)]
   const [status,raw]=await db.eval(consentAtomic,keys,[actor,peer,String(version),own.deviceId,own.ed25519,own.curve25519,request.action,String(request.timestamp),
     "offerId" in request?request.offerId:"","ownRoster" in request?JSON.stringify(request.ownRoster):"[]",
-    "peerRoster" in request?JSON.stringify(request.peerRoster):"[]",String(CONSENT_TTL_MS),JSON.stringify(bundles),request.generation,request.action==="attest"?JSON.stringify(request.confirmations):"[]",experimentalRoomFor(origin,actor,peer,request.generation),randomBytes(16).toString("hex")]) as [number|string,unknown]
+    "peerRoster" in request?JSON.stringify(request.peerRoster):"[]",String(CONSENT_TTL_MS),JSON.stringify(bundles),request.generation,request.action==="attest"?JSON.stringify(request.confirmations):"[]",experimentalRoomFor(origin,actor,peer,request.generation),randomBytes(16).toString("hex"),request.action==="attest"?JSON.stringify(request.siblingConfirmations||[]):"[]"]) as [number|string,unknown]
   if(Number(status)!==1)return {status:Number(status),body:{}}
   return {status:1,body:consentStatusSchema.parse(typeof raw==="string"?JSON.parse(raw):raw)}
 }
