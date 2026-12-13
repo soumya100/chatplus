@@ -8,6 +8,7 @@ import { consentRequestSchema,consentStatement,consentStatusSchema,type ConsentP
 import { experimentalMessageRequestSchema, experimentalMessageStatement, experimentalMessageIdentity, experimentalRoomInput, experimentalRoomContextSchema, megolmCiphertextSchema, testMessageContent, validateExperimentalHistory, reconstructExperimentalSend, EXPERIMENTAL_MESSAGE_RETENTION_MS, type ExperimentalMessageProof, type ExperimentalSend, type ExperimentalHistoryEvent } from "./message-contract"
 import { SESSION_CHALLENGE_TYPE,SESSION_RECEIPT_TYPE,SESSION_CHALLENGE_TTL_MS,sessionChallengeMetadata,sessionSecretSchema,sessionEvidenceSchema,sessionCommitmentInput,sameSession,validateSessionChallenge,sessionEvidenceCurrent,sessionConfirmationCurrent,sessionConfirmationStatement,sessionConfirmationSchema,signedSessionReceiptSchema,type SessionConfirmation,type SessionEvidence,type SessionSecret } from "./session-readiness"
 import { roomKeyRecoveryDecision,type RoomKeyPacketProgress,type RoomKeyBatchStage } from "./room-key-recovery"
+import {prepareNativeOlmClaim,type OlmClaimIntent} from "./olm-claim-recovery"
 import { DEVICE_PROBE_TYPE, DEVICE_EVENT_RETENTION_MS, deviceProbeContent, deviceEventStatement, deviceEventIdentity, deviceEventRequestSchema, validateDeviceInbox, reconstructSendProof, olmEventContent, extractOlmEnvelope, validateMultiAccountRoomKeyPackets, validateTestRoomKey, type DeviceEventProof, type DeviceEnvelope, type QueuedDeviceEvent } from "./device-event-contract"
 
 type LocalDevice = { scope: string; deviceId: string; storeSecret: string }
@@ -275,29 +276,42 @@ export async function comparePeerDevice(accountId: string, target: string, devic
 
 // Establish Olm sessions only for independently compared devices. Never share
 // room keys or send messages in this experimental preparation operation.
-export async function preparePeerSessions(accountId: string, target: string) {
+const olmClaimKey=(scope:string,deviceId:string,target:string)=>JSON.stringify(["olm-claim-intent",scope,deviceId,target])
+async function assertOlmClaimSettled(scope:string,deviceId:string,target:string){
+  if(await journalRead<OlmClaimIntent>(olmClaimKey(scope,deviceId,target)))throw new Error("Recover interrupted Olm session preparation before exchanging encrypted events.")
+}
+export async function preparePeerSessions(accountId: string, target: string,recover=false) {
   const result = await withRegisteredBrowser(accountId, async (scope, identity, _devices, machine, version) => {
     const sdk = await import("@matrix-org/matrix-sdk-crypto-wasm")
     const peer = await queryPeer(machine, scope, identity, accountId, version, target)
     if (!peer.devices.length || peer.devices.some(device => device.comparison !== "matched")) throw new Error("Independently compare every active peer device before preparing sessions.")
-    const pending = await machine.getMissingSessions([new sdk.UserId(peer.user)])
-    if (!pending) return "No missing peer sessions. Message encryption remains inactive."
-    if (!pending.id) throw new Error("Missing SDK claim request.")
-    const body = JSON.parse(pending.body)
-    const requested = body.one_time_keys?.[peer.user]
-    if (!requested || Object.keys(body.one_time_keys).length !== 1 || !Object.keys(requested).length ||
-        Object.entries(requested).some(([id, algorithm]) => algorithm !== "signed_curve25519" || !peer.devices.some(device => device.deviceId === id))) throw new Error("SDK requested an unexpected or unverified device.")
-    const claimed: Record<string, unknown> = Object.create(null)
-    for (const id of Object.keys(requested)) {
-      const raw = await signedDistribution(machine, scope, accountId, version, identity.deviceId, target, peer.context.generation, "claim", id)
-      claimed[id] = validatePrekeyClaim(raw, peer.user, id)
-    }
-    if(await experimentalRoomId(accountId,target)!==peer.context.roomId)throw new Error("Friendship changed during session preparation.")
-    await machine.markRequestAsSent(pending.id, pending.type, JSON.stringify({ one_time_keys: { [peer.user]: claimed }, failures: {} }))
-    // SDK can reject an invalid prekey signature without throwing. Re-check
-    // missing sessions rather than reporting success on HTTP 200 alone.
-    if (await machine.getMissingSessions([new sdk.UserId(peer.user)])) throw new Error("SDK still requires peer sessions. No messages were sent.")
-    return "Peer session preparation completed. Message encryption remains inactive."
+    const key=olmClaimKey(scope,identity.deviceId,target)
+    const status=await prepareNativeOlmClaim({
+      generation:peer.context.generation,recover,
+      read:()=>journalRead<OlmClaimIntent>(key),write:intent=>journalWrite(key,intent),
+      missing:()=>machine.getMissingSessions([new sdk.UserId(peer.user)]),
+      claim:async pending=>{
+        const body=JSON.parse(pending.body)
+        const requested=body.one_time_keys?.[peer.user]
+        if(!requested||Object.keys(body.one_time_keys).length!==1||!Object.keys(requested).length||
+          Object.entries(requested).some(([id,algorithm])=>algorithm!=="signed_curve25519"||!peer.devices.some(d=>d.deviceId===id)))throw new Error("SDK requested an unexpected or unverified device.")
+        const claimed:Record<string,unknown>=Object.create(null)
+        for(const id of Object.keys(requested)){
+          const raw=await signedDistribution(machine,scope,accountId,version,identity.deviceId,target,peer.context.generation,"claim",id)
+          claimed[id]=validatePrekeyClaim(raw,peer.user,id)
+        }
+        return JSON.stringify({one_time_keys:{[peer.user]:claimed},failures:{}})
+      },
+      beforeApply:async()=>{
+        const raw=await signedDistribution(machine,scope,accountId,version,identity.deviceId,target,peer.context.generation,"query")
+        validateOwnDeviceDirectory(raw,peer.user,peer.devices)
+        if(await experimentalRoomId(accountId,target)!==peer.context.roomId)throw new Error("Friendship changed during session preparation.")
+        await readinessMaintenance(machine,scope,accountId,version,identity,target,peer.context.generation,"invalidate")
+        await journalWrite(JSON.stringify(["test-session",scope,identity.deviceId,target,peer.context.roomId]),undefined)
+      },
+      apply:(pending,response)=>machine.markRequestAsSent(pending.id!,pending.type,response)
+    })
+    return status==="already-prepared"?"No missing peer sessions. Recipient decryption is not confirmed.":"Peer sessions prepared. Exchange a fresh room key and confirm recipient decryption."
   })
   if (result === null) throw new Error("Register this browser first.")
   return result
@@ -306,13 +320,20 @@ export async function preparePeerSessions(accountId: string, target: string) {
 
 // Same-account preparation is separate from peer authorization. The local
 // identity comparison pins, not a shared login, authorize sibling sessions.
-export async function prepareOwnDeviceSessions(accountId:string){
+export async function prepareOwnDeviceSessions(accountId:string,recover=false){
   const result=await withRegisteredBrowser(accountId,async(scope,identity,devices,machine,version)=>{
     const sdk=await import("@matrix-org/matrix-sdk-crypto-wasm")
     const user="@u_"+scope+":chatplus.invalid"
     const active=devices.filter(d=>d.revokedAt===null)
     const siblings=active.filter(d=>d.deviceId!==identity.deviceId)
-    if(!siblings.length)return "No other active devices to prepare."
+    if(!siblings.length){
+      const key=olmClaimKey(scope,identity.deviceId,accountId)
+      if(await journalRead<OlmClaimIntent>(key)){
+        if(!recover)throw new Error("Recover interrupted own-device preparation explicitly.")
+        await journalWrite(key,undefined)
+      }
+      return "No other active devices to prepare."
+    }
     const pins=await readPins(scope,identity.deviceId)
     if(siblings.some(d=>comparisonStatus(d,pins.find(p=>p.deviceId===d.deviceId))!=="matched"))throw new Error("Independently compare every other active device on your account first.")
     const raw=await signedDistribution(machine,scope,accountId,version,identity.deviceId,accountId,"","query")
@@ -324,24 +345,29 @@ export async function prepareOwnDeviceSessions(accountId:string){
       const device=await machine.getDevice(new sdk.UserId(user),new sdk.DeviceId(d.deviceId))
       if(!device||device.ed25519Key?.toBase64()!==d.ed25519||device.curve25519Key?.toBase64()!==d.curve25519)throw new Error("Native SDK rejected a compared sibling identity.")
     }
-    const pending=await machine.getMissingSessions([new sdk.UserId(user)])
-    if(!pending)return "No missing own-device sessions. Message encryption remains inactive."
-    if(!pending.id)throw new Error("Missing native own-device claim.")
-    const body=JSON.parse(pending.body)
-    const requested=body.one_time_keys?.[user]
-    if(!requested||Object.keys(body.one_time_keys).length!==1||!Object.keys(requested).length||
-      Object.entries(requested).some(([id,algorithm])=>algorithm!=="signed_curve25519"||!siblings.some(d=>d.deviceId===id)))throw new Error("Native SDK requested an unexpected or uncompared sibling device.")
-    const claimed:Record<string,unknown>=Object.create(null)
-    for(const id of Object.keys(requested)){
-      const raw=await signedDistribution(machine,scope,accountId,version,identity.deviceId,accountId,"","claim",id)
-      claimed[id]=validatePrekeyClaim(raw,user,id)
-    }
-    // Recheck the full roster after claims, before the native transition.
-    // Claimed keys remain single-use if a race or interruption occurs.
-    validateOwnDeviceDirectory(await signedDistribution(machine,scope,accountId,version,identity.deviceId,accountId,"","query"),user,active)
-    await machine.markRequestAsSent(pending.id,pending.type,JSON.stringify({one_time_keys:{[user]:claimed},failures:{}}))
-    if(await machine.getMissingSessions([new sdk.UserId(user)]))throw new Error("Native SDK still requires own-device sessions.")
-    return "Compared own-device sessions prepared. Message encryption remains inactive."
+    const key=olmClaimKey(scope,identity.deviceId,accountId)
+    const status=await prepareNativeOlmClaim({
+      generation:"",recover,
+      read:()=>journalRead<OlmClaimIntent>(key),write:intent=>journalWrite(key,intent),
+      missing:()=>machine.getMissingSessions([new sdk.UserId(user)]),
+      claim:async pending=>{
+        const body=JSON.parse(pending.body)
+        const requested=body.one_time_keys?.[user]
+        if(!requested||Object.keys(body.one_time_keys).length!==1||!Object.keys(requested).length||
+          Object.entries(requested).some(([id,algorithm])=>algorithm!=="signed_curve25519"||!siblings.some(d=>d.deviceId===id)))throw new Error("Native SDK requested an unexpected or uncompared sibling device.")
+        const claimed:Record<string,unknown>=Object.create(null)
+        for(const id of Object.keys(requested)){
+          const raw=await signedDistribution(machine,scope,accountId,version,identity.deviceId,accountId,"","claim",id)
+          claimed[id]=validatePrekeyClaim(raw,user,id)
+        }
+        return JSON.stringify({one_time_keys:{[user]:claimed},failures:{}})
+      },
+      beforeApply:async()=>{
+        validateOwnDeviceDirectory(await signedDistribution(machine,scope,accountId,version,identity.deviceId,accountId,"","query"),user,active)
+      },
+      apply:(pending,response)=>machine.markRequestAsSent(pending.id!,pending.type,response)
+    })
+    return status==="already-prepared"?"No missing own-device sessions. Recipient decryption is not confirmed.":"Compared own-device sessions prepared. Exchange fresh conversation keys and confirm recipient decryption."
   })
   if(result===null)throw new Error("Register this browser first.")
   return result
@@ -489,6 +515,7 @@ async function matchedDiagnosticDevice(machine:Machine,scope:string,identity:Enr
 // ciphertext before attempting delivery so an HTTP retry never re-encrypts.
 export async function sendDeviceProbe(accountId: string, target: string, targetId: string) {
   const result = await withRegisteredBrowser(accountId, async (scope, identity, _devices, machine, version) => {
+    await assertOlmClaimSettled(scope,identity.deviceId,target)
     const {peer, device, context} = await matchedDiagnosticDevice(machine,scope,identity,_devices,accountId,version,target,targetId)
     await pruneJournal()
     const {generation}=context
@@ -674,6 +701,8 @@ function recipientSnapshot(devices: PeerDevice[]) {
 // before storing or transmitting any packet, including unexpected cached devices.
 export async function shareExperimentalRoomKey(accountId: string, target: string, recoverInterrupted=false) {
   const result = await withRegisteredBrowser(accountId, async (scope, identity, _devices, machine, version) => {
+    await assertOlmClaimSettled(scope,identity.deviceId,target)
+    await assertOlmClaimSettled(scope,identity.deviceId,accountId)
     const sdk = await import("@matrix-org/matrix-sdk-crypto-wasm")
     const directory = await queryPeer(machine, scope, identity, accountId, version, target)
     if (!directory.devices.length || directory.devices.some(device => device.comparison !== "matched")) throw new Error("Compare every returned peer device before test room-key exchange.")
@@ -805,6 +834,8 @@ async function experimentalMessageRequest(machine:Machine,scope:string,actor:str
 // explicitly reuse the exact journalled ciphertext and event ID, not new text.
 export async function sendExperimentalMessage(accountId:string,target:string,text?:string){
   const result=await withRegisteredBrowser(accountId,async(scope,identity,_devices,machine,version)=>{
+    await assertOlmClaimSettled(scope,identity.deviceId,target)
+    await assertOlmClaimSettled(scope,identity.deviceId,accountId)
     const sdk=await import("@matrix-org/matrix-sdk-crypto-wasm")
     const directory=await queryPeer(machine,scope,identity,accountId,version,target)
     if(!directory.devices.length||directory.devices.some(d=>d.comparison!=="matched")) throw new Error("Compare every peer device first.")
@@ -953,6 +984,8 @@ export async function experimentalConsent(accountId:string,target:string,action:
       proof.peerRoster=recipientSnapshot(peer.devices)
     }
     if(action==="attest"){
+      await assertOlmClaimSettled(scope,identity.deviceId,target)
+      await assertOlmClaimSettled(scope,identity.deviceId,accountId)
       const directory=await queryPeer(machine,scope,identity,accountId,version,target)
       if(directory.context.generation!==context.generation||!directory.devices.length||directory.devices.some(d=>d.comparison!=="matched"))throw new Error("Compare the current peer devices first.")
       const snapshot=recipientSnapshot(directory.devices)
@@ -1021,6 +1054,8 @@ async function verifiedSessionConfirmation(accountId:string,target:string,eviden
 // packet are journalled by the sender; the receipt travels inside Olm.
 export async function challengeExperimentalSession(accountId:string,target:string,targetId:string,sibling=false){
   const result=await withRegisteredBrowser(accountId,async(scope,identity,_devices,machine,version)=>{
+    await assertOlmClaimSettled(scope,identity.deviceId,target)
+    await assertOlmClaimSettled(scope,identity.deviceId,accountId)
     const sdk=await import("@matrix-org/matrix-sdk-crypto-wasm")
     const directory=await queryPeer(machine,scope,identity,accountId,version,target)
     if(!directory.devices.length||directory.devices.some(d=>d.comparison!=="matched"))throw new Error("Compare all current peer devices.")

@@ -1209,3 +1209,13 @@ test("sibling diagnostics require independent identity comparison and cannot ack
   assert.match(browser,/if\(sibling&&!conversationAccountId&&decrypted\.type!==DEVICE_PROBE_TYPE\)throw/);
   assert.match(store,/if ARGV\[4\]==ARGV\[7\] then return/);
 });
+
+
+test("native Olm claims journal intent and block new encryption until recovery",()=>{
+  const browser=read("src/lib/e2ee/browser-enrollment.ts");
+  const lifecycle=read("src/lib/e2ee/olm-claim-recovery.ts");
+  assert.match(lifecycle,/await o\.write\(intent\)[\s\S]*?await o\.claim\(pending\)/);
+  assert.match(lifecycle,/await o\.write\(\{\.\.\.intent,stage:"applying"\}\)\s+await o\.apply/);
+  assert.match(browser,/async function assertOlmClaimSettled/);
+  assert.match(browser,/await assertOlmClaimSettled\(scope,identity\.deviceId,target\)/);
+});

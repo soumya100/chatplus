@@ -138,17 +138,17 @@ function SessionEncryptionDeviceSettings({sessionIdentity}:{sessionIdentity:stri
     } finally { setBusy(false) }
   }
 
-  async function prepareOwnSessions(){
+  async function prepareOwnSessions(recover=false){
     if(busy||!accountId||!localIdentity)return
     setBusy(true)
     setError("")
     setMessage("")
-    try{setMessage(await prepareOwnDeviceSessions(accountId))}
+    try{setMessage(await prepareOwnDeviceSessions(accountId,recover))}
     catch(cause){setError(cause instanceof Error?cause.message:"Own-device session preparation failed.")}
     finally{setBusy(false)}
   }
 
-  async function peerOperation(action: "query" | "compare" | "prepare") {
+  async function peerOperation(action: "query" | "compare" | "prepare" | "recover-sessions") {
     if (busy || !accountId || !localIdentity || !peer) return
     if (action === "compare" && (!peerDevice || !remoteConfirmed || !remoteCode.trim())) return
     setBusy(true)
@@ -162,7 +162,7 @@ function SessionEncryptionDeviceSettings({sessionIdentity}:{sessionIdentity:stri
         setPeerDevice("")
         setMessage("Peer public keys compared on this browser.")
       }
-      if (action === "prepare") setMessage(await preparePeerSessions(accountId, peer))
+      if (action === "prepare"||action==="recover-sessions") setMessage(await preparePeerSessions(accountId, peer,action==="recover-sessions"))
       setPeerDevices(await inspectPeerDevices(accountId, peer))
     } catch (cause) {
       setPeerDevices([])
@@ -374,6 +374,7 @@ function SessionEncryptionDeviceSettings({sessionIdentity}:{sessionIdentity:stri
             <button type="submit" disabled={busy || !remoteConfirmed || !remoteCode.trim()} className="min-h-[44px] rounded-xl bg-indigo-600 px-3 text-sm font-semibold text-white disabled:opacity-50">Compare and save peer keys</button>
           </form>}
           <button type="button" disabled={busy || !peerDevices.length || peerDevices.some(device => device.comparison !== "matched")} onClick={() => void peerOperation("prepare")} className="min-h-[44px] rounded-xl border border-indigo-200 px-3 text-sm font-semibold text-indigo-700 disabled:opacity-50 dark:border-indigo-900 dark:text-indigo-300">Prepare peer sessions</button>
+          <button type="button" disabled={busy||!peerDevices.length||peerDevices.some(d=>d.comparison!=="matched")} onClick={()=>void peerOperation("recover-sessions")} className="min-h-[44px] rounded-xl border px-3 text-xs font-semibold disabled:opacity-50">Recover interrupted peer sessions</button>
           {deviceEventsEnabled && <button type="button" disabled={busy || !peerDevices.length || peerDevices.some(device => device.comparison !== "matched")} onClick={() => void exchangeTestRoomKey()} className="min-h-[44px] rounded-xl border border-indigo-200 px-3 text-sm font-semibold text-indigo-700 disabled:opacity-50 dark:border-indigo-900 dark:text-indigo-300">Rotate and exchange test room key</button>}
           {deviceEventsEnabled && <div className="space-y-1"><button type="button" disabled={busy || !peerDevices.length || peerDevices.some(device => device.comparison !== "matched")} onClick={() => void exchangeTestRoomKey(true)} className="min-h-[44px] rounded-xl border px-3 text-xs font-semibold disabled:opacity-50">Recover interrupted test key exchange</button><p className="text-xs text-slate-500 dark:text-zinc-400">Abandons an unfinished test key exchange and rotates a fresh session. Pending encrypted messages are preserved; already delivered keys cannot be recalled.</p></div>}
           {deviceEventsEnabled && <p className="text-xs text-slate-500 dark:text-zinc-400">Test room only. Queue acceptance is not confirmation that a recipient imported the key. Existing chat messages remain unencrypted.</p>}
@@ -429,7 +430,7 @@ function SessionEncryptionDeviceSettings({sessionIdentity}:{sessionIdentity:stri
         </section>}
         <p className="text-sm font-medium text-slate-800 dark:text-zinc-200">{active.length} of 10 active registrations</p>
         {!active.length && <p className="rounded-xl border border-dashed border-slate-200 p-4 text-sm text-slate-500 dark:border-zinc-700">No active encryption device registrations.</p>}
-        {distributionEnabled&&localIdentity&&active.length>1&&<div className="space-y-1 rounded-xl border p-3 dark:border-zinc-700"><button type="button" disabled={busy||active.some(d=>d.deviceId!==localIdentity.deviceId&&comparisons[d.deviceId]!=="matched")} onClick={()=>void prepareOwnSessions()} className="min-h-[44px] rounded-xl border px-3 text-sm font-semibold disabled:opacity-50">Prepare my other device sessions</button><p className="text-xs text-slate-500 dark:text-zinc-400">Compare each device independently and publish its keys first. This prepares Olm sessions only; it does not synchronize chat history or activate encryption.</p></div>}
+        {distributionEnabled&&localIdentity&&<div className="space-y-1 rounded-xl border p-3 dark:border-zinc-700"><button type="button" disabled={busy||active.some(d=>d.deviceId!==localIdentity.deviceId&&comparisons[d.deviceId]!=="matched")} onClick={()=>void prepareOwnSessions()} className="min-h-[44px] rounded-xl border px-3 text-sm font-semibold disabled:opacity-50">Prepare my other device sessions</button><button type="button" disabled={busy||active.some(d=>d.deviceId!==localIdentity.deviceId&&comparisons[d.deviceId]!=="matched")} onClick={()=>void prepareOwnSessions(true)} className="min-h-[44px] rounded-xl border px-3 text-xs font-semibold disabled:opacity-50">Recover interrupted own-device sessions</button><p className="text-xs text-slate-500 dark:text-zinc-400">Compare each device independently and publish its keys first. This prepares Olm sessions only; it does not synchronize chat history or activate encryption.</p></div>}
         <ul className="space-y-2">
           {active.map(device => <li key={device.deviceId} className="flex flex-wrap items-center gap-3 rounded-xl border border-slate-200 p-3 dark:border-zinc-700">
             <Smartphone size={21} className="shrink-0 text-slate-400" aria-hidden="true"/>
