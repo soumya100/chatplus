@@ -1270,3 +1270,14 @@ test("reserved direct pilot mounts only activation-scoped ciphertext composer",(
   assert.match(browser,/direct\?validateDirectHistory/);
   assert.match(browser,/directMessageStatement\(location\.origin,actor,version,proof\)/);
 });
+
+
+test("active direct key transport stays separate from consent preparation and plaintext",()=>{
+  const store=read("src/lib/e2ee/device-event-store.ts");
+  const browser=read("src/lib/e2ee/browser-enrollment.ts");
+  assert.match(store,/e2ee:active-direct-inbox:/);
+  assert.match(store,/raw~=ARGV\[19\] or redis\.call\("TTL",KEYS\[baseKeys\+1\]\)~=-1/);
+  assert.match(browser,/activeRoom\?"active-direct-room-out"/);
+  assert.match(browser,/if\(active&&decrypted\.type!=="m.room_key"\)throw/);
+  assert.match(browser,/if\(!activeRoom&&decision!=="restart"\)await readinessMaintenance/);
+});

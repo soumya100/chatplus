@@ -5,6 +5,7 @@ import { deviceEventIdentity, DEVICE_EVENT_RETENTION_MS, type DeviceEventRequest
 import { verifyDeviceEventRequest } from "./device-event-policy"
 import { friendshipGenerationKey } from "./friendship-generation"
 import {conversationPolicyKey} from "./conversation-policy"
+import {decodeDirectPolicy} from "./direct-message-policy"
 
 const digest = (value: string) => createHash("sha256").update(value).digest("hex")
 const registry = (id: string) => "e2ee:devices:" + digest(id)
@@ -26,8 +27,11 @@ if a.id ~= ARGV[1] or b.id ~= ARGV[2] or
 -- account. Cross-account transport still requires mutual friendship/epoch.
 local conversation=ARGV[16] or ""
 local preparation=ARGV[17] or ""
+local activation=ARGV[18] or ""
 local baseKeys=conversation=="" and 9 or 12
-if preparation~="" then
+if activation~="" then
+  if preparation~="" or #KEYS~=baseKeys+1 or #ARGV[14]~=64 or (ARGV[1]==ARGV[2] and conversation=="") then return {0,"{}"} end
+elseif preparation~="" then
   if #KEYS~=baseKeys+3 or #ARGV[14]~=64 or (ARGV[1]==ARGV[2] and conversation=="") then return {0,"{}"} end
 elseif #KEYS~=baseKeys then return {0,"{}"} end
 if ARGV[1]==ARGV[2] then
@@ -62,7 +66,21 @@ local clock=redis.call("TIME")
 local now=tonumber(clock[1])*1000+math.floor(tonumber(clock[2])/1000)
 local signedAt=tonumber(ARGV[11])
 if not signedAt or signedAt~=math.floor(signedAt) or math.abs(now-signedAt)>60000 then return {0,"{}"} end
-if preparation~="" then
+local activatedAt=0
+if activation~="" then
+  -- The server verified the exact policy including its derived room ID.
+  -- Recheck the identical value, permanent TTL and current pair atomically.
+  local raw=redis.call("GET",KEYS[baseKeys+1])
+  if not raw or raw~=ARGV[19] or redis.call("TTL",KEYS[baseKeys+1])~=-1 then return {0,"{}"} end
+  local prefix="chatplus-e2ee-direct-v1:"
+  if string.sub(raw,1,#prefix)~=prefix then return {0,"{}"} end
+  local ok,p=pcall(cjson.decode,string.sub(raw,#prefix+1))
+  local other=conversation=="" and ARGV[2] or conversation
+  if not ok or type(p)~="table" or p.version~=1 or p.mode~="encrypted-direct" or p.activationId~=activation or p.generation~=ARGV[14] or
+    type(p.participants)~="table" or #p.participants~=2 or not ((p.participants[1]==ARGV[1] and p.participants[2]==other) or (p.participants[2]==ARGV[1] and p.participants[1]==other)) or
+    type(p.activatedAt)~="number" or p.activatedAt>now then return {0,"{}"} end
+  activatedAt=p.activatedAt
+elseif preparation~="" then
   -- Pre-activation only: existing latch, changed agreement, changed roster,
   -- auth version or friendship generation all deny the preparation inbox.
   if redis.call("EXISTS",KEYS[baseKeys+2])==1 then return {0,"{}"} end
@@ -104,9 +122,9 @@ if action=="send" then
   record=cjson.decode(ARGV[13])
   if type(record.proof)~="table" then return {0,"{}"} end
   local created=tonumber(record.proof.createdAt)
-  if not created or created~=math.floor(created) or created<=0 or created>now or
+  if not created or created~=math.floor(created) or created<=0 or created>now or created<activatedAt or
      record.proof.timestamp~=signedAt or tonumber(record.expiresAt)~=created+604800000 or
-     tonumber(record.expiresAt)<=now or (record.directPreparationId or "")~=preparation or (record.conversationAccountId or "")~=conversation or record.generation~=ARGV[14] or
+     tonumber(record.expiresAt)<=now or (record.directActivationId or "")~=activation or (record.directPreparationId or "")~=preparation or (record.conversationAccountId or "")~=conversation or record.generation~=ARGV[14] or
      record.senderAccountId~=ARGV[1] or record.senderDeviceId~=ARGV[4] or
      record.recipientAccountId~=ARGV[2] or record.recipientDeviceId~=ARGV[7] or
      record.envelope.senderKey~=ARGV[6] or record.envelope.recipientKey~=ARGV[9] then return {0,"{}"} end
@@ -126,7 +144,7 @@ for i=1,#items,2 do
     history = history + 1
     if item.state == "pending" then
       pending = pending + 1
-      if action == "pull" and (item.directPreparationId or "")==preparation and (item.conversationAccountId or "")==conversation and item.generation == ARGV[14] and item.senderAccountId == ARGV[2] and item.senderDeviceId == ARGV[7] and item.recipientAccountId == ARGV[1] and item.recipientDeviceId == ARGV[4] and item.envelope.senderKey == ARGV[9] and item.envelope.recipientKey == ARGV[6] then
+      if action == "pull" and (item.directActivationId or "")==activation and (item.directPreparationId or "")==preparation and (item.conversationAccountId or "")==conversation and item.generation == ARGV[14] and item.senderAccountId == ARGV[2] and item.senderDeviceId == ARGV[7] and item.recipientAccountId == ARGV[1] and item.recipientDeviceId == ARGV[4] and item.envelope.senderKey == ARGV[9] and item.envelope.recipientKey == ARGV[6] then
         table.insert(visible, item)
       end
     end
@@ -143,7 +161,7 @@ local existingRaw = redis.call("HGET", KEYS[8], eventKey)
 if action == "ack" or action == "discard" then
   if not existingRaw then return {-3,"{}"} end
   local item = cjson.decode(existingRaw)
-  if (item.directPreparationId or "")~=preparation or (item.conversationAccountId or "")~=conversation or item.generation ~= ARGV[14] or item.senderAccountId ~= ARGV[2] or item.senderDeviceId ~= ARGV[7] or item.recipientAccountId ~= ARGV[1] or item.recipientDeviceId ~= ARGV[4] then return {0,"{}"} end
+  if (item.directActivationId or "")~=activation or (item.directPreparationId or "")~=preparation or (item.conversationAccountId or "")~=conversation or item.generation ~= ARGV[14] or item.senderAccountId ~= ARGV[2] or item.senderDeviceId ~= ARGV[7] or item.recipientAccountId ~= ARGV[1] or item.recipientDeviceId ~= ARGV[4] then return {0,"{}"} end
   local terminal="acknowledged"
   if action=="discard" then
     if item.fingerprint~=ARGV[15] then return {-2,"{}"} end
@@ -163,7 +181,7 @@ end
 -- The signed send was validated before mutating nonce or inbox state.
 if existingRaw then
   local existing = cjson.decode(existingRaw)
-  if (existing.directPreparationId or "")~=preparation or (existing.conversationAccountId or "")~=conversation or existing.generation ~= ARGV[14] or existing.fingerprint ~= record.fingerprint then return {-2,"{}"} end
+  if (existing.directActivationId or "")~=activation or (existing.directPreparationId or "")~=preparation or (existing.conversationAccountId or "")~=conversation or existing.generation ~= ARGV[14] or existing.fingerprint ~= record.fingerprint then return {-2,"{}"} end
   return {1,cjson.encode({state=existing.state})}
 end
 if pending >= 64 or history >= 512 then return {-4,"{}"} end
@@ -184,26 +202,36 @@ export async function processDeviceEvent(actor: string, authVersion: number, ori
   const recipientAccount = sending ? peerAccount : actor
   const recipientDevice = sending ? peer.deviceId : own.deviceId
   const id = "eventId" in request ? request.eventId : ""
-  const eventKey = digest(JSON.stringify(request.directPreparationId?["direct-preparation",senderAccount,senderDevice,recipientAccount,recipientDevice,request.conversationAccountId||"",request.generation,request.directPreparationId,id]:request.conversationAccountId?["scoped",senderAccount,senderDevice,recipientAccount,recipientDevice,request.conversationAccountId,request.generation,id]:[senderAccount, senderDevice, recipientAccount, recipientDevice, request.generation, id]))
+  const eventKey = digest(JSON.stringify(request.directActivationId?["active-direct",senderAccount,senderDevice,recipientAccount,recipientDevice,request.conversationAccountId||"",request.generation,request.directActivationId,id]:request.directPreparationId?["direct-preparation",senderAccount,senderDevice,recipientAccount,recipientDevice,request.conversationAccountId||"",request.generation,request.directPreparationId,id]:request.conversationAccountId?["scoped",senderAccount,senderDevice,recipientAccount,recipientDevice,request.conversationAccountId,request.generation,id]:[senderAccount, senderDevice, recipientAccount, recipientDevice, request.generation, id]))
   const record = request.action === "send" ? {
     eventId: request.eventId, senderAccountId: actor, senderDeviceId: own.deviceId,
     recipientAccountId: peerAccount, recipientDeviceId: peer.deviceId, state: "pending",
-    generation: request.generation,...(request.conversationAccountId?{conversationAccountId:request.conversationAccountId}:{}),...(request.directPreparationId?{directPreparationId:request.directPreparationId}:{}), expiresAt: request.createdAt + DEVICE_EVENT_RETENTION_MS,
+    generation: request.generation,...(request.conversationAccountId?{conversationAccountId:request.conversationAccountId}:{}),...(request.directPreparationId?{directPreparationId:request.directPreparationId}:{}),...(request.directActivationId?{directActivationId:request.directActivationId}:{}), expiresAt: request.createdAt + DEVICE_EVENT_RETENTION_MS,
     fingerprint: digest(deviceEventIdentity(origin, actor, request)), envelope: request.envelope,
     proof: { authVersion, timestamp: request.timestamp, nonce: request.nonce, signature: request.signature, createdAt: request.createdAt },
   } : {}
   const keys = ["user:" + actor, "user:" + peerAccount, registry(actor), registry(peerAccount),
     "user:" + actor + ":friends", "user:" + peerAccount + ":friends",
     "e2ee:device-event-nonce:" + digest(JSON.stringify([actor, own.deviceId, request.nonce])),
-    (request.directPreparationId?"e2ee:direct-preparation-inbox:":"e2ee:device-inbox:") + digest(JSON.stringify(request.directPreparationId?[recipientAccount,recipientDevice,request.directPreparationId]:[recipientAccount, recipientDevice])), friendshipGenerationKey(actor,request.conversationAccountId||peerAccount)]
+    (request.directActivationId?"e2ee:active-direct-inbox:":request.directPreparationId?"e2ee:direct-preparation-inbox:":"e2ee:device-inbox:") + digest(JSON.stringify(request.directActivationId?[recipientAccount,recipientDevice,request.directActivationId]:request.directPreparationId?[recipientAccount,recipientDevice,request.directPreparationId]:[recipientAccount, recipientDevice])), friendshipGenerationKey(actor,request.conversationAccountId||peerAccount)]
   if(request.conversationAccountId)keys.push("user:"+request.conversationAccountId,"user:"+actor+":friends","user:"+request.conversationAccountId+":friends")
   if(request.directPreparationId){
     const other=request.conversationAccountId||peerAccount
     keys.push("e2ee:conversation-consent:"+digest(JSON.stringify([origin,...[actor,other].sort()])),conversationPolicyKey([actor,other].sort().join("--")),registry(other))
   }
+  let rawPolicy=""
+  if(request.directActivationId){
+    const other=request.conversationAccountId||peerAccount
+    const key=conversationPolicyKey([actor,other].sort().join("--"))
+    const raw=await db.get(key)
+    const current=decodeDirectPolicy(raw,origin,actor,other,request.generation)
+    if(!current||current.activationId!==request.directActivationId||typeof raw!=="string")return {status:0,body:{}}
+    rawPolicy=raw
+    keys.push(key)
+  }
   const [status, raw] = await db.eval(deviceEventAtomic, keys,
     [actor, peerAccount, String(authVersion), own.deviceId, own.ed25519, own.curve25519,
-      peer.deviceId, peer.ed25519, peer.curve25519, request.action, String(request.timestamp), eventKey, JSON.stringify(record), request.generation, request.action==="discard"?request.fingerprint:"",request.conversationAccountId||"",request.directPreparationId||""]) as [number | string, unknown]
+      peer.deviceId, peer.ed25519, peer.curve25519, request.action, String(request.timestamp), eventKey, JSON.stringify(record), request.generation, request.action==="discard"?request.fingerprint:"",request.conversationAccountId||"",request.directPreparationId||"",request.directActivationId||"",rawPolicy]) as [number | string, unknown]
   const body = typeof raw === "string" ? JSON.parse(raw) : raw
   if (Number(status) === 1 && request.action === "pull") {
     // Redis cjson encodes an empty Lua table as {} rather than [].

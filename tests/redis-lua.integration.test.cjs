@@ -1760,3 +1760,46 @@ test("direct preparation readiness cannot be satisfied by test-room evidence",{s
   assert.equal(invalidated.activationPreparation.approvedByPeer,false);
   assert.equal(await redis(["EXISTS","policy"]),"0");
 });
+
+
+test("active direct key transport requires the exact permanent policy and current device authorization",{skip:!enabled},async()=>{
+  await redis(["FLUSHDB"]);
+  const script=lua("src/lib/e2ee/device-event-store.ts","deviceEventAtomic");
+  const a={deviceId:"alice-device",ed25519:"a-ed",curve25519:"a-curve",revokedAt:null},b={deviceId:"bob-device",ed25519:"b-ed",curve25519:"b-curve",revokedAt:null},s={deviceId:"alice-sibling",ed25519:"s-ed",curve25519:"s-curve",revokedAt:null};
+  const now=Date.now(),generation="a".repeat(64),activation="b".repeat(32),roomId="!chatplus-direct-"+"c".repeat(64)+":chatplus.invalid";
+  await redis(["SET","user:alice",JSON.stringify({id:"alice",auth:{sessionVersion:2}})]);
+  await redis(["SET","user:bob",JSON.stringify({id:"bob",auth:{sessionVersion:3}})]);
+  await redis(["SADD","friends:alice","bob"]);await redis(["SADD","friends:bob","alice"]);
+  await redis(["SET","generation",generation]);
+  for(const [account,d] of [["alice",a],["alice",s],["bob",b]])await redis(["HSET","registry:"+account,d.deviceId,JSON.stringify(d)]);
+  const policy="chatplus-e2ee-direct-v1:"+JSON.stringify({version:1,mode:"encrypted-direct",participants:["alice","bob"],generation,activationId:activation,roomId,activatedAt:now-1000});
+  async function call(action,nonce,{actor="alice",peer="bob",own=a,other=b,scope="",active=activation,prepared="",expected=policy,createdAt=now,key="event:peer"}={}){
+    const keys=["user:"+actor,"user:"+peer,"registry:"+actor,"registry:"+peer,"friends:"+actor,"friends:"+peer,"nonce:"+nonce,"inbox","generation",...(scope?["user:"+scope,"friends:"+actor,"friends:"+scope]:[]),...(active?["policy"]:prepared?["consent","policy","registry:"+(scope||peer)]:[])];
+    const record={eventId:"event",senderAccountId:actor,senderDeviceId:own.deviceId,recipientAccountId:peer,recipientDeviceId:other.deviceId,state:"pending",generation,...(scope?{conversationAccountId:scope}:{}),...(active?{directActivationId:active}:{}),...(prepared?{directPreparationId:prepared}:{}),expiresAt:createdAt+604800000,fingerprint:"fixture",envelope:{senderKey:own.curve25519,recipientKey:other.curve25519,body:"ciphertext"},proof:{createdAt,timestamp:now}};
+    const args=[actor,peer,actor==="alice"?"2":"3",own.deviceId,own.ed25519,own.curve25519,other.deviceId,other.ed25519,other.curve25519,action,String(now),key,JSON.stringify(record),generation,"fixture",scope,prepared,active,expected];
+    const [status,body]=(await evalLua(script,keys,args)).split("\n");return [Number(status),JSON.parse(body)];
+  }
+  assert.equal((await call("send","missing"))[0],0);
+  await redis(["SET","policy",policy,"EX","60"]);
+  assert.equal((await call("send","expiring"))[0],0);
+  await redis(["SET","policy",policy]);
+  assert.equal((await call("send","stale",{expected:policy+" "}))[0],0);
+  assert.equal((await call("send","wrong-id",{active:"d".repeat(32)}))[0],0);
+  assert.equal((await call("send","both-scopes",{prepared:activation}))[0],0);
+  assert.equal((await call("send","pre-cutover",{createdAt:now-2000}))[0],0);
+  assert.equal(await redis(["EXISTS","nonce:pre-cutover"]),"0");
+  assert.equal((await call("send","peer"))[0],1);
+  assert.equal((await call("pull","direct",{actor:"bob",peer:"alice",own:b,other:a}))[1].events[0].directActivationId,activation);
+  assert.equal((await call("pull","preparation",{actor:"bob",peer:"alice",own:b,other:a,active:"",prepared:activation}))[0],0);
+  assert.deepEqual((await call("pull","test",{actor:"bob",peer:"alice",own:b,other:a,active:""}))[1].events,{});
+  assert.equal((await call("ack","test-ack",{actor:"bob",peer:"alice",own:b,other:a,active:""}))[0],0);
+  assert.equal((await call("send","sibling",{peer:"alice",other:s,scope:"bob",key:"event:sibling"}))[0],1);
+  assert.equal((await call("pull","sibling-pull",{peer:"alice",own:s,other:a,scope:"bob",key:"event:sibling"}))[1].events[0].directActivationId,activation);
+  await redis(["HSET","registry:alice",s.deviceId,JSON.stringify({...s,revokedAt:now})]);
+  assert.equal((await call("pull","revoked",{peer:"alice",own:s,other:a,scope:"bob",key:"event:sibling"}))[0],0);
+  assert.equal(await redis(["EXISTS","nonce:revoked"]),"0");
+  assert.equal((await call("ack","direct-ack",{actor:"bob",peer:"alice",own:b,other:a}))[1].state,"acknowledged");
+  await redis(["SET","generation","f".repeat(64)]);
+  assert.equal((await call("send","friendship-changed"))[0],0);
+  assert.equal(await redis(["GET","policy"]),policy);
+});

@@ -38,6 +38,7 @@ export async function POST(req: Request) {
     const body = await readRequest(req).catch(() => null)
     if (!body) return json({ message: "Invalid signed encrypted device event request." }, 400)
     if(body.directPreparationId&&(process.env.E2EE_CONSENT_ENABLED!=="true"||process.env.E2EE_EXPERIMENTAL_MESSAGES_ENABLED!=="true"))return json({message:"Direct room preparation unavailable."},403)
+    if(body.directActivationId&&process.env.E2EE_DIRECT_CIPHERTEXT_PILOT_ENABLED!=="true")return json({message:"Active direct key transport unavailable."},403)
     const result = await processDeviceEvent(session.user.id, session.user.authVersion!, origin, body)
     if (result.status === -1) return json({ message: "Signed request already used." }, 409)
     if (result.status === -2) return json({ message: "Event identity conflict." }, 409)
