@@ -1152,7 +1152,7 @@ test("experimental ciphertext history is roster-bound, device-scoped, idempotent
   assert.equal(fresh[0],1);
   assert.deepEqual(fresh[1].events,{});
   const generation="a".repeat(64),activationId="c".repeat(32);
-  const directPolicy="chatplus-e2ee-direct-v1:"+JSON.stringify({version:1,mode:"encrypted-direct",participants:["alice","bob"],generation,activationId,roomId:room,activatedAt:now-2000});
+  const directPolicy="chatplus-e2ee-direct-v2:"+JSON.stringify({version:1,mode:"encrypted-direct",participants:["alice","bob"],generation,activationId,roomId:room,activatedAt:now-2000});
   const direct={...record,eventId:"direct",fingerprint:"direct-fingerprint",activationId,ownRecipients:[],recipients:[revised.recipients[1]],expiresAt:record.createdAt+2592000000};
   const options={generation,mode:"direct",policy:directPolicy,activationId,record:direct,key:"direct-event"};
   assert.equal((await call("send","direct-no-policy",options))[0],0);
@@ -1776,7 +1776,7 @@ test("active direct key transport requires the exact permanent policy and curren
   await redis(["SADD","friends:alice","bob"]);await redis(["SADD","friends:bob","alice"]);
   await redis(["SET","generation",generation]);
   for(const [account,d] of [["alice",a],["alice",s],["bob",b]])await redis(["HSET","registry:"+account,d.deviceId,JSON.stringify(d)]);
-  const policy="chatplus-e2ee-direct-v1:"+JSON.stringify({version:1,mode:"encrypted-direct",participants:["alice","bob"],generation,activationId:activation,roomId,activatedAt:now-1000});
+  const policy="chatplus-e2ee-direct-v2:"+JSON.stringify({version:1,mode:"encrypted-direct",participants:["alice","bob"],generation,activationId:activation,roomId,activatedAt:now-1000});
   async function call(action,nonce,{actor="alice",peer="bob",own=a,other=b,scope="",active=activation,prepared="",expected=policy,createdAt=now,key="event:peer"}={}){
     const keys=["user:"+actor,"user:"+peer,"registry:"+actor,"registry:"+peer,"friends:"+actor,"friends:"+peer,"nonce:"+nonce,"inbox","generation",...(scope?["user:"+scope,"friends:"+actor,"friends:"+scope]:[]),...(active?["policy"]:prepared?["consent","policy","registry:"+(scope||peer)]:[])];
     const record={eventId:"event",senderAccountId:actor,senderDeviceId:own.deviceId,recipientAccountId:peer,recipientDeviceId:other.deviceId,state:"pending",generation,...(scope?{conversationAccountId:scope}:{}),...(active?{directActivationId:active}:{}),...(prepared?{directPreparationId:prepared}:{}),expiresAt:createdAt+604800000,fingerprint:"fixture",envelope:{senderKey:own.curve25519,recipientKey:other.curve25519,body:"ciphertext"},proof:{createdAt,timestamp:now}};
@@ -1786,6 +1786,12 @@ test("active direct key transport requires the exact permanent policy and curren
   assert.equal((await call("send","missing"))[0],0);
   await redis(["SET","policy",policy,"EX","60"]);
   assert.equal((await call("send","expiring"))[0],0);
+  await redis(["SET","policy",policy]);
+  const v1Policy=policy.replace("chatplus-e2ee-direct-v2:","chatplus-e2ee-direct-v1:");
+  await redis(["SET","policy",v1Policy]);
+  assert.equal((await call("send","obsolete-policy",{expected:v1Policy}))[0],0);
+  assert.equal(await redis(["EXISTS","nonce:obsolete-policy"]),"0");
+  assert.equal(await redis(["HLEN","inbox"]),"0");
   await redis(["SET","policy",policy]);
   assert.equal((await call("send","stale",{expected:policy+" "}))[0],0);
   assert.equal((await call("send","wrong-id",{active:"d".repeat(32)}))[0],0);
@@ -1873,7 +1879,7 @@ test("staging cutover requires both explicit approvals and atomically creates on
   assert.equal(final.plaintextBlocked,true);
   assert.equal(final.encryptionActive,false);
   const raw=await redis(["GET","staging:policy"]);
-  const policy=JSON.parse(raw.slice("chatplus-e2ee-direct-v1:".length));
+  const policy=JSON.parse(raw.slice("chatplus-e2ee-direct-v2:".length));
   assert.equal(policy.activationId,candidate);
   assert.equal(policy.roomId,room);
   assert.deepEqual(policy.participants,["alice","bob"]);
@@ -1890,7 +1896,7 @@ test("indexed direct history migrates bounded pilot rows, scales beyond 64 and n
   const a={deviceId:"alice-device",ed25519:"a-ed",curve25519:"a-curve",revokedAt:null},b={deviceId:"bob-device",ed25519:"b-ed",curve25519:"b-curve",revokedAt:null},c={deviceId:"bob-new-device",ed25519:"c-ed",curve25519:"c-curve",revokedAt:null};
   const pub=({deviceId,ed25519,curve25519})=>({deviceId,ed25519,curve25519});
   const now=Date.now(),day=86400000,generation="a".repeat(64),activationId="b".repeat(32),room="!chatplus-direct-"+"c".repeat(64)+":chatplus.invalid";
-  const policy="chatplus-e2ee-direct-v1:"+JSON.stringify({version:1,mode:"encrypted-direct",participants:["alice","bob"],generation,activationId,roomId:room,activatedAt:now-40*day});
+  const policy="chatplus-e2ee-direct-v2:"+JSON.stringify({version:1,mode:"encrypted-direct",participants:["alice","bob"],generation,activationId,roomId:room,activatedAt:now-40*day});
   await redis(["SET","user:alice",JSON.stringify({id:"alice",auth:{sessionVersion:2}})]);
   await redis(["SET","user:bob",JSON.stringify({id:"bob",auth:{sessionVersion:3}})]);
   await redis(["SADD","friends:alice","bob"]);await redis(["SADD","friends:bob","alice"]);
@@ -1908,6 +1914,21 @@ test("indexed direct history migrates bounded pilot rows, scales beyond 64 and n
     const args=[actor,peer,actor==="alice"?"2":"3",device.deviceId,device.ed25519,device.curve25519,action,String(now),room,key,JSON.stringify(record),String(after),generation,"direct",policy,activationId];
     const [status,body]=(await evalLua(script,keys,args)).split("\n");return [Number(status),JSON.parse(body)];
   }
+  // A v1 server cannot accept the new v2 persistent policy; emulate its
+  // exact prefix check with the same real Redis transaction.
+  const oldScript=script.replace("chatplus-e2ee-direct-v2:","chatplus-e2ee-direct-v1:");
+  const oldKeys=["user:alice","user:bob","registry:alice","registry:bob","friends:alice","friends:bob","nonce:old-writer","history","sequence","generation","policy","seq-index","expiry-index","version"];
+  const oldArgs=["alice","bob","2",a.deviceId,a.ed25519,a.curve25519,"send",String(now),room,"event-3",JSON.stringify(make(3)), "0",generation,"direct",policy,activationId];
+  assert.equal((await evalLua(oldScript,oldKeys,oldArgs)).split("\n")[0],"0");
+  assert.equal(await redis(["EXISTS","nonce:old-writer"]),"0");
+  assert.equal(await redis(["HLEN","history"]),"2");
+  assert.equal(await redis(["GET","sequence"]),"2");
+  const oldPolicy=policy.replace("chatplus-e2ee-direct-v2:","chatplus-e2ee-direct-v1:");
+  await redis(["SET","policy",oldPolicy]);
+  assert.equal((await evalLua(script,oldKeys,[...oldArgs.slice(0,14),oldPolicy,activationId])).split("\n")[0],"0");
+  assert.equal(await redis(["EXISTS","nonce:old-writer"]),"0");
+  assert.equal(await redis(["HLEN","history"]),"2");
+  await redis(["SET","policy",policy]);
   const migrated=(await call("history","migrate",{actor:"bob"}))[1];
   assert.equal(migrated.events.length,1);
   assert.equal(migrated.events[0].sequence,2);
@@ -1967,7 +1988,7 @@ test("direct receipt reconciles exact ciphertext after roster changes without re
   const script=lua("src/lib/e2ee/message-store.ts","experimentalMessageAtomic");
   const a={deviceId:"alice-device",ed25519:"a-ed",curve25519:"a-curve",revokedAt:null},b={deviceId:"bob-device",ed25519:"b-ed",curve25519:"b-curve",revokedAt:null},s={deviceId:"alice-sibling",ed25519:"s-ed",curve25519:"s-curve",revokedAt:null};
   const now=Date.now(),generation="a".repeat(64),activationId="b".repeat(32),eventId="c".repeat(32),fingerprint="d".repeat(64),room="!chatplus-direct-"+"e".repeat(64)+":chatplus.invalid";
-  const policy="chatplus-e2ee-direct-v1:"+JSON.stringify({version:1,mode:"encrypted-direct",participants:["alice","bob"],generation,activationId,roomId:room,activatedAt:now-10000});
+  const policy="chatplus-e2ee-direct-v2:"+JSON.stringify({version:1,mode:"encrypted-direct",participants:["alice","bob"],generation,activationId,roomId:room,activatedAt:now-10000});
   await redis(["SET","user:alice",JSON.stringify({id:"alice",auth:{sessionVersion:2}})]);
   await redis(["SET","user:bob",JSON.stringify({id:"bob",auth:{sessionVersion:3}})]);
   await redis(["HSET","registry:alice",a.deviceId,JSON.stringify(a)]);
