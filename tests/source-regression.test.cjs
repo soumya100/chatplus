@@ -1308,3 +1308,15 @@ test("direct history uses bounded indexed pagination and separate retention",()=
   assert.match(browser,/readDirectMessagePage/);
   assert.match(ui,/Encrypted history pagination/);
 });
+
+
+test("foreground direct maintenance preserves ambiguous journals and rechecks rotation under native lock",()=>{
+  const browser=read("src/lib/e2ee/browser-enrollment.ts");
+  const ui=read("src/components/Chat/ExperimentalConversation.tsx");
+  assert.match(browser,/if\(pending\)return "Pending ciphertext preserved/);
+  assert.match(browser,/recover:false,[\s\S]*?claimKey/);
+  assert.match(browser,/stage:"finalizing",createdAt:Date.now\(\),roomId,recipients:snapshot/);
+  assert.match(browser,/protectedKind/);
+  assert.match(browser,/activationId,\{automatic:true,signal\}/);
+  assert.match(ui,/Date.now\(\)-lastMaintenance.current>=60000/);
+});

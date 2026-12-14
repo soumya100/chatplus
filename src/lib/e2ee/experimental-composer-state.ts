@@ -24,3 +24,16 @@ export function experimentalComposerState(input:{identity:Identity;peer:Identity
 export function matchesPendingDraft(state:ExperimentalComposerState,attemptId:string|null){
   return Boolean(attemptId&&state.kind==="retry"&&state.eventId===attemptId)
 }
+
+// Proactive rotation leaves headroom before the native 100-message limit.
+// Missing, expired or mismatched markers require a new compared fanout.
+export function directRotationNeeded(marker:(Marker&{sentCount?:number})|undefined,peer:Identity[],siblings:Identity[],now:number){
+  return !marker||!Number.isFinite(marker.expiresAt)||marker.expiresAt<=now+120000||
+    !Number.isSafeInteger(marker.sentCount??0)||(marker.sentCount??0)<0||(marker.sentCount??0)>=80||
+    JSON.stringify(marker.recipients)!==JSON.stringify(peer)||JSON.stringify(marker.ownRecipients||[])!==JSON.stringify(siblings)
+}
+export function directMaintenanceDecision(input:{trusted:boolean;pending:boolean;claimInterrupted:boolean;batchDecision:"new"|"resume"|"restart"|"blocked"|"no-recovery";rotationNeeded:boolean}):"rotate"|"retrieve"|"manual"{
+  if(!input.trusted||input.claimInterrupted||input.batchDecision==="blocked"||input.batchDecision==="restart"||input.batchDecision==="no-recovery")return "manual"
+  if(input.pending)return "retrieve"
+  return input.batchDecision==="resume"||input.rotationNeeded?"rotate":"retrieve"
+}

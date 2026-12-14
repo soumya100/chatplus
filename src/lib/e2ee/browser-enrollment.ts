@@ -9,7 +9,7 @@ import { experimentalMessageRequestSchema, experimentalMessageStatement, experim
 import { SESSION_CHALLENGE_TYPE,SESSION_RECEIPT_TYPE,SESSION_CHALLENGE_TTL_MS,sessionChallengeMetadata,sessionSecretSchema,sessionEvidenceSchema,sessionCommitmentInput,sameSession,validateSessionChallenge,sessionEvidenceCurrent,sessionConfirmationCurrent,sessionConfirmationStatement,sessionConfirmationSchema,signedSessionReceiptSchema,type SessionConfirmation,type SessionEvidence,type SessionSecret } from "./session-readiness"
 import { roomKeyRecoveryDecision,type RoomKeyPacketProgress,type RoomKeyBatchStage } from "./room-key-recovery"
 import {prepareNativeOlmClaim,type OlmClaimIntent} from "./olm-claim-recovery"
-import {experimentalComposerState,type ExperimentalComposerState} from "./experimental-composer-state"
+import {experimentalComposerState,directRotationNeeded,directMaintenanceDecision,type ExperimentalComposerState} from "./experimental-composer-state"
 import {directRoomInput,directRoomContextSchema,directMessageRequestSchema,directMessageStatement,directMessageIdentity,reconstructDirectSend,validateDirectHistory,type DirectRoomContext,type DirectMessageProof,type DirectHistoryEvent} from "./direct-message-contract"
 import { DEVICE_PROBE_TYPE, DEVICE_EVENT_RETENTION_MS, deviceProbeContent, deviceEventStatement, deviceEventIdentity, deviceEventRequestSchema, validateDeviceInbox, reconstructSendProof, olmEventContent, extractOlmEnvelope, validateMultiAccountRoomKeyPackets, validateTestRoomKey, validateDirectPreparationRoomKey, type DeviceEventProof, type DeviceEnvelope, type QueuedDeviceEvent } from "./device-event-contract"
 
@@ -450,8 +450,14 @@ async function pruneJournal() {
       cursor.onsuccess = () => {
         const item = cursor.result
         if (!item) return
+        // Pending ciphertext and ambiguous native intents are durable
+        // blockers, not disposable cache entries. Expiry must never turn
+        // an uncertain send into a fresh encryption or replay.
+        let kind:unknown
+        try{kind=JSON.parse(String(item.key))[0]}catch{}
+        const protectedKind=["test-message-out","direct-message-out","test-room-out","direct-preparation-room-out","active-direct-room-out","in-processing"].includes(String(kind))
         const expiry = item.value?.expiresAt ?? Number(item.value?.createdAt) + DEVICE_EVENT_RETENTION_MS
-        if (Number.isFinite(expiry) && expiry <= Date.now()) item.delete()
+        if (!protectedKind && Number.isFinite(expiry) && expiry <= Date.now()) item.delete()
         item.continue()
       }
       tx.oncomplete = () => resolve()
@@ -547,8 +553,9 @@ export async function sendDeviceProbe(accountId: string, target: string, targetI
 // successful SDK decryption and content/identity validation, before the ACK.
 // SDK state and the journal are separate stores: a crash between them can
 // leave a replay undecryptable; fail closed instead of acknowledging it.
-export async function receiveDeviceProbes(accountId: string, target: string, targetId: string, recoverInterrupted=false,conversationAccountId?:string,directPreparation=false,directActivationId?:string) {
+export async function receiveDeviceProbes(accountId: string, target: string, targetId: string, recoverInterrupted=false,conversationAccountId?:string,directPreparation=false,directActivationId?:string,signal?:AbortSignal) {
   const result = await withRegisteredBrowser(accountId, async (scope, identity, _devices, machine, version) => {
+    signal?.throwIfAborted()
     const {peer, user, device, context} = await matchedDiagnosticDevice(machine,scope,identity,_devices,accountId,version,target,targetId)
     const sibling=target===accountId
     if(conversationAccountId&&(!sibling||conversationAccountId===accountId))throw new Error("Invalid sibling conversation scope.")
@@ -566,6 +573,7 @@ export async function receiveDeviceProbes(accountId: string, target: string, tar
     const page = validateDeviceInbox(raw, accountId, identity, target, peer,generation,Date.now(),conversationAccountId,directPreparationId,directActivationId)
     let count = 0
     for (const event of page.events) {
+      signal?.throwIfAborted()
       await verifyIncomingProbe(event, peer)
       if(active){
         await activeDirectRoomContext(accountId,roomPeer,active.activationId,generation)
@@ -678,7 +686,7 @@ export async function receiveDeviceProbes(accountId: string, target: string, tar
     }
     if(recoverInterrupted)return "No interrupted test event found in the current inbox page. Retrieve test events normally."
     return count + (active?" active direct key event(s) processed and acknowledged.":prepared?" direct preparation key event(s) processed and acknowledged.":" encrypted test event(s) processed and acknowledged.") + (page.hasMore ? " More events remain; retrieve again." : "")
-  })
+  },Boolean(signal),signal)
   if (result === null) throw new Error("Register this browser first.")
   return result
 }
@@ -731,8 +739,11 @@ function recipientSnapshot(devices: PeerDevice[]) {
 // Test namespace only, never invoked by normal message send. Every explicit
 // new exchange rotates the outbound test session. All SDK requests are checked
 // before storing or transmitting any packet, including unexpected cached devices.
-export async function shareExperimentalRoomKey(accountId: string, target: string, recoverInterrupted=false,directPreparation=false,directActivationId?:string) {
+export async function shareExperimentalRoomKey(accountId: string, target: string, recoverInterrupted=false,directPreparation=false,directActivationId?:string,options?:{automatic?:boolean;signal?:AbortSignal}) {
+  const signal=options?.signal
+  if(options?.automatic&&(!directActivationId||directPreparation||recoverInterrupted))throw Error("Invalid automatic rotation scope.")
   const result = await withRegisteredBrowser(accountId, async (scope, identity, _devices, machine, version) => {
+    signal?.throwIfAborted()
     await assertOlmClaimSettled(scope,identity.deviceId,target)
     await assertOlmClaimSettled(scope,identity.deviceId,accountId)
     const sdk = await import("@matrix-org/matrix-sdk-crypto-wasm")
@@ -782,6 +793,14 @@ export async function shareExperimentalRoomKey(accountId: string, target: string
     const markerKey=JSON.stringify([activeRoom||prepared?"direct-preparation-session":"test-session",scope,identity.deviceId,target,roomId])
     let batch = await journalRead<RoomKeyBatch>(key)
     const decision=roomKeyRecoveryDecision(batch,recoverInterrupted)
+    if(options?.automatic){
+      // Recheck under the same Web Lock that owns native mutations.
+      // Another tab may have sent or rotated since foreground inspection.
+      const pending=await journalRead<PendingTestMessage>(JSON.stringify(["direct-message-out",scope,identity.deviceId,target,roomId]))
+      if(pending)return "Pending ciphertext preserved; automatic rotation deferred."
+      const marker=await journalRead<TestSessionMarker>(markerKey)
+      if(decision==="new"&&!directRotationNeeded(marker,snapshot,ownSnapshot,Date.now()))return "Direct session is current."
+    }
     if(decision==="no-recovery")throw new Error("No interrupted test room-key exchange exists.")
     if(decision==="blocked")throw new Error("Room-key exchange was interrupted. Recover the exchange explicitly to rotate a fresh test session.")
     if(decision==="restart"){
@@ -793,10 +812,45 @@ export async function shareExperimentalRoomKey(accountId: string, target: string
     }
     if (batch && (batch.roomId !== roomId || JSON.stringify(batch.recipients) !== JSON.stringify(snapshot)||JSON.stringify(batch.ownRecipients||[])!==JSON.stringify(ownSnapshot))) throw new Error("Pending test room-key recipient set changed. Recover the exchange to rotate for the current devices.")
     if (!batch) {
+      if(activeRoom&&options?.automatic){
+        // Claim only fresh missing sessions, using the established per-account
+        // native journal. Existing ambiguous claims were rejected above.
+        for(const entry of [{account:target,user:directory.user,devices:snapshot,expected:directory.devices,generation},...(ownSnapshot.length?[{account:accountId,user:ownUser,devices:ownSnapshot,expected:active,generation:""}]:[])]){
+          signal?.throwIfAborted()
+          const claimKey=olmClaimKey(scope,identity.deviceId,entry.account)
+          await prepareNativeOlmClaim({
+            generation:entry.generation,recover:false,
+            read:()=>journalRead<OlmClaimIntent>(claimKey),write:intent=>journalWrite(claimKey,intent),
+            missing:()=>machine.getMissingSessions([new sdk.UserId(entry.user)]),
+            claim:async pending=>{
+              const body=JSON.parse(pending.body)
+              const requested=body.one_time_keys?.[entry.user]
+              if(!requested||Object.keys(body.one_time_keys).length!==1||!Object.keys(requested).length||Object.entries(requested).some(([id,algorithm])=>algorithm!=="signed_curve25519"||!entry.devices.some(d=>d.deviceId===id)))throw Error("Unexpected automatic prekey recipient.")
+              const claimed:Record<string,unknown>=Object.create(null)
+              for(const id of Object.keys(requested)){
+                signal?.throwIfAborted()
+                claimed[id]=validatePrekeyClaim(await signedDistribution(machine,scope,accountId,version,identity.deviceId,entry.account,entry.generation,"claim",id),entry.user,id)
+              }
+              return JSON.stringify({one_time_keys:{[entry.user]:claimed},failures:{}})
+            },
+            beforeApply:async()=>{
+              signal?.throwIfAborted()
+              validateOwnDeviceDirectory(await signedDistribution(machine,scope,accountId,version,identity.deviceId,entry.account,entry.generation,"query"),entry.user,entry.expected)
+              await assertRoomCurrent()
+              await journalWrite(markerKey,undefined)
+            },
+            apply:(pending,response)=>machine.markRequestAsSent(pending.id!,pending.type,response)
+          })
+        }
+      }
       if (await machine.getMissingSessions(users)) throw new Error("Prepare peer and sibling sessions before exchanging a test room key.")
+      signal?.throwIfAborted()
       const room = new sdk.RoomId(roomId)
       if(!activeRoom&&decision!=="restart")await readinessMaintenance(machine,scope,accountId,version,identity,target,generation,"invalidate")
       await journalWrite(markerKey,undefined)
+      // Persist a blocking intent before native invalidate/share. A crash
+      // before the complete packet journal must not auto-repeat native work.
+      await journalWrite(key,{version:2,stage:"finalizing",createdAt:Date.now(),roomId,recipients:snapshot,ownRecipients:ownSnapshot,packets:[]})
       await machine.invalidateGroupSession(room)
       const settings = new sdk.EncryptionSettings()
       settings.historyVisibility = sdk.HistoryVisibility.Joined
@@ -811,9 +865,11 @@ export async function shareExperimentalRoomKey(accountId: string, target: string
       await journalWrite(key,batch)
     }
     for (const packet of batch.packets) {
+      signal?.throwIfAborted()
       if(packet.progress==="marked")continue
       if(packet.progress!=="queued")throw new Error("Ambiguous native room-key delivery. Recover the exchange explicitly.")
       for (const recipient of packet.recipients) {
+        signal?.throwIfAborted()
         const packetUser=recipient.user||directory.user
         const ownPacket=packetUser===ownUser
         if(!ownPacket&&packetUser!==directory.user)throw new Error("Unexpected stored room-key user.")
@@ -833,6 +889,7 @@ export async function shareExperimentalRoomKey(accountId: string, target: string
       packet.progress="marked"
       await journalWrite(key,batch)
     }
+    signal?.throwIfAborted()
     await assertRoomCurrent()
     // A crash during marker creation also requires explicit session rotation.
     batch.stage="finalizing"
@@ -843,17 +900,17 @@ export async function shareExperimentalRoomKey(accountId: string, target: string
     if(marker.device_id!==identity.deviceId||marker.sender_key!==identity.curve25519)throw new Error("Unexpected native room-key marker identity.")
     await assertRoomCurrent()
     // Publish the marker and retire the batch in one local transaction.
-    await journalUpdate([[markerKey,{sessionId:marker.session_id,recipients:snapshot,ownRecipients:ownSnapshot,expiresAt:Date.now()+3600000}],[key,undefined]])
+    await journalUpdate([[markerKey,{sessionId:marker.session_id,recipients:snapshot,ownRecipients:ownSnapshot,expiresAt:Date.now()+3600000,sentCount:0}],[key,undefined]])
     if(activeRoom)return "Rotated direct pilot room key queued for "+(snapshot.length+ownSnapshot.length)+" compared devices. Recipient import is not confirmed."
     return (prepared?"Separate direct preparation room key queued for ":"Rotated experimental room key queued for ") + (snapshot.length+ownSnapshot.length) + " compared device(s). Recipient import is not confirmed; chat encryption remains inactive."
-  })
+  },Boolean(signal),signal)
   if (result === null) throw new Error("Register this browser first.")
   return result
 }
 
 
 type PendingTestMessage=Pick<ExperimentalSend,"eventId"|"createdAt"|"recipients"|"ownRecipients"|"content">
-type TestSessionMarker={sessionId:string;recipients:ReturnType<typeof recipientSnapshot>;ownRecipients?:ReturnType<typeof recipientSnapshot>;expiresAt:number}
+type TestSessionMarker={sessionId:string;recipients:ReturnType<typeof recipientSnapshot>;ownRecipients?:ReturnType<typeof recipientSnapshot>;expiresAt:number;sentCount?:number}
 export type TestMessageView={id:string;sequence:number;createdAt:number;outgoing:boolean;body:string|null;status:"decrypted"|"unavailable"}
 
 async function experimentalMessageRequest(machine:Machine,scope:string,actor:string,version:number,identity:EnrollmentPublicIdentity,target:string,roomId:string,action:"send"|"history",fields:Partial<PendingTestMessage>&{after?:number},signal?:AbortSignal){
@@ -888,6 +945,34 @@ async function directCiphertextRequest(machine:Machine,scope:string,actor:string
 
 // A new send requires a completed room-key fanout marker. A retry must
 // explicitly reuse the exact journalled ciphertext and event ID, not new text.
+// One foreground operation per maintenance tick. Never automatically
+// discard, reset an ambiguous ratchet, or retry user messages.
+export async function maintainDirectSession(accountId:string,target:string,activationId:string,round:number,signal?:AbortSignal){
+  const plan=await withRegisteredBrowser(accountId,async(scope,identity,devices,machine,version)=>{
+    const directory=await queryPeer(machine,scope,identity,accountId,version,target,signal)
+    const direct=await activeDirectRoomContext(accountId,target,activationId,directory.context.generation,signal)
+    const peers=directory.devices.filter(d=>d.comparison==="matched")
+    const pins=await readPins(scope,identity.deviceId)
+    const siblings=devices.filter(d=>d.revokedAt===null&&d.deviceId!==identity.deviceId)
+    const compared:PeerDevice[]=siblings.map(d=>({...d,comparison:comparisonStatus(d,pins.find(p=>p.deviceId===d.deviceId))})).filter(d=>d.comparison==="matched")
+    const pending=await journalRead<PendingTestMessage>(JSON.stringify(["direct-message-out",scope,identity.deviceId,target,direct.roomId]))
+    const marker=await journalRead<TestSessionMarker>(JSON.stringify(["direct-preparation-session",scope,identity.deviceId,target,direct.roomId]))
+    const batch=await journalRead<RoomKeyBatch>(JSON.stringify(["active-direct-room-out",scope,identity.deviceId,target,direct.roomId]))
+    const claimInterrupted=Boolean(await journalRead<OlmClaimIntent>(olmClaimKey(scope,identity.deviceId,target))||await journalRead<OlmClaimIntent>(olmClaimKey(scope,identity.deviceId,accountId)))
+    const decision=directMaintenanceDecision({trusted:peers.length>0&&peers.length===directory.devices.length&&compared.length===siblings.length,pending:pending!==undefined,claimInterrupted,batchDecision:roomKeyRecoveryDecision(batch,false),rotationNeeded:directRotationNeeded(marker,recipientSnapshot(peers),recipientSnapshot(compared),Date.now())})
+    const recipients=[...peers.map(d=>({account:target,deviceId:d.deviceId,conversation:undefined})),...compared.map(d=>({account:accountId,deviceId:d.deviceId,conversation:target}))]
+    return {decision,recipient:recipients.length?recipients[Math.abs(round)%recipients.length]:undefined}
+  },true,signal)
+  signal?.throwIfAborted()
+  if(!plan||plan.decision==="manual")return "manual" as const
+  if(plan.decision==="rotate"){
+    await shareExperimentalRoomKey(accountId,target,false,false,activationId,{automatic:true,signal})
+    return "rotated" as const
+  }
+  if(plan.recipient)await receiveDeviceProbes(accountId,plan.recipient.account,plan.recipient.deviceId,false,plan.recipient.conversation,false,activationId,signal)
+  return "retrieved" as const
+}
+
 export async function inspectExperimentalComposer(accountId:string,target:string,signal?:AbortSignal,directActivationId?:string):Promise<ExperimentalComposerState>{
   const result=await withRegisteredBrowser(accountId,async(scope,identity,devices,machine,version)=>{
     await assertOlmClaimSettled(scope,identity.deviceId,target)
@@ -905,6 +990,7 @@ export async function inspectExperimentalComposer(accountId:string,target:string
       if(pending&&(!pending.ownRecipients||pending.createdAt<direct.activatedAt))return {kind:"blocked",reason:"Pending ciphertext is not valid for this cutover."} as const
       await activeDirectRoomContext(accountId,target,direct.activationId,direct.generation,signal)
     }else if(await experimentalRoomId(accountId,target,signal)!==roomId)throw new Error("Conversation changed.")
+    if(direct&&!pending&&directRotationNeeded(marker,peer,siblings,Date.now()))return {kind:"blocked",reason:"Direct session needs rotation. Foreground maintenance will attempt a safe exchange; check Security settings if it remains blocked."} as const
     return experimentalComposerState({identity,peer,siblings,pending,marker,now:Date.now(),retentionMs:EXPERIMENTAL_MESSAGE_RETENTION_MS})
   },Boolean(signal),signal)
   signal?.throwIfAborted()
@@ -937,6 +1023,7 @@ export async function sendExperimentalMessage(accountId:string,target:string,tex
     if(readiness.kind==="blocked")throw new Error(readiness.reason)
     signal?.throwIfAborted()
     if(!pending){
+      if(direct&&directRotationNeeded(marker,snapshot,ownSnapshot,Date.now()))throw Error("Direct room requires a fresh session before sending.")
       if(!marker||readiness.kind!=="ready")throw new Error("Rotate and exchange a test room key for all current devices first.")
       const eventId=options?.eventId??hex(crypto.getRandomValues(new Uint8Array(16)))
       const body=testMessageContent.parse({msgtype:"m.text",body:text?.trim(),chatplus_event_id:eventId})
@@ -947,7 +1034,10 @@ export async function sendExperimentalMessage(accountId:string,target:string,tex
         throw new Error(direct?"Direct session changed. Pilot sending is paused pending supported key recovery.":"SDK session changed. Rotate the test room key before sending.")
       }
       pending={eventId,createdAt:Date.now(),recipients:snapshot,ownRecipients:ownSnapshot,content}
-      await journalWrite(key,pending)
+      // Commit ciphertext and the rotation counter together; never
+      // advance the visible send state without durable ciphertext.
+      if(direct)await journalUpdate([[key,pending],[markerKey,{...marker,sentCount:(marker.sentCount??0)+1}]])
+      else await journalWrite(key,pending)
     }
     if(pending.createdAt+EXPERIMENTAL_MESSAGE_RETENTION_MS<=Date.now()) throw new Error("Pending encrypted message expired.")
     if(JSON.stringify(pending.recipients)!==JSON.stringify(snapshot)||JSON.stringify(pending.ownRecipients||[])!==JSON.stringify(ownSnapshot)||pending.content.device_id!==identity.deviceId||pending.content.sender_key!==identity.curve25519) throw new Error("Pending encrypted message has a different recipient roster; it cannot be sent.")

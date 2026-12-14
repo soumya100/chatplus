@@ -25,3 +25,17 @@ test("failed compose can clear only the draft matching its durable ciphertext",(
   assert.equal(matches(state(base),"pending"),false);
   assert.equal(matches(state({...base,pending,now:1900}),"pending"),false);
 });
+
+
+test("direct maintenance never rotates pending ciphertext or automatically recovers ambiguous native work",()=>{
+  const {directRotationNeeded:rotate,directMaintenanceDecision:decide}=mod.exports;
+  const marker={...base.marker,expiresAt:1000000,sentCount:79};
+  assert.equal(rotate(marker,peer,siblings,1000),false);
+  for(const m of [undefined,{...marker,sentCount:80},{...marker,expiresAt:121000},{...marker,recipients:[]},{...marker,sentCount:-1}])assert.equal(rotate(m,peer,siblings,1000),true);
+  const plan={trusted:true,pending:false,claimInterrupted:false,batchDecision:"new",rotationNeeded:true};
+  assert.equal(decide(plan),"rotate");
+  assert.equal(decide({...plan,pending:true}),"retrieve");
+  assert.equal(decide({...plan,rotationNeeded:false}),"retrieve");
+  assert.equal(decide({...plan,batchDecision:"resume",rotationNeeded:false}),"rotate");
+  for(const override of [{trusted:false},{claimInterrupted:true},{batchDecision:"blocked"},{batchDecision:"restart"}])assert.equal(decide({...plan,...override}),"manual");
+});
