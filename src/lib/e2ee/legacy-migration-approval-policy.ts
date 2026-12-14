@@ -37,3 +37,16 @@ export function verifyLegacyMigrationApprovals(rawBatch:unknown,rawApprovals:unk
     return true
   }catch{return false}
 }
+
+// Used only with a server-loaded challenge and an atomic current-state check.
+export function verifyLegacyMigrationParticipantApproval(rawBatch:unknown,rawApproval:unknown,actor:string,authVersion:number){
+  try{
+    const b=legacyMigrationBatchSchema.parse(rawBatch),a=legacyMigrationApprovalSchema.parse(rawApproval)
+    const p=b.participants.find(p=>p.accountId===actor)
+    if(!p||a.accountId!==actor||a.deviceId!==p.deviceId||p.authVersion!==authVersion)return false
+    const bytes=Buffer.from(a.signature,"base64")
+    if(bytes.length!==64||bytes.toString("base64").replace(/=+$/,"")!==a.signature)return false
+    const pub=createPublicKey({key:{kty:"OKP",crv:"Ed25519",x:Buffer.from(p.ed25519,"base64").toString("base64url")},format:"jwk"})
+    return verify(null,Buffer.from(legacyMigrationApprovalStatement(b,actor)),pub,bytes)
+  }catch{return false}
+}
