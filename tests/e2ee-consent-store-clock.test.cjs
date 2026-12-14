@@ -17,9 +17,11 @@ test("consent script measures expiry using Redis TIME", () => {
   assert.match(script[1], /deadline<=now/);
 });
 
-test("consent activation remains disabled until security gates are implemented", () => {
+test("only explicit staging cutover can create a permanent latch, never delete or expire it", () => {
   assert.match(script[1], /activationAllowed=false,encryptionActive=false/);
-  assert.doesNotMatch(script[1], /redis\.call\("SET",KEYS\[9\]/);
+  assert.match(script[1], /action=="commit-staging-pilot" and not stagingPilot/);
+  assert.equal((script[1].match(/redis\.call\("SET",KEYS\[9\],policy,"NX"\)/g)||[]).length,1);
+  assert.doesNotMatch(script[1], /redis\.call\("(?:DEL|EXPIRE|PEXPIRE)",KEYS\[9\]/);
 });
 
 test("signed consent freshness is checked before replay nonce consumption", () => {

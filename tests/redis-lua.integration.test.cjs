@@ -1803,3 +1803,78 @@ test("active direct key transport requires the exact permanent policy and curren
   assert.equal((await call("send","friendship-changed"))[0],0);
   assert.equal(await redis(["GET","policy"]),policy);
 });
+
+
+test("staging cutover requires both explicit approvals and atomically creates one permanent latch",{skip:!enabled},async()=>{
+  await redis(["FLUSHDB"]);
+  const script=lua("src/lib/e2ee/consent-store.ts","consentAtomic");
+  const a={deviceId:"alice-device",ed25519:"sign-a",curve25519:"curve-a",revokedAt:null},b={deviceId:"bob-device",ed25519:"sign-b",curve25519:"curve-b",revokedAt:null};
+  const pub=({deviceId,ed25519,curve25519})=>({deviceId,ed25519,curve25519});
+  const index=[];
+  for(const [account,version,d] of [["alice",2,a],["bob",3,b]]){
+    await redis(["SET","staging:user:"+account,JSON.stringify({id:account,auth:{sessionVersion:version}})]);
+    await redis(["HSET","staging:registry:"+account,d.deviceId,JSON.stringify(d)]);
+    index.push({accountId:account,deviceId:d.deviceId,matrixUser:"@"+account+":test"});
+    await redis(["SET","staging:bundle:"+d.deviceId,JSON.stringify({device_keys:{user_id:"@"+account+":test",device_id:d.deviceId,keys:{["ed25519:"+d.deviceId]:d.ed25519,["curve25519:"+d.deviceId]:d.curve25519}}})]);
+  }
+  await redis(["SADD","staging:friends:alice","bob"]);await redis(["SADD","staging:friends:bob","alice"]);
+  const generation="a".repeat(64),offer="c".repeat(32),room="!chatplus-direct-"+"d".repeat(64)+":chatplus.invalid";
+  await redis(["SET","staging:generation",generation]);
+  async function call(action,nonce,{actor="alice",batch=[],directId="",revision="",gate="staging-only",unprefixed=false,expectedRoom=room}={}){
+    const peer=actor==="alice"?"bob":"alice",own=actor==="alice"?a:b,other=actor==="alice"?b:a;
+    const keys=["user:"+actor,"user:"+peer,"registry:"+actor,"registry:"+peer,"friends:"+actor,"friends:"+peer,"nonce:"+nonce,"consent","policy","generation","legacy:a","legacy:b","outbox:a","outbox:b",...index.map(d=>"bundle:"+d.deviceId),"upload"].map(key=>"staging:"+key);
+    if(unprefixed)keys[8]="policy";
+    const args=[actor,peer,actor==="alice"?"2":"3",own.deviceId,own.ed25519,own.curve25519,action,String(Date.now()),offer,JSON.stringify([pub(own)]),JSON.stringify([pub(other)]),"86400000",JSON.stringify(index),generation,JSON.stringify(batch),"test-room",require("node:crypto").randomBytes(16).toString("hex"),"[]",revision,directId,directId?expectedRoom:"",gate];
+    const [status,body]=(await evalLua(script,keys,args)).split("\n");return [Number(status),JSON.parse(body)];
+  }
+  assert.equal((await call("propose","propose"))[0],1);
+  const accepted=(await call("accept","accept",{actor:"bob"}))[1];
+  const candidate=accepted.directPreparationId,epoch=accepted.readinessEpoch;
+  const proof=(sender,recipient,version)=>({readinessEpoch:epoch,generation,roomId:room,sessionId:"session-"+sender.deviceId,senderDeviceId:sender.deviceId,recipientDeviceId:recipient.deviceId,sender:pub(sender),recipient:pub(recipient),recipientAuthVersion:version,signedAt:Date.now(),expiresAt:Date.now()+300000});
+  assert.equal((await call("attest","a-proof",{directId:candidate,batch:[proof(a,b,3)]}))[0],1);
+  const complete=(await call("attest","b-proof",{actor:"bob",directId:candidate,batch:[proof(b,a,2)]}))[1];
+  let revision=complete.activationPreparation.revision;
+  const approve=async()=>{
+    assert.equal((await call("approve-preparation","a-prep-"+revision,{revision}))[0],1);
+    const both=(await call("approve-preparation","b-prep-"+revision,{actor:"bob",revision}))[1];
+    assert.equal(both.pilotCutover.eligible,true);
+  };
+  const commit=(nonce,options={})=>call("commit-staging-pilot",nonce,{revision,directId:candidate,...options});
+  assert.equal(complete.pilotCutover.eligible,false);
+  // A fresh attempt before preparation approvals fails and invalidates the snapshot.
+  assert.equal((await commit("missing-prep"))[0],-5);
+  revision=(await call("status","new-revision"))[1].activationPreparation.revision;
+  await approve();
+  assert.equal(await redis(["EXISTS","staging:policy"]),"0");
+  assert.equal((await commit("flag-off",{gate:""}))[0],0);
+  assert.equal((await commit("unprefixed",{unprefixed:true}))[0],0);
+  assert.equal(await redis(["EXISTS","policy"]),"0");
+  assert.equal((await commit("wrong-candidate",{directId:"f".repeat(32)}))[0],-2);
+  assert.equal((await commit("wrong-room",{expectedRoom:"wrong"}))[0],-3);
+  const first=(await commit("alice-commit"))[1];
+  assert.equal(first.pilotCutover.approvedByMe,true);
+  assert.equal(first.pilotCutover.committed,false);
+  assert.equal((await commit("alice-repeat"))[1].pilotCutover.approvedByPeer,false);
+  assert.equal(await redis(["EXISTS","staging:policy"]),"0");
+  await redis(["ZADD","staging:legacy:b","1","legacy"]);
+  assert.equal((await commit("blocked",{actor:"bob"}))[0],-5);
+  assert.equal(await redis(["ZCARD","staging:legacy:b"]),"1");
+  assert.equal(await redis(["EXISTS","staging:policy"]),"0");
+  await redis(["ZREM","staging:legacy:b","legacy"]);
+  revision=(await call("status","after-blocker"))[1].activationPreparation.revision;
+  await approve();
+  assert.equal((await commit("second-first",{actor:"bob"}))[1].pilotCutover.committed,false);
+  const final=(await commit("last"))[1];
+  assert.equal(final.pilotCutover.committed,true);
+  assert.equal(final.plaintextBlocked,true);
+  assert.equal(final.encryptionActive,false);
+  const raw=await redis(["GET","staging:policy"]);
+  const policy=JSON.parse(raw.slice("chatplus-e2ee-direct-v1:".length));
+  assert.equal(policy.activationId,candidate);
+  assert.equal(policy.roomId,room);
+  assert.deepEqual(policy.participants,["alice","bob"]);
+  assert.equal(await redis(["TTL","staging:policy"]),"-1");
+  assert.equal((await commit("repeat-after-commit"))[0],-4);
+  assert.equal((await call("cancel","cancel-after"))[0],1);
+  assert.equal(await redis(["GET","staging:policy"]),raw);
+});

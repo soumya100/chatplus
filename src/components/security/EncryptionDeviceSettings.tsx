@@ -32,6 +32,7 @@ function SessionEncryptionDeviceSettings({sessionIdentity}:{sessionIdentity:stri
   const [sasDevice,setSasDevice]=useState("")
   const [consent,setConsent]=useState<ConsentStatus|null>(null)
   const [consentConfirmed,setConsentConfirmed]=useState(false)
+  const [pilotConfirmed,setPilotConfirmed]=useState(false)
   const [testText,setTestText]=useState("")
   const [testMessages,setTestMessages]=useState<TestMessageView[]>([])
   const [keyInventory, setKeyInventory] = useState("")
@@ -173,20 +174,22 @@ function SessionEncryptionDeviceSettings({sessionIdentity}:{sessionIdentity:stri
     } finally { setBusy(false) }
   }
 
-  async function consentAction(action:"status"|"propose"|"accept"|"cancel"|"attest"|"approve-preparation",directPreparation=false){
+  async function consentAction(action:"status"|"propose"|"accept"|"cancel"|"attest"|"approve-preparation"|"commit-staging-pilot",directPreparation=false){
     if(!consentEnabled||busy||!accountId||!localIdentity||!peer)return
     if(action!=="status"&&!consent)return
     if((action==="propose"||action==="accept"||action==="approve-preparation")&&!consentConfirmed)return
     if(action==="approve-preparation"&&(consent?.state!=="agreed"||!consent.activationPreparation?.eligible))return
+    if(action==="commit-staging-pilot"&&(!pilotConfirmed||consent?.state!=="agreed"||!consent.pilotCutover?.eligible||!consent.directPreparationId))return
     if((action==="accept"||action==="cancel")&&(!consent||consent.state==="none"))return
     setBusy(true)
     setError("")
     setMessage("")
     try{
-      const next=await experimentalConsent(accountId,peer,action,consent&&consent.state!=="none"?consent.offerId:undefined,consent?.generation,consent?.state==="agreed"?consent.activationPreparation?.revision:undefined,directPreparation)
+      const next=await experimentalConsent(accountId,peer,action,consent&&consent.state!=="none"?consent.offerId:undefined,consent?.generation,consent?.state==="agreed"?consent.activationPreparation?.revision:undefined,directPreparation,consent?.state==="agreed"?consent.directPreparationId:undefined)
       setConsent(next)
       setConsentConfirmed(false)
-      setMessage(action==="approve-preparation"&&next.state==="agreed"?(next.activationPreparation?.bothApproved?"Both participants approved the preparation snapshot. Encryption is still inactive.":"Preparation approval recorded for two minutes. Encryption is still inactive."):next.state==="agreed"?"Mutual consent recorded. Conversation encryption is not active.":action==="propose"?"Consent proposal recorded. Waiting for the other participant.":action==="cancel"?"Experimental consent withdrawn.":"Consent status refreshed.")
+      setPilotConfirmed(false)
+      setMessage(action==="commit-staging-pilot"&&next.state==="agreed"?(next.pilotCutover?.committed?"Staging pilot reserved permanently. Open the conversation to use its synthetic ciphertext composer.":"Irreversible staging approval recorded. Waiting for the other participant."):action==="approve-preparation"&&next.state==="agreed"?(next.activationPreparation?.bothApproved?"Both participants approved the preparation snapshot. Encryption is still inactive.":"Preparation approval recorded for two minutes. Encryption is still inactive."):next.state==="agreed"?"Mutual consent recorded. Conversation encryption is not active.":action==="propose"?"Consent proposal recorded. Waiting for the other participant.":action==="cancel"?"Experimental consent withdrawn.":"Consent status refreshed.")
     }catch(cause){
       setConsent(null)
       setConsentConfirmed(false)
@@ -364,7 +367,7 @@ function SessionEncryptionDeviceSettings({sessionIdentity}:{sessionIdentity:stri
           <p className="text-sm font-semibold">Peer device comparison</p>
           <p className="text-xs text-slate-500 dark:text-zinc-400">Compare public keys directly with your friend through an independent trusted channel. No chat messages are sent. When device events are enabled, compared devices can exchange fixed diagnostics and isolated test-room keys after session preparation.</p>
           <label htmlFor="e2ee-peer" className="block text-sm font-medium">Friend</label>
-          <select id="e2ee-peer" value={peer} disabled={busy} onChange={event => { setPeer(event.target.value); setActiveDirect(null); setConsent(null); setConsentConfirmed(false); setTestText(""); setTestMessages([]); setPeerDevices([]); setPeerDevice(""); setRemoteCode(""); setRemoteConfirmed(false) }} className="w-full rounded-xl border border-slate-300 bg-transparent px-3 py-2 text-sm dark:border-zinc-700">
+          <select id="e2ee-peer" value={peer} disabled={busy} onChange={event => { setPeer(event.target.value); setActiveDirect(null); setConsent(null); setConsentConfirmed(false); setPilotConfirmed(false); setTestText(""); setTestMessages([]); setPeerDevices([]); setPeerDevice(""); setRemoteCode(""); setRemoteConfirmed(false) }} className="w-full rounded-xl border border-slate-300 bg-transparent px-3 py-2 text-sm dark:border-zinc-700">
             <option value="">Select friend</option>
             {friends.map(friend => <option key={friend.id} value={friend.id}>{friend.name}</option>)}
           </select>
@@ -442,6 +445,13 @@ function SessionEncryptionDeviceSettings({sessionIdentity}:{sessionIdentity:stri
               <p className="text-xs">{consent.activationPreparation.eligible?"Server checks passed at last refresh.":"Server checks are incomplete."} Your approval: {consent.activationPreparation.approvedByMe?"recorded":"pending"} · Peer approval: {consent.activationPreparation.approvedByPeer?"recorded":"pending"}</p>
               <label className="flex items-start gap-2 text-sm"><input type="checkbox" checked={consentConfirmed} disabled={busy||!consent.activationPreparation.eligible} onChange={event=>setConsentConfirmed(event.target.checked)}/>I approve this preparation snapshot only, not activation.</label>
               <button type="button" disabled={busy||!consentConfirmed||!consent.activationPreparation.eligible||consent.activationPreparation.approvedByMe} onClick={()=>void consentAction("approve-preparation")} className="min-h-[44px] rounded-xl border px-3 text-sm font-medium disabled:opacity-50">Approve preparation snapshot</button>
+              {consent.pilotCutover&&<div className="space-y-2 rounded-xl border border-amber-300 p-3">
+                <p className="text-sm font-semibold">Irreversible staging-only cutover</p>
+                <p className="text-xs text-slate-500">Disposable QA accounts only. Both participants must explicitly approve this exact snapshot. Plaintext and legacy history will be permanently blocked for this pair. Pilot storage is limited to seven days and 64 messages; no live user data.</p>
+                <p className="text-xs">Your cutover approval: {consent.pilotCutover.approvedByMe?"recorded":"pending"} · Peer: {consent.pilotCutover.approvedByPeer?"recorded":"pending"}</p>
+                <label className="flex items-start gap-2 text-sm"><input type="checkbox" checked={pilotConfirmed} disabled={busy||!consent.pilotCutover.eligible} onChange={event=>setPilotConfirmed(event.target.checked)}/>I explicitly approve permanently blocking plaintext for this disposable staging conversation.</label>
+                <button type="button" disabled={busy||!pilotConfirmed||!consent.pilotCutover.eligible||consent.pilotCutover.approvedByMe} onClick={()=>void consentAction("commit-staging-pilot")} className="min-h-[44px] rounded-xl border border-amber-500 px-3 text-sm font-semibold disabled:opacity-50">Approve irreversible staging cutover</button>
+              </div>}
             </div>}
             {consent?.state==="agreed"&&!consent.plaintextBlocked&&<div className="space-y-1"><button type="button" disabled={busy} onClick={()=>void consentAction("attest")} className="min-h-[44px] rounded-xl border px-3 text-sm font-medium disabled:opacity-50">Submit signed session readiness</button><p className="text-xs text-slate-500">After mutual consent, finish all test key exchanges on both accounts first. Then challenge every peer and sibling device and submit from each registered device. Any rotation or recovery resets readiness for both accounts. This is preparation only.</p></div>}
             {consent && consent.state!=="none" && <button type="button" disabled={busy} onClick={()=>void consentAction("cancel")} className="min-h-[44px] rounded-xl border px-3 text-sm font-medium disabled:opacity-50">Withdraw consent</button>}

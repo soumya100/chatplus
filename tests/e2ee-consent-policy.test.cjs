@@ -126,3 +126,26 @@ test("direct readiness binds the candidate and rejects experimental confirmation
   assert.equal(p.verifyReadinessConfirmations(origin,"alice",{...signed,directPreparationId:undefined},own,[peer],now),false);
   assert.equal(p.verifyConsent(origin,"alice",2,{...signed,directPreparationId:undefined},own,now),false);
 });
+
+
+test("staging cutover is explicit, account-pair restricted and never authorized by a preparation signature",()=>{
+  const {stagingCutoverAllowed:allowed}=load("src/lib/e2ee/staging-cutover-policy.ts");
+  const origin="https://chatplus-git-staging-soumya100s-projects.vercel.app";
+  const env={REDIS_KEY_PREFIX:"staging:",VERCEL_ENV:"preview",VERCEL_GIT_COMMIT_REF:"staging",CHATAPP_STAGING_CONFIRMATION:"staging-only",E2EE_STAGING_CUTOVER_PAIR:"alice,bob"};
+  for(const flag of ["E2EE_DEVICE_REGISTRY_ENABLED","E2EE_KEY_DISTRIBUTION_ENABLED","E2EE_DEVICE_EVENTS_ENABLED","E2EE_EXPERIMENTAL_MESSAGES_ENABLED","E2EE_CONSENT_ENABLED","E2EE_DIRECT_CIPHERTEXT_PILOT_ENABLED","E2EE_STAGING_CUTOVER_ENABLED"])env[flag]="true";
+  assert.equal(allowed(origin,"alice","bob",env),true);
+  assert.equal(allowed(origin,"bob","alice",env),true);
+  for(const change of [{REDIS_KEY_PREFIX:""},{VERCEL_ENV:"production"},{VERCEL_GIT_COMMIT_REF:"main"},{CHATAPP_STAGING_CONFIRMATION:""},{E2EE_STAGING_CUTOVER_ENABLED:"false"},{E2EE_DIRECT_CIPHERTEXT_PILOT_ENABLED:"false"},{E2EE_STAGING_CUTOVER_PAIR:"alice,bob,charlie"},{E2EE_STAGING_CUTOVER_PAIR:"alice,alice"}])assert.equal(allowed(origin,"alice","bob",{...env,...change}),false);
+  assert.equal(allowed(origin,"alice","charlie",env),false);
+  assert.equal(allowed("https://chatplus.vercel.app","alice","bob",env),false);
+  assert.equal(allowed(origin,"alice","bob",{}),false);
+  const {publicKey,privateKey}=generateKeyPairSync("ed25519");
+  const own={deviceId:"alice-device",ed25519:Buffer.from(publicKey.export({format:"jwk"}).x,"base64url").toString("base64").replace(/=+$/,""),curve25519:Buffer.alloc(32,1).toString("base64").replace(/=+$/,""),revokedAt:null};
+  const now=Date.now(),request={action:"commit-staging-pilot",deviceId:own.deviceId,peerAccountId:"bob",generation:"a".repeat(64),timestamp:now,nonce:"b".repeat(64),offerId:"c".repeat(32),activationRevision:"d".repeat(32),directPreparationId:"e".repeat(32)};
+  const signed=c.consentRequestSchema.parse({...request,signature:sign(null,Buffer.from(c.consentStatement(origin,"alice",2,request)),privateKey).toString("base64").replace(/=+$/,"")});
+  assert.equal(p.verifyConsent(origin,"alice",2,signed,own,now),true);
+  assert.equal(p.verifyConsent(origin,"alice",2,{...signed,action:"approve-preparation"},own,now),false);
+  assert.equal(p.verifyConsent(origin,"alice",2,{...signed,directPreparationId:"f".repeat(32)},own,now),false);
+  assert.equal(p.verifyConsent(origin,"alice",2,{...signed,activationRevision:"f".repeat(32)},own,now),false);
+  assert.equal(c.consentRequestSchema.safeParse({...signed,directPreparationId:undefined}).success,false);
+});

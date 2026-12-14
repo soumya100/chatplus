@@ -2,7 +2,8 @@ import { createHash } from "node:crypto"
 
 // A durable deny-plaintext latch, deliberately independent of runtime
 // encryption flags. Missing means legacy; any stored value means deny.
-// No public activation or downgrade API exists at this milestone.
+// Only a separately gated disposable staging pilot may create this policy.
+// No downgrade or production activation API exists.
 export function conversationPolicyKey(chatId: string): string {
     const ids = chatId.split("--")
     const scope = !chatId.startsWith("group--") && ids.length === 2 && ids.every(Boolean)

@@ -951,7 +951,8 @@ test("experimental consent cannot activate or downgrade a conversation policy",(
   assert.match(store,/current\.proposedTo~=actor/);
   assert.match(store,/rosterMatches/);
   assert.match(store,/activationAllowed=false,encryptionActive=false/);
-  assert.doesNotMatch(store,/redis\.call\("(?:SET|DEL|EXPIRE|PEXPIRE)",KEYS\[9\]/);
+  assert.doesNotMatch(store,/redis\.call\("(?:DEL|EXPIRE|PEXPIRE)",KEYS\[9\]/);
+  assert.equal((store.match(/redis\.call\("SET",KEYS\[9\],policy,"NX"\)/g)||[]).length,1);
 });
 
 
@@ -1228,7 +1229,8 @@ test("activation preparation requires a matching signed revision and leaves the 
   assert.match(store,/current\.activationRevision~=\(ARGV\[19\] or ""\)/);
   assert.match(store,/if not eligible\(readinessSnapshot\(\)\) then/);
   assert.match(store,/current\.activationApprovals\[role\]=\{revision:|current\.activationApprovals\[role\]=\{revision=/);
-  assert.doesNotMatch(store,/redis\.call\("(?:SET|DEL|EXPIRE|PEXPIRE)",KEYS\[9\]/);
+  assert.doesNotMatch(store,/redis\.call\("(?:DEL|EXPIRE|PEXPIRE)",KEYS\[9\]/);
+  assert.equal((store.match(/redis\.call\("SET",KEYS\[9\],policy,"NX"\)/g)||[]).length,1);
 });
 
 
@@ -1280,4 +1282,15 @@ test("active direct key transport stays separate from consent preparation and pl
   assert.match(browser,/activeRoom\?"active-direct-room-out"/);
   assert.match(browser,/if\(active&&decrypted\.type!=="m.room_key"\)throw/);
   assert.match(browser,/if\(!activeRoom&&decision!=="restart"\)await readinessMaintenance/);
+});
+
+
+test("irreversible cutover requires independent bilateral approvals and staging namespace",()=>{
+  const store=read("src/lib/e2ee/consent-store.ts");
+  const route=read("src/app/api/e2ee/consent/route.ts");
+  assert.match(route,/body.action==="commit-staging-pilot"&&!stagingCutoverAllowed/);
+  assert.match(store,/string\.sub\(key,1,8\)~="staging:"/);
+  assert.match(store,/not pilotApprovalCurrent\("proposer"\) or not pilotApprovalCurrent\("acceptor"\)/);
+  assert.match(store,/current\.directAttestedRoom~=ARGV\[21\]/);
+  assert.match(store,/if not pilotEligible\(readinessSnapshot\(\)\) then return \{-5,"\{\}"\} end/);
 });
