@@ -75,3 +75,50 @@ test("browser review binds the exact transcript to both pinned devices and the a
     await assert.rejects(review(raw,context,()=>times.shift()),/expired/);
   }
 });
+
+
+test("pilot review signs only the confirmed challenge and validates the returned receipt",async()=>{
+  const file=fs.readFileSync("src/lib/e2ee/browser-enrollment.ts","utf8");
+  const start=file.indexOf('import {legacyMigrationApprovalStatement,');
+  assert.ok(start>=0);
+  const code=ts.transpileModule(file.slice(start),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText;
+  const batch=batchFor(await source.prepareLegacySourceManifest(scope,snapshot,secret));
+  const raw={batch,manifest:[a,b],approvedByMe:false,approvedByPeer:false,executionEnabled:false};
+  let fresh=raw,receipt={...raw,approvedByMe:true};
+  const requests=[],signed=[];
+  const machine={sign:async statement=>{
+    signed.push(statement);
+    return {getSignature:()=>({toBase64:()=>"mock-device-signature"})};
+  }};
+  const modules={
+    "./legacy-migration-approval":approval,
+    "./legacy-migration-manifest":{verifyLegacyReviewResponse:(r,c)=>manifest.verifyLegacyReviewResponse(r,c,()=>now)},
+    "@matrix-org/matrix-sdk-crypto-wasm":{UserId:class {},DeviceKeyId:class {}},
+  };
+  const env={
+    require:name=>modules[name],exports:{},location:{origin},document:{hidden:false},Date:{now:()=>now},
+    withRegisteredBrowser:(_,fn)=>fn("scope",participants[0],[{revokedAt:null}],machine,2),
+    queryPeer:async()=>({devices:[{...participants[1],comparison:"matched"}],context:{generation}}),
+    activeDirectRoomContext:async()=>({generation,roomId}),
+    fetch:async(_,options)=>{
+      const body=JSON.parse(options.body);
+      requests.push(body);
+      return {ok:true,json:async()=>body.action==="review"?fresh:receipt};
+    },
+  };
+  new Function(...Object.keys(env),code)(...Object.values(env));
+  const run=confirmed=>env.exports.reviewPilotHistory("alice","bob",activationId,new AbortController().signal,confirmed);
+  const reviewed=await run();
+  assert.deepEqual(requests,[{action:"review",peerAccountId:"bob"}]);
+  assert.equal(signed.length,0);
+  fresh={...raw,batch:{...batch,challenge:"f".repeat(32)}};
+  await assert.rejects(run(reviewed),/Review changed/);
+  assert.equal(signed.length,0);
+  fresh=raw;
+  assert.equal((await run(reviewed)).approvedByMe,true);
+  assert.deepEqual(signed,[approval.legacyMigrationApprovalStatement(batch,"alice")]);
+  assert.equal(requests.at(-1).challenge,batch.challenge);
+  assert.equal(requests.at(-1).approval.deviceId,participants[0].deviceId);
+  receipt={...receipt,batch:{...batch,challenge:"f".repeat(32)}};
+  await assert.rejects(run(reviewed),/not confirmed/);
+});
