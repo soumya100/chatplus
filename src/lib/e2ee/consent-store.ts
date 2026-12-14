@@ -314,7 +314,7 @@ if action=="commit-staging-pilot" then
   if not pilotEligible(readinessSnapshot()) then return {-5,"{}"} end
   local participants={actor,peer}
   table.sort(participants)
-  local policy="chatplus-e2ee-direct-v1:"..cjson.encode({version=1,mode="encrypted-direct",participants=participants,generation=generation,
+  local policy="chatplus-e2ee-direct-v2:"..cjson.encode({version=1,mode="encrypted-direct",participants=participants,generation=generation,
     activationId=current.directPreparationId,roomId=ARGV[21],activatedAt=now})
   if not redis.call("SET",KEYS[9],policy,"NX") then return {-4,"{}"} end
   -- The latch is the authoritative result, including if the HTTP reply is lost.
