@@ -32,3 +32,14 @@ test("dry-run is default and apply needs exact confirmation plus quiescence",asy
   assert.equal((await run(confirmed,{get:async()=>p.after,eval:async()=>"already-v2"})).state,"already-v2");
   await assert.rejects(run(confirmed,{get:async()=>raw,eval:async()=>"blocked"}));
 });
+
+test("unindexed recovery is a separate explicit opt-in and passes exact room scope",async()=>{
+  const p=plan(raw,scope),calls=[];
+  const redis={get:async()=>raw,eval:async(script,keys,args)=>{calls.push(args);return args[6]==="inspect"?"eligible-unindexed":args[6]==="apply-unindexed"?"migrated":"blocked";}};
+  assert.equal((await run(env,redis)).state,"eligible-unindexed");
+  const confirmed={...env,E2EE_POLICY_MIGRATION_APPLY:"true",E2EE_POLICY_MIGRATION_CONFIRM:p.confirmation,E2EE_POLICY_MIGRATION_QUIESCED:"confirmed-disposable-pair"};
+  await assert.rejects(run(confirmed,redis));
+  assert.equal((await run({...confirmed,E2EE_POLICY_MIGRATION_RECOVER_UNINDEXED:"true"},redis)).state,"migrated");
+  assert.deepEqual(calls[2].slice(6),["apply-unindexed",roomId,activationId]);
+  await assert.rejects(run({...env,E2EE_POLICY_MIGRATION_APPLY:"true",E2EE_POLICY_MIGRATION_RECOVER_UNINDEXED:"true"},redis));
+});
