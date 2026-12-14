@@ -626,7 +626,13 @@ function DirectConversation(props:ChatProps){
       setUnavailable(false)
       return safe
     }catch{
-      if(!signal?.aborted&&sequence===requestSequence.current){setUnavailable(true);setStatus(null)}
+      if(!signal?.aborted&&sequence===requestSequence.current){
+        // Explicit offline state may retain only an already verified reserved
+        // pilot view. The child has a short-lived memory-only queue grant.
+        // Online failures and unknown modes always fail closed.
+        if(reserved.current&&!navigator.onLine){setStatus(previous=>previous?.mode==="reserved"&&previous.directPilot?previous:null)}
+        else{setUnavailable(true);setStatus(null)}
+      }
       return null
     }
   },[chatId])

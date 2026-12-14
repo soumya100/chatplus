@@ -1960,3 +1960,41 @@ test("indexed direct history migrates bounded pilot rows, scales beyond 64 and n
   assert.equal((await call("send","corrupt-send",{record:make(2051,now-1000,30*day,[b,c])}))[0],-6);
   assert.equal(await redis(["GET","policy"]),policy);
 });
+
+
+test("direct receipt reconciles exact ciphertext after roster changes without resending or leaking other senders",{skip:!enabled},async()=>{
+  await redis(["FLUSHDB"]);
+  const script=lua("src/lib/e2ee/message-store.ts","experimentalMessageAtomic");
+  const a={deviceId:"alice-device",ed25519:"a-ed",curve25519:"a-curve",revokedAt:null},b={deviceId:"bob-device",ed25519:"b-ed",curve25519:"b-curve",revokedAt:null},s={deviceId:"alice-sibling",ed25519:"s-ed",curve25519:"s-curve",revokedAt:null};
+  const now=Date.now(),generation="a".repeat(64),activationId="b".repeat(32),eventId="c".repeat(32),fingerprint="d".repeat(64),room="!chatplus-direct-"+"e".repeat(64)+":chatplus.invalid";
+  const policy="chatplus-e2ee-direct-v1:"+JSON.stringify({version:1,mode:"encrypted-direct",participants:["alice","bob"],generation,activationId,roomId:room,activatedAt:now-10000});
+  await redis(["SET","user:alice",JSON.stringify({id:"alice",auth:{sessionVersion:2}})]);
+  await redis(["SET","user:bob",JSON.stringify({id:"bob",auth:{sessionVersion:3}})]);
+  await redis(["HSET","registry:alice",a.deviceId,JSON.stringify(a)]);
+  await redis(["HSET","registry:bob",b.deviceId,JSON.stringify(b)]);
+  await redis(["SADD","friends:alice","bob"]);await redis(["SADD","friends:bob","alice"]);
+  await redis(["SET","generation",generation]);await redis(["SET","policy",policy]);
+  const record={eventId,roomId:room,activationId,senderAccountId:"alice",peerAccountId:"bob",senderDeviceId:a.deviceId,content:{device_id:a.deviceId,sender_key:a.curve25519,ciphertext:"ciphertext-only"},recipients:[b],ownRecipients:[],fingerprint,createdAt:now-1000,expiresAt:now-1000+2592000000,proof:{timestamp:now}};
+  async function call(action,nonce,{actor="alice",device=actor==="alice"?a:b,lookup=eventId,hash=fingerprint,key="sender-key",version=actor==="alice"?2:3}={}){
+    const peer=actor==="alice"?"bob":"alice";
+    const keys=["user:"+actor,"user:"+peer,"registry:"+actor,"registry:"+peer,"friends:"+actor,"friends:"+peer,"nonce:"+nonce,"history","sequence","generation","policy","seq-index","expiry-index","version"];
+    const args=[actor,peer,String(version),device.deviceId,device.ed25519,device.curve25519,action,String(now),room,key,JSON.stringify(record),"0",generation,"direct",policy,activationId,lookup,hash];
+    const [status,body]=(await evalLua(script,keys,args)).split("\n");return [Number(status),JSON.parse(body)];
+  }
+  assert.deepEqual((await call("receipt","not-yet"))[1],{state:"unknown",eventId});
+  assert.equal((await call("send","first"))[0],1);
+  assert.deepEqual((await call("receipt","lost-response"))[1],{state:"accepted",eventId,sequence:1,fingerprint});
+  assert.equal((await call("receipt","wrong-fingerprint",{hash:"f".repeat(64)}))[0],-2);
+  assert.equal((await call("receipt","wrong-event",{lookup:"f".repeat(32)}))[0],0);
+  assert.equal((await call("receipt","other-account",{actor:"bob"}))[0],0);
+  await redis(["HSET","registry:alice",s.deviceId,JSON.stringify(s)]);
+  assert.equal((await call("send","roster-changed"))[0],-3);
+  assert.equal((await call("receipt","changed-roster"))[1].state,"accepted");
+  assert.equal((await call("receipt","sibling",{device:s}))[0],0);
+  assert.equal((await call("receipt","stale-session",{version:1}))[0],0);
+  assert.equal(await redis(["HLEN","history"]),"1");
+  assert.equal(await redis(["GET","sequence"]),"1");
+  await redis(["HSET","registry:alice",a.deviceId,JSON.stringify({...a,revokedAt:now})]);
+  assert.equal((await call("receipt","revoked"))[0],0);
+  assert.equal(await redis(["EXISTS","nonce:revoked"]),"0");
+});

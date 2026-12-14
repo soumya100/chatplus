@@ -2,7 +2,7 @@ import {getServerSession} from "next-auth"
 import {authOptions} from "@/lib/auth"
 import {rateLimit} from "@/lib/ratelimit"
 import {deviceRegistryOrigin} from "@/lib/e2ee/device-policy"
-import {directMessageRequestSchema} from "@/lib/e2ee/direct-message-contract"
+import {directMessageRequestSchema,directReceiptSchema} from "@/lib/e2ee/direct-message-contract"
 import {getDirectEncryptedRoomContext,processDirectEncryptedMessage} from "@/lib/e2ee/message-store"
 import {experimentalSendReceiptSchema} from "@/lib/e2ee/wakeup-contract"
 
@@ -59,6 +59,11 @@ export async function POST(req:Request){
       const receipt=experimentalSendReceiptSchema.parse(result.body)
       if(receipt.eventId!==body.eventId)throw Error("Unexpected send receipt")
       return json(receipt,202)
+    }
+    if(body.action==="receipt"){
+      const receipt=directReceiptSchema.parse(result.body)
+      if(receipt.eventId!==body.eventId||(receipt.state==="accepted"&&receipt.fingerprint!==body.fingerprint))throw Error("Unexpected reconciliation receipt")
+      return json(receipt)
     }
     return json(result.body)
   }catch{return json({message:"Direct encrypted transport unavailable."},503)}

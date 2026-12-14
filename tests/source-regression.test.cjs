@@ -1320,3 +1320,17 @@ test("foreground direct maintenance preserves ambiguous journals and rechecks ro
   assert.match(browser,/activationId,\{automatic:true,signal\}/);
   assert.match(ui,/Date.now\(\)-lastMaintenance.current>=60000/);
 });
+
+
+test("offline direct composition is memory authorized and reconciliation is fingerprint bound",()=>{
+  const browser=read("src/lib/e2ee/browser-enrollment.ts");
+  const store=read("src/lib/e2ee/message-store.ts");
+  const ui=read("src/components/Chat/ExperimentalConversation.tsx");
+  assert.match(browser,/let offlineDirectGrant:OfflineDirectGrant\|undefined/);
+  assert.match(browser,/grant.expiresAt<=Date.now\(\)/);
+  assert.match(browser,/grant.sessionIdentity!==sessionIdentity/);
+  assert.match(browser,/queueOfflineDirectMessage/);
+  assert.match(store,/item.fingerprint~=fingerprint/);
+  assert.match(store,/item.senderDeviceId~=ARGV\[4\]/);
+  assert.match(ui,/reconcileDirectPending/);
+});

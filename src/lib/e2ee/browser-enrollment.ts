@@ -10,7 +10,7 @@ import { SESSION_CHALLENGE_TYPE,SESSION_RECEIPT_TYPE,SESSION_CHALLENGE_TTL_MS,se
 import { roomKeyRecoveryDecision,type RoomKeyPacketProgress,type RoomKeyBatchStage } from "./room-key-recovery"
 import {prepareNativeOlmClaim,type OlmClaimIntent} from "./olm-claim-recovery"
 import {experimentalComposerState,directRotationNeeded,directMaintenanceDecision,type ExperimentalComposerState} from "./experimental-composer-state"
-import {directRoomInput,directRoomContextSchema,directMessageRequestSchema,directMessageStatement,directMessageIdentity,reconstructDirectSend,validateDirectHistory,type DirectRoomContext,type DirectMessageProof,type DirectHistoryEvent} from "./direct-message-contract"
+import {directRoomInput,directRoomContextSchema,directMessageRequestSchema,directMessageStatement,directMessageIdentity,reconstructDirectSend,validateDirectHistory,directReceiptSchema,type DirectSend,type DirectRoomContext,type DirectMessageProof,type DirectHistoryEvent} from "./direct-message-contract"
 import { DEVICE_PROBE_TYPE, DEVICE_EVENT_RETENTION_MS, deviceProbeContent, deviceEventStatement, deviceEventIdentity, deviceEventRequestSchema, validateDeviceInbox, reconstructSendProof, olmEventContent, extractOlmEnvelope, validateMultiAccountRoomKeyPackets, validateTestRoomKey, validateDirectPreparationRoomKey, type DeviceEventProof, type DeviceEnvelope, type QueuedDeviceEvent } from "./device-event-contract"
 
 type LocalDevice = { scope: string; deviceId: string; storeSecret: string }
@@ -911,6 +911,78 @@ export async function shareExperimentalRoomKey(accountId: string, target: string
 
 type PendingTestMessage=Pick<ExperimentalSend,"eventId"|"createdAt"|"recipients"|"ownRecipients"|"content">
 type TestSessionMarker={sessionId:string;recipients:ReturnType<typeof recipientSnapshot>;ownRecipients?:ReturnType<typeof recipientSnapshot>;expiresAt:number;sentCount?:number}
+// Never persist offline authorization. A fresh online verification is
+// required after reload, session change, or two minutes without contact.
+type OfflineDirectGrant={accountId:string;target:string;sessionIdentity:string;context:DirectRoomContext;identity:EnrollmentPublicIdentity;peer:ReturnType<typeof recipientSnapshot>;siblings:ReturnType<typeof recipientSnapshot>;sessionId:string;expiresAt:number}
+let offlineDirectGrant:OfflineDirectGrant|undefined
+export function clearOfflineDirectGrant(accountId:string,target:string,activationId:string){
+  if(offlineDirectGrant?.accountId===accountId&&offlineDirectGrant.target===target&&offlineDirectGrant.context.activationId===activationId)offlineDirectGrant=undefined
+}
+export async function queueOfflineDirectMessage(accountId:string,target:string,activationId:string,sessionIdentity:string,text:string,eventId:string,signal?:AbortSignal){
+  const grant=offlineDirectGrant
+  if(navigator.onLine||!grant||grant.accountId!==accountId||grant.target!==target||grant.sessionIdentity!==sessionIdentity||grant.context.activationId!==activationId||grant.expiresAt<=Date.now())throw Error("A recent online-verified direct session is required to queue offline.")
+  const scope=await accountScope(accountId)
+  return navigator.locks.request("chatplus-e2ee:"+scope,{ifAvailable:true},async lock=>{
+    if(!lock)throw Error("Another encryption operation is active.")
+    signal?.throwIfAborted()
+    if(offlineDirectGrant!==grant||grant.expiresAt<=Date.now()||navigator.onLine)throw Error("Offline session changed.")
+    const record=await localRecord(scope,false)
+    if(!record||record.deviceId!==grant.identity.deviceId)throw Error("Local device changed.")
+    await assertOlmClaimSettled(scope,record.deviceId,target)
+    await assertOlmClaimSettled(scope,record.deviceId,accountId)
+    const roomId=grant.context.roomId
+    const key=JSON.stringify(["direct-message-out",scope,record.deviceId,target,roomId])
+    const markerKey=JSON.stringify(["direct-preparation-session",scope,record.deviceId,target,roomId])
+    const marker=await journalRead<TestSessionMarker>(markerKey)
+    if(await journalRead<PendingTestMessage>(key)||await journalRead<RoomKeyBatch>(JSON.stringify(["active-direct-room-out",scope,record.deviceId,target,roomId])))throw Error("Pending ciphertext or key exchange must be reconciled first.")
+    if(!marker||marker.sessionId!==grant.sessionId||directRotationNeeded(marker,grant.peer,grant.siblings,Date.now()))throw Error("Direct session needs online rotation.")
+    const peerPins=await readPins(scope,record.deviceId,await accountScope(target)),ownPins=await readPins(scope,record.deviceId)
+    if(grant.peer.some(d=>comparisonStatus({...d,name:d.deviceId,revokedAt:null},peerPins.find(p=>p.deviceId===d.deviceId))!=="matched")||grant.siblings.some(d=>comparisonStatus({...d,name:d.deviceId,revokedAt:null},ownPins.find(p=>p.deviceId===d.deviceId))!=="matched"))throw Error("Local device comparison changed.")
+    const sdk=await import("@matrix-org/matrix-sdk-crypto-wasm")
+    await sdk.initAsync()
+    const machine=await sdk.OlmMachine.initialize(new sdk.UserId("@u_"+scope+":chatplus.invalid"),new sdk.DeviceId(record.deviceId),"chatplus-e2ee-"+scope,record.storeSecret)
+    try{
+      machine.roomKeyRequestsEnabled=false
+      machine.roomKeyForwardingEnabled=false
+      if(machine.identityKeys.ed25519.toBase64()!==grant.identity.ed25519||machine.identityKeys.curve25519.toBase64()!==grant.identity.curve25519)throw Error("Local identity changed.")
+      signal?.throwIfAborted()
+      if(offlineDirectGrant!==grant||grant.expiresAt<=Date.now()||navigator.onLine)throw Error("Offline session changed.")
+      const body=testMessageContent.parse({msgtype:"m.text",body:text.trim(),chatplus_event_id:eventId})
+      const content=megolmCiphertextSchema.parse(JSON.parse(await machine.encryptRoomEvent(new sdk.RoomId(roomId),"m.room.message",JSON.stringify(body))))
+      if(content.session_id!==marker.sessionId||content.device_id!==record.deviceId||content.sender_key!==grant.identity.curve25519){
+        await journalWrite(markerKey,undefined)
+        throw Error("Native session changed. Reconnect before sending.")
+      }
+      // No plaintext is written to the journal; no network request is made.
+      // Once encrypted, keep the exact event even if the view was aborted.
+      const pending:PendingTestMessage={eventId,createdAt:Date.now(),recipients:grant.peer,ownRecipients:grant.siblings,content}
+      await journalUpdate([[key,pending],[markerKey,{...marker,sentCount:(marker.sentCount??0)+1}]])
+      return "Encrypted message queued on this device. It will be revalidated on reconnect."
+    }finally{machine.close()}
+  })
+}
+export async function reconcileDirectPending(accountId:string,target:string,activationId:string,signal?:AbortSignal){
+  const result=await withRegisteredBrowser(accountId,async(scope,identity,_devices,machine,version)=>{
+    const context=await experimentalRoomContext(accountId,target,signal)
+    const direct=await activeDirectRoomContext(accountId,target,activationId,context.generation,signal)
+    const key=JSON.stringify(["direct-message-out",scope,identity.deviceId,target,direct.roomId])
+    const pending=await journalRead<PendingTestMessage>(key)
+    if(!pending)return {state:"none"} as const
+    if(!pending.ownRecipients||pending.createdAt<direct.activatedAt||pending.content.device_id!==identity.deviceId||pending.content.sender_key!==identity.curve25519)throw Error("Pending ciphertext identity mismatch.")
+    const fingerprint=await sha256Text(directMessageIdentity(location.origin,accountId,{...pending,ownRecipients:pending.ownRecipients,action:"send",deviceId:identity.deviceId,peerAccountId:target,roomId:direct.roomId,activationId:direct.activationId} as DirectSend))
+    const reply=directReceiptSchema.parse(await directCiphertextRequest(machine,scope,accountId,version,identity,direct,"receipt",{eventId:pending.eventId,fingerprint},signal))
+    if(reply.eventId!==pending.eventId)throw Error("Unexpected delivery reconciliation.")
+    if(reply.state==="accepted"){
+      if(reply.fingerprint!==fingerprint)throw Error("Delivery fingerprint mismatch.")
+      await journalWrite(key,undefined)
+      return {state:"accepted",eventId:pending.eventId} as const
+    }
+    // Unknown is not proof of non-delivery. Preserve the same pending
+    // ciphertext; only the existing idempotent send may be retried.
+    return {state:"unknown",eventId:pending.eventId} as const
+  },true,signal)
+  return result??{state:"none"} as const
+}
 export type TestMessageView={id:string;sequence:number;createdAt:number;outgoing:boolean;body:string|null;status:"decrypted"|"unavailable"}
 
 async function experimentalMessageRequest(machine:Machine,scope:string,actor:string,version:number,identity:EnrollmentPublicIdentity,target:string,roomId:string,action:"send"|"history",fields:Partial<PendingTestMessage>&{after?:number},signal?:AbortSignal){
@@ -928,7 +1000,7 @@ async function experimentalMessageRequest(machine:Machine,scope:string,actor:str
   return reply
 }
 
-async function directCiphertextRequest(machine:Machine,scope:string,actor:string,version:number,identity:EnrollmentPublicIdentity,context:DirectRoomContext,action:"send"|"history",fields:Partial<PendingTestMessage>&{after?:number},signal?:AbortSignal){
+async function directCiphertextRequest(machine:Machine,scope:string,actor:string,version:number,identity:EnrollmentPublicIdentity,context:DirectRoomContext,action:"send"|"history"|"receipt",fields:Partial<PendingTestMessage>&{after?:number;fingerprint?:string},signal?:AbortSignal){
   signal?.throwIfAborted()
   if(!Number.isSafeInteger(version)||version<0)throw Error("Invalid device session.")
   const sdk=await import("@matrix-org/matrix-sdk-crypto-wasm")
@@ -974,7 +1046,8 @@ export async function maintainDirectSession(accountId:string,target:string,activ
 }
 
 export async function inspectExperimentalComposer(accountId:string,target:string,signal?:AbortSignal,directActivationId?:string):Promise<ExperimentalComposerState>{
-  const result=await withRegisteredBrowser(accountId,async(scope,identity,devices,machine,version)=>{
+  if(directActivationId)clearOfflineDirectGrant(accountId,target,directActivationId)
+  const result=await withRegisteredBrowser(accountId,async(scope,identity,devices,machine,version,authenticatedAt)=>{
     await assertOlmClaimSettled(scope,identity.deviceId,target)
     await assertOlmClaimSettled(scope,identity.deviceId,accountId)
     const directory=await queryPeer(machine,scope,identity,accountId,version,target,signal)
@@ -991,12 +1064,15 @@ export async function inspectExperimentalComposer(accountId:string,target:string
       await activeDirectRoomContext(accountId,target,direct.activationId,direct.generation,signal)
     }else if(await experimentalRoomId(accountId,target,signal)!==roomId)throw new Error("Conversation changed.")
     if(direct&&!pending&&directRotationNeeded(marker,peer,siblings,Date.now()))return {kind:"blocked",reason:"Direct session needs rotation. Foreground maintenance will attempt a safe exchange; check Security settings if it remains blocked."} as const
-    return experimentalComposerState({identity,peer,siblings,pending,marker,now:Date.now(),retentionMs:EXPERIMENTAL_MESSAGE_RETENTION_MS})
+    const readiness=experimentalComposerState({identity,peer,siblings,pending,marker,now:Date.now(),retentionMs:EXPERIMENTAL_MESSAGE_RETENTION_MS})
+    const sessionIdentity=sasSessionIdentity(accountId,version,authenticatedAt)
+    if(direct&&marker&&readiness.kind==="ready"&&sessionIdentity)offlineDirectGrant={accountId,target,context:direct,identity,peer,siblings,sessionIdentity,sessionId:marker.sessionId,expiresAt:Math.min(Date.now()+120000,marker.expiresAt-120000)}
+    return readiness
   },Boolean(signal),signal)
   signal?.throwIfAborted()
   return result??{kind:"blocked",reason:"Register this browser in Security settings."}
 }
-export async function sendExperimentalMessage(accountId:string,target:string,text?:string,options?:{signal?:AbortSignal;eventId?:string;directActivationId?:string}){
+export async function sendExperimentalMessage(accountId:string,target:string,text?:string,options?:{signal?:AbortSignal;eventId?:string;directActivationId?:string;expectedPendingId?:string}){
   const signal=options?.signal
   signal?.throwIfAborted()
   const result=await withRegisteredBrowser(accountId,async(scope,identity,_devices,machine,version)=>{
@@ -1015,6 +1091,7 @@ export async function sendExperimentalMessage(accountId:string,target:string,tex
     const key=JSON.stringify([direct?"direct-message-out":"test-message-out",scope,identity.deviceId,target,roomId])
     const markerKey=JSON.stringify([direct?"direct-preparation-session":"test-session",scope,identity.deviceId,target,roomId])
     let pending=await journalRead<PendingTestMessage>(key)
+    if(options?.expectedPendingId&&(!pending||pending.eventId!==options.expectedPendingId||text!==undefined))throw Error("Pending ciphertext changed; refresh before retry.")
     if(pending&&text!==undefined) throw new Error("An encrypted message is pending. Use retry before composing another.")
     if(!pending&&text===undefined) return "No pending encrypted message."
     const marker=await journalRead<TestSessionMarker>(markerKey)

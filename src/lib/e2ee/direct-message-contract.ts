@@ -20,10 +20,11 @@ const proof={deviceId:device,peerAccountId:account,roomId:directRoomSchema,activ
 export const directMessageRequestSchema=z.discriminatedUnion("action",[
   z.object({...proof,action:z.literal("send"),eventId:id,createdAt:timestamp,recipients:messageRecipientsSchema,ownRecipients:siblingRecipientsSchema,content:megolmCiphertextSchema}).strict(),
   z.object({...proof,action:z.literal("history"),after:z.number().int().nonnegative().max(1000000000000)}).strict(),
+  z.object({...proof,action:z.literal("receipt"),eventId:id,fingerprint:z.string().regex(/^[a-f0-9]{64}$/)}).strict(),
 ])
 export type DirectMessageRequest=z.infer<typeof directMessageRequestSchema>
 export type DirectSend=Extract<DirectMessageRequest,{action:"send"}>
-export type DirectMessageProof=Omit<DirectMessageRequest,"signature">&Partial<Pick<DirectSend,"eventId"|"createdAt"|"recipients"|"ownRecipients"|"content">>&{after?:number}
+export type DirectMessageProof=Omit<DirectMessageRequest,"signature">&Partial<Pick<DirectSend,"eventId"|"createdAt"|"recipients"|"ownRecipients"|"content">>&{after?:number;fingerprint?:string}
 export function directRoomInput(origin:string,actor:string,peer:string,generation:string,activationId:string){
   directGenerationSchema.parse(generation)
   id.parse(activationId)
@@ -35,7 +36,7 @@ function sendFields(request:DirectSend){
   return [request.eventId,request.createdAt,roster(request.recipients),roster(request.ownRecipients),[c.algorithm,c.ciphertext,c.device_id,c.sender_key,c.session_id]]
 }
 export function directMessageStatement(origin:string,actor:string,version:number,request:DirectMessageProof){
-  return JSON.stringify(["chatplus-e2ee-direct-message-v1",origin,actor,version,request.action,request.deviceId,request.peerAccountId,request.roomId,request.activationId,request.timestamp,request.nonce,request.action==="send"?sendFields(request as DirectSend):[request.after]])
+  return JSON.stringify(["chatplus-e2ee-direct-message-v1",origin,actor,version,request.action,request.deviceId,request.peerAccountId,request.roomId,request.activationId,request.timestamp,request.nonce,request.action==="send"?sendFields(request as DirectSend):request.action==="receipt"?[request.eventId,request.fingerprint]:[request.after]])
 }
 export function directMessageIdentity(origin:string,actor:string,request:DirectSend){
   return JSON.stringify(["chatplus-e2ee-direct-message-id-v1",origin,actor,request.deviceId,request.peerAccountId,request.roomId,request.activationId,sendFields(request)])
@@ -68,3 +69,8 @@ export function validateDirectHistory(raw:unknown,context:DirectRoomContext,acto
   if(page.nextAfter<cursor||(page.hasMore&&page.nextAfter<=after))throw Error("Invalid direct history cursor.")
   return page
 }
+
+export const directReceiptSchema=z.discriminatedUnion("state",[
+  z.object({state:z.literal("unknown"),eventId:id}).strict(),
+  z.object({state:z.literal("accepted"),eventId:id,sequence:z.number().int().positive().max(1000000000000),fingerprint:z.string().regex(/^[a-f0-9]{64}$/)}).strict(),
+])

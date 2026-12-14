@@ -73,3 +73,19 @@ test("direct history cursor advances over invisible rows, preserving legacy expi
   assert.throws(()=>check([event],80,false,0));
   assert.throws(()=>check([{...event,expiresAt:now+12345}],81,false));
 });
+
+
+test("direct receipt proof binds exact event and fingerprint, distinct from a send or history",()=>{
+  const {publicKey,privateKey}=generateKeyPairSync("ed25519");
+  const now=Date.now(),origin="https://fixture.example",generation="a".repeat(64),activationId="b".repeat(32);
+  const roomId=p.directRoomFor(origin,"alice","bob",generation,activationId);
+  const own={deviceId:"alice-device",ed25519:Buffer.from(publicKey.export({format:"jwk"}).x,"base64url").toString("base64").replace(/=+$/,""),curve25519:Buffer.alloc(32,1).toString("base64").replace(/=+$/,""),revokedAt:null};
+  const policy={version:1,mode:"encrypted-direct",participants:["alice","bob"],generation,activationId,roomId,activatedAt:now-100};
+  const proof={action:"receipt",deviceId:own.deviceId,peerAccountId:"bob",roomId,activationId,timestamp:now,nonce:"c".repeat(64),eventId:"d".repeat(32),fingerprint:"e".repeat(64)};
+  const signed=c.directMessageRequestSchema.parse({...proof,signature:sign(null,Buffer.from(c.directMessageStatement(origin,"alice",2,proof)),privateKey).toString("base64").replace(/=+$/,"")});
+  assert.equal(p.verifyDirectMessage(origin,"alice",2,signed,own,policy,now),true);
+  assert.equal(p.verifyDirectMessage(origin,"alice",2,{...signed,fingerprint:"f".repeat(64)},own,policy,now),false);
+  assert.equal(p.verifyDirectMessage(origin,"alice",2,{...signed,eventId:"f".repeat(32)},own,policy,now),false);
+  assert.equal(c.directReceiptSchema.safeParse({state:"accepted",eventId:proof.eventId,sequence:1,fingerprint:proof.fingerprint}).success,true);
+  assert.equal(c.directReceiptSchema.safeParse({state:"accepted",eventId:proof.eventId,sequence:1}).success,false);
+});

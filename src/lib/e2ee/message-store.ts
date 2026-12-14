@@ -57,7 +57,7 @@ local own=cjson.decode(raw)
 if own.deviceId~=ARGV[4] or own.ed25519~=ARGV[5] or own.curve25519~=ARGV[6] or
    (own.revokedAt and own.revokedAt~=cjson.null) then return {0,"{}"} end
 local action=ARGV[7]
-if action~="send" and action~="history" then return {0,"{}"} end
+if action~="send" and action~="history" and not (mode=="direct" and action=="receipt") then return {0,"{}"} end
 -- Revalidate the signed request against the authoritative Redis clock before
 -- consuming a nonce, pruning history or committing a ciphertext event.
 local clock=redis.call("TIME")
@@ -158,6 +158,19 @@ if mode=="direct" then
     redis.call("ZREM",KEYS[13],key)
   end
   count=redis.call("HLEN",KEYS[8])
+  if action=="receipt" then
+    local eventId=ARGV[17] or ""
+    local fingerprint=ARGV[18] or ""
+    if #eventId~=32 or #fingerprint~=64 then return {0,"{}"} end
+    local raw=redis.call("HGET",KEYS[8],ARGV[10])
+    if not raw then return {1,cjson.encode({state="unknown",eventId=eventId})} end
+    local item=cjson.decode(raw)
+    if not directRow(item) or item.sequence>counter or tonumber(redis.call("ZSCORE",KEYS[12],ARGV[10]))~=item.sequence or tonumber(redis.call("ZSCORE",KEYS[13],ARGV[10]))~=item.expiresAt then return {-6,"{}"} end
+    if item.senderAccountId~=ARGV[1] or item.peerAccountId~=ARGV[2] or item.senderDeviceId~=ARGV[4] or item.content.sender_key~=ARGV[6] or item.eventId~=eventId then return {0,"{}"} end
+    if item.fingerprint~=fingerprint then return {-2,"{}"} end
+    if item.expiresAt<=now then return {1,cjson.encode({state="unknown",eventId=eventId})} end
+    return {1,cjson.encode({state="accepted",eventId=eventId,sequence=item.sequence,fingerprint=item.fingerprint})}
+  end
   if action=="history" then
     local scan=redis.call("ZRANGEBYSCORE",KEYS[12],"("..ARGV[12],"+inf","WITHSCORES","LIMIT",0,81)
     local page={}
@@ -316,13 +329,13 @@ async function processCiphertext(actor:string,version:number,origin:string,reque
     fingerprint:digest(policy?directMessageIdentity(origin,actor,request as DirectSend):experimentalMessageIdentity(origin,actor,request)),
     proof:{authVersion:version,timestamp:request.timestamp,nonce:request.nonce,signature:request.signature},
   }:{}
-  const eventKey=request.action==="send"?digest(JSON.stringify([actor,own.deviceId,request.eventId])):""
+  const eventKey=request.action==="send"||request.action==="receipt"?digest(JSON.stringify([actor,own.deviceId,request.eventId])):""
   const keys=["user:"+actor,"user:"+peer,registry(actor),registry(peer),"user:"+actor+":friends","user:"+peer+":friends",
     namespace+"-message-nonce:"+digest(JSON.stringify([actor,own.deviceId,request.nonce])),
     policy?"e2ee:direct-messages:"+roomDigest:"e2ee:experimental-messages:"+roomDigest,namespace+"-message-sequence:"+roomDigest,generationKey,policyKey]
   if(policy)keys.push("e2ee:direct-sequence-index:"+roomDigest,"e2ee:direct-expiry-index:"+roomDigest,"e2ee:direct-index-version:"+roomDigest)
   const [status,raw]=await db.eval(experimentalMessageAtomic,keys,[actor,peer,String(version),own.deviceId,own.ed25519,own.curve25519,
-    request.action,String(request.timestamp),request.roomId,eventKey,JSON.stringify(record),String(request.action==="history"?request.after:0),generation.data,mode,typeof rawPolicy==="string"?rawPolicy:"",activationId]) as [number|string,unknown]
+    request.action,String(request.timestamp),request.roomId,eventKey,JSON.stringify(record),String(request.action==="history"?request.after:0),generation.data,mode,typeof rawPolicy==="string"?rawPolicy:"",activationId,request.action==="receipt"?request.eventId:"",request.action==="receipt"?request.fingerprint:""]) as [number|string,unknown]
   const body=typeof raw==="string"?JSON.parse(raw):raw
   if(Number(status)===1 && request.action==="history"){
     const page=body as {events?:unknown;nextAfter?:number;hasMore?:boolean}
