@@ -108,7 +108,8 @@ test("challenge wrapper generates its own nonce, checks signatures before Lua an
 test("review wrapper only accepts signatures for the current session and server-stored batch",async t=>{
   const flag="E2EE_LEGACY_MIGRATION_APPROVAL_ENABLED",previous=process.env[flag];
   t.after(()=>{if(previous===undefined)delete process.env[flag];else process.env[flag]=previous;});
-  const {batch,signBatch}=fixture(),calls=[];
+  const {batch:fixtureBatch,signBatch}=fixture(),calls=[];
+  const batch=contract.legacyMigrationBatchSchema.parse(fixtureBatch);
   const prefix="chatplus-legacy-approval-issued-v1:";
   let stored=prefix+JSON.stringify(batch),status=1;
   const db={get:async()=>stored,eval:async(script,keys,args)=>{calls.push({keys,args});return status;}};
