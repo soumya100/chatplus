@@ -6,7 +6,7 @@ import {pusherClient} from "@/lib/pusher"
 import {e2eeWakeupChannel,e2eeWakeupSchema,E2EE_WAKEUP_EVENT} from "@/lib/e2ee/wakeup-contract"
 import {sasSessionIdentity} from "@/lib/e2ee/sas-contract"
 import Link from "next/link"
-import {inspectExperimentalComposer,readExperimentalMessages,readDirectMessagePage,readDirectMessageWindow,sendExperimentalMessage,maintainDirectSession,queueOfflineDirectMessage,reconcileDirectPending,clearOfflineDirectGrant,type TestMessageView} from "@/lib/e2ee/browser-enrollment"
+import {reviewPilotHistory,type LegacyReview,inspectExperimentalComposer,readExperimentalMessages,readDirectMessagePage,readDirectMessageWindow,sendExperimentalMessage,maintainDirectSession,queueOfflineDirectMessage,reconcileDirectPending,clearOfflineDirectGrant,type TestMessageView} from "@/lib/e2ee/browser-enrollment"
 import {fetchChatEncryptionStatus,requireDirectForwardDestination} from "@/lib/e2ee/chat-status-contract"
 import {advanceDirectSync,projectDirectSyncedPage,type DirectSyncState,type DirectAction} from "@/lib/e2ee/direct-message-actions"
 import {DIRECT_OUTBOX_LIMIT} from "@/lib/e2ee/direct-outbox"
@@ -302,6 +302,7 @@ function ActiveExperimentalConversation({accountId,peerId,peerName,directActivat
     <header className="shrink-0 space-y-1 border-b border-indigo-200 px-4 py-3 dark:border-indigo-900">
       <p className="text-sm font-semibold">{directActivationId?"Reserved direct ciphertext pilot":"Encrypted test conversation"} with {peerName}</p>
       <p className="text-xs text-gray-600 dark:text-gray-300">{directActivationId?"Restricted pilot only: synthetic text, up to 30-day retention and a 2,048-message quota (older pilot rows retain their original expiry). No production cutover. Foreground key maintenance runs at most once a minute; ambiguous operations require explicit recovery in Security settings. ":"Synthetic test text only. This isolated history is not the normal conversation. "} Compare devices and exchange a test room key in <Link href="/dashboard/security" className="font-semibold text-indigo-600 underline dark:text-indigo-300">Security settings</Link> first. {directActivationId?"Plaintext remains blocked. Pilot history refreshes every 30 seconds while visible.":"Real chat encryption is inactive. Open test history refreshes on content-free realtime hints and every 30 seconds while visible."}</p>
+    {directActivationId&&!offline&&<PilotHistoryReview accountId={accountId} peerId={peerId} activationId={directActivationId}/>}
     </header>
     {directActivationId&&<nav aria-label="Encrypted history pagination" className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b px-4 py-2 text-xs dark:border-zinc-800">
       <button type="button" disabled={busy||page.number===1} onClick={()=>{const stack=[...previousCursors.current];const previous=stack.pop();if(previous!==undefined)void refresh(true,previous,stack)}} className="rounded-lg border px-3 py-2 disabled:opacity-50">Previous page</button>
@@ -361,4 +362,89 @@ function ActiveExperimentalConversation({accountId,peerId,peerName,directActivat
       </div>
     </form>
   </section>
+}
+
+
+function PilotHistoryReview({accountId,peerId,activationId}:{accountId:string;peerId:string;activationId:string}){
+  const dialog=useRef<HTMLDialogElement>(null)
+  const request=useRef<AbortController|null>(null)
+  const [enabled,setEnabled]=useState(false)
+  const [review,setReview]=useState<LegacyReview|null>(null)
+  const [notice,setNotice]=useState("")
+  const [busy,setBusy]=useState(false)
+  const [checked,setChecked]=useState(false)
+  const reset=useCallback(()=>{
+    request.current?.abort()
+    request.current=null
+    setReview(null)
+    setChecked(false)
+    setBusy(false)
+    setNotice("")
+    dialog.current?.close()
+  },[])
+  useEffect(()=>{
+    setEnabled(location.origin==="https://chatplus-git-staging-soumya100s-projects.vercel.app")
+    const hide=()=>{if(document.hidden)reset()}
+    document.addEventListener("visibilitychange",hide)
+    window.addEventListener("pagehide",reset)
+    return ()=>{
+      request.current?.abort()
+      document.removeEventListener("visibilitychange",hide)
+      window.removeEventListener("pagehide",reset)
+    }
+  },[reset])
+  useEffect(()=>{
+    if(!review)return
+    const timer=window.setTimeout(()=>{
+      reset()
+      setNotice("Review expired. Reopen to check current approval status.")
+    },Math.max(0,review.batch.expiresAt-Date.now()))
+    return ()=>window.clearTimeout(timer)
+  },[review,reset])
+  async function run(confirm:boolean){
+    if(request.current||document.hidden||(confirm&&(!checked||!review||review.approvedByMe)))return
+    const controller=new AbortController()
+    request.current=controller
+    setBusy(true)
+    setNotice("")
+    try{
+      const next=await reviewPilotHistory(accountId,peerId,activationId,controller.signal,confirm&&review?review:undefined)
+      if(controller.signal.aborted||document.hidden)return
+      setReview(next)
+      setChecked(false)
+      if(!dialog.current?.open)dialog.current?.showModal()
+    }catch{
+      if(!controller.signal.aborted){
+        reset()
+        setNotice(confirm?"Approval status unknown. Reopen to check before trying again.":"Review unavailable. Check the staging challenge and verified devices.")
+      }
+    }finally{
+      if(request.current===controller){request.current=null;setBusy(false)}
+    }
+  }
+  if(!enabled)return null
+  return <div className="text-xs">
+    <button type="button" className="font-semibold underline" disabled={busy} onClick={()=>void run(false)}>{busy&&!review?"Checking history…":"Review staging history"}</button>
+    <span role="status" className="ml-2">{notice}</span>
+    <dialog ref={dialog} onCancel={reset} aria-labelledby="pilot-review-title" className="m-auto w-[94vw] max-w-lg rounded-xl bg-white p-5 text-sm text-zinc-900 shadow-xl backdrop:bg-black/50 dark:bg-zinc-900 dark:text-white">
+      {review&&<>
+        <h2 id="pilot-review-title" className="text-lg font-semibold">Review {review.manifest.length} staging messages</h2>
+        <p className="my-2">These older messages came from the server. Encryption cannot verify their original authors. Signing records approval only. No messages will move.</p>
+        <p>Peer <bdi>{peerId}</bdi> · {review.approvedByPeer?"Approved":"Awaiting approval"}</p>
+        <ol aria-label="Original messages" tabIndex={0} className="my-3 max-h-[40vh] divide-y overflow-auto rounded-lg border px-3">
+          {review.manifest.map(row=><li className="py-2" key={row.id}>
+            <div className="text-xs font-semibold">{row.senderId===accountId?"You":"Peer"} · {new Date(row.timestamp).toISOString()}</div>
+            <bdi className="block whitespace-pre-wrap break-words">{row.text}</bdi>
+          </li>)}
+        </ol>
+        {review.approvedByMe?<p role="status">Your device approval is recorded.</p>:<label className="flex items-start gap-2">
+          <input type="checkbox" disabled={busy} checked={checked} onChange={e=>setChecked(e.target.checked)}/>I reviewed every message and approve this staging batch.
+        </label>}
+        <div className="mt-4 flex justify-end gap-3">
+          <button type="button" className="rounded-lg border px-4 py-2" onClick={reset}>Close</button>
+          {!review.approvedByMe&&<button type="button" className="rounded-lg bg-indigo-600 px-4 py-2 text-white disabled:opacity-50" disabled={busy||!checked} onClick={()=>void run(true)}>{busy?"Checking approval…":"Sign approval"}</button>}
+        </div>
+      </>}
+    </dialog>
+  </div>
 }
