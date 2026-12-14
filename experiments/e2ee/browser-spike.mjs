@@ -19,6 +19,8 @@ await copyFile(new URL("../../src/lib/e2ee/message-contract.ts", import.meta.url
 const messageContract = await import(pathToFileURL(resolve(policyDir, "message-contract.mts")).href);
 await copyFile(new URL("../../src/lib/e2ee/sas-contract.ts", import.meta.url), resolve(policyDir, "sas-contract.mts"));
 const sasContract = await import(pathToFileURL(resolve(policyDir, "sas-contract.mts")).href);
+await copyFile(new URL("../../src/lib/e2ee/legacy-migration-contract.ts", import.meta.url), resolve(policyDir, "legacy-migration-contract.mts"));
+const legacyMigration = await import(pathToFileURL(resolve(policyDir, "legacy-migration-contract.mts")).href);
 // Run the actual browser journal opener, not a duplicate upgrade implementation.
 const journalSource=await readFile(new URL("../../src/lib/e2ee/browser-enrollment.ts",import.meta.url),"utf8");
 const journalConstants=journalSource.slice(journalSource.indexOf('const DB_NAME ='),journalSource.indexOf('const hex ='));
@@ -464,7 +466,7 @@ async function scenario(name, engine, options = {}) {
     assert.equal(await decrypt(b, e2), second, "later message first");
     assert.equal(await decrypt(b, e1), first, "out-of-order earlier message");
     const testRoom="!chatplus-test-"+"a".repeat(64)+":chatplus.invalid";
-    async function rotateAndShare() {
+    async function rotateAndShare(targetRoom=testRoom) {
       const requests=await a.evaluate(async ({testRoom,recipient})=>{
         const {sdk,machine}=globalThis.fixture;
         machine.roomKeyRequestsEnabled=false;
@@ -477,12 +479,12 @@ async function scenario(name, engine, options = {}) {
         settings.rotationPeriodMessages=BigInt(100);
         const requests=await machine.shareRoomKey(roomId,[new sdk.UserId(recipient.user)],settings);
         return requests.map(r=>({id:r.id,type:r.type,event_type:r.event_type,body:r.body}));
-      },{testRoom,recipient:bob});
+      },{testRoom:targetRoom,recipient:bob});
       const packets=eventContract.validateRoomKeyPackets(requests,bob.user,aIdentity.curve25519,[{deviceId:bob.device,curve25519:bIdentity.curve25519}]);
       assert.equal(packets.flatMap(p=>p.recipients).length,1);
       return {requests,packets};
     }
-    async function deliverRotated(batch) {
+    async function deliverRotated(batch,targetRoom=testRoom) {
       for(const packet of batch.packets) {
         for(const recipient of packet.recipients) {
           const content=eventContract.olmEventContent(recipient.envelope);
@@ -496,7 +498,12 @@ async function scenario(name, engine, options = {}) {
           assert.equal(processed.type,"m.room_key");
           assert.equal(processed.sender,alice.user);
           assert.equal(processed.senderKey,aIdentity.curve25519);
-          eventContract.validateTestRoomKey({room_id:processed.room_id,algorithm:processed.algorithm,session_id:processed.session_id},testRoom);
+          if(targetRoom===testRoom)eventContract.validateTestRoomKey({room_id:processed.room_id,algorithm:processed.algorithm,session_id:processed.session_id},targetRoom);
+          else{
+            assert.equal(processed.room_id,targetRoom);
+            assert.equal(processed.algorithm,"m.megolm.v1.aes-sha2");
+            assert.ok(typeof processed.session_id==="string"&&processed.session_id.length>0);
+          }
         }
         await a.evaluate(async id=>{const {sdk,machine}=globalThis.fixture;await machine.markRequestAsSent(id,sdk.RequestType.ToDevice,"{}");},packet.requestId);
       }
@@ -521,6 +528,36 @@ async function scenario(name, engine, options = {}) {
     assert.equal(await decrypt(b,newEvent,testRoom),"fixture rotation new");
     await assert.rejects(decrypt(x,newEvent,testRoom),"unrelated device must not decrypt rotated session");
     await assert.rejects(decrypt(b,newEvent,room),"rotated session cannot be used in another room");
+    // Synthetic legacy import uses an isolated native destination room.
+    // No live migration endpoint, source records or external service.
+    const migrationOrigin="https://chatplus-git-staging-soumya100s-projects.vercel.app";
+    const generation="a".repeat(64),activationId="b".repeat(32);
+    const roomHash=Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",new TextEncoder().encode(JSON.stringify(["chatplus-e2ee-direct-room-v1",migrationOrigin,"alice","bob",generation,activationId])))),n=>n.toString(16).padStart(2,"0")).join("");
+    const migrationRoom="!chatplus-direct-"+roomHash+":chatplus.invalid";
+    const scope={origin:migrationOrigin,actor:"alice",peer:"bob",generation,activationId,roomId:migrationRoom,migrationId:"c".repeat(32),checkpoint:"d".repeat(64)};
+    const source={id:"fixture_old_message",senderId:"alice",receiverId:"bob",text:"  fixture legacy text  ",timestamp:Date.now()-10000};
+    const migrationPayload=await legacyMigration.prepareLegacyMigrationPayload(scope,source);
+    await deliverRotated(await rotateAndShare(migrationRoom),migrationRoom);
+    const migrationEvent=await a.evaluate(async ({roomId,payload,eventType,sender})=>{
+      const {sdk,machine}=globalThis.fixture;
+      const content=JSON.parse(await machine.encryptRoomEvent(new sdk.RoomId(roomId),eventType,JSON.stringify(payload)));
+      return {type:"m.room.encrypted",sender,event_id:"$"+payload.eventId+":fixture.invalid",origin_server_ts:Date.now(),content};
+    },{roomId:migrationRoom,payload:migrationPayload,eventType:legacyMigration.LEGACY_MIGRATION_EVENT_TYPE,sender:alice.user});
+    messageContract.megolmCiphertextSchema.parse(migrationEvent.content);
+    assert.ok(!JSON.stringify(migrationEvent).includes(source.text));
+    await assert.rejects(decrypt(x,migrationEvent,migrationRoom),"unrelated device cannot decrypt import");
+    await assert.rejects(decrypt(b,migrationEvent,testRoom),"wrong room cannot decrypt import");
+    const openedMigration=await b.evaluate(async ({event,roomId})=>{
+      const {sdk,machine}=globalThis.fixture;
+      const opened=await machine.decryptRoomEvent(JSON.stringify(event),new sdk.RoomId(roomId),new sdk.DecryptionSettings(sdk.TrustRequirement.Untrusted));
+      return JSON.parse(opened.event);
+    },{event:migrationEvent,roomId:migrationRoom});
+    assert.equal(openedMigration.type,legacyMigration.LEGACY_MIGRATION_EVENT_TYPE);
+    assert.equal(openedMigration.sender,alice.user);
+    const verifiedImport=await legacyMigration.validateLegacyMigrationPayload(scope,openedMigration.content,"alice",migrationPayload.eventId);
+    assert.deepEqual(verifiedImport,migrationPayload);
+    assert.equal(verifiedImport.body,source.text);
+    console.log(name+": native migration-specific Megolm payload roundtrip PASS");
     // Challenge plaintext is created inside Alice's isolated browser.
     // The fixture transfers only the nested Olm ciphertext and commitment.
     const challenge=await a.evaluate(async ({testRoom,alice,bob,sessionId})=>{
