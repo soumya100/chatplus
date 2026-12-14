@@ -1065,7 +1065,7 @@ test("experimental ciphertext history is roster-bound, device-scoped, idempotent
   const record={eventId:"fixture-event",roomId:room,senderAccountId:"alice",peerAccountId:"bob",senderDeviceId:a.deviceId,content:{device_id:a.deviceId,sender_key:a.curve25519,ciphertext:"encrypted-only"},recipients:[{deviceId:b.deviceId,ed25519:b.ed25519,curve25519:b.curve25519}],fingerprint:"fixture",createdAt:now-1000,expiresAt:now-1000+604800000,proof:{timestamp:now}};
   async function call(action,nonce,options={}){
     const actor=options.actor||"alice",peer=actor==="alice"?"bob":"alice",own=options.device||(actor==="alice"?a:b);
-    const keys=["user:"+actor,"user:"+peer,"registry:"+actor,"registry:"+peer,"friends:"+actor,"friends:"+peer,"nonce:"+nonce,options.generation?"history:"+options.generation:"history",options.generation?"sequence:"+options.generation:"sequence","friendship:message"];
+    const keys=["user:"+actor,"user:"+peer,"registry:"+actor,"registry:"+peer,"friends:"+actor,"friends:"+peer,"nonce:"+nonce,options.generation?"history:"+options.generation:"history",options.generation?"sequence:"+options.generation:"sequence","friendship:message","policy:message"];
     const args=[actor,peer,String(options.version??(actor==="alice"?2:3)),own.deviceId,own.ed25519,own.curve25519,action,String(options.now??now),room,options.key||"event:1",JSON.stringify(options.record||record),String(options.after??0),options.generation??""];
     const [status,body]=(await evalLua(script,keys,args)).split("\n");
     return [Number(status),JSON.parse(body)];
@@ -1074,6 +1074,12 @@ test("experimental ciphertext history is roster-bound, device-scoped, idempotent
   await redis(["SADD","friends:alice","bob"]);
   await redis(["SADD","friends:bob","alice"]);
   assert.equal((await call("send","stale",{version:1}))[0],0);
+  await redis(["SET","policy:message","reserved"]);
+  assert.equal((await call("send","reserved-send"))[0],0);
+  assert.equal((await call("history","reserved-history",{actor:"bob"}))[0],0);
+  assert.equal(await redis(["EXISTS","nonce:reserved-send"]),"0");
+  assert.equal(await redis(["EXISTS","nonce:reserved-history"]),"0");
+  await redis(["DEL","policy:message"]);
   // An app worker can pass signature validation and then stall before Redis.
   // Both send and history must reject stale/future signed requests without
   // consuming a nonce, allocating a sequence or pruning expired rows.

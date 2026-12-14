@@ -4,6 +4,7 @@ import { listRegisteredDevices } from "./device-store"
 import { experimentalMessageIdentity, EXPERIMENTAL_MESSAGE_RETENTION_MS, type ExperimentalMessageRequest } from "./message-contract"
 import { experimentalRoomFor, verifyExperimentalMessage } from "./message-policy"
 import { friendshipGenerationKey } from "./friendship-generation"
+import {conversationPolicyKey} from "./conversation-policy"
 import { experimentalGenerationSchema } from "./message-contract"
 import { getDirectChatAuthorization } from "../chat-access"
 
@@ -24,6 +25,9 @@ if a.id~=ARGV[1] or b.id~=ARGV[2] or ARGV[1]==ARGV[2] or
    (a.suspendedAt and a.suspendedAt~=cjson.null) or (b.suspendedAt and b.suspendedAt~=cjson.null) or
    tonumber((a.auth or {}).sessionVersion or 0)~=tonumber(ARGV[3]) then return {0,"{}"} end
 if redis.call("SISMEMBER",KEYS[5],ARGV[2])~=1 or redis.call("SISMEMBER",KEYS[6],ARGV[1])~=1 then return {0,"{}"} end
+-- The experimental transport cannot serve a reserved real conversation.
+-- Check the persistent latch in the same transaction as reads and writes.
+if #KEYS~=11 or redis.call("EXISTS",KEYS[11])==1 then return {0,"{}"} end
 -- The signed room was derived from this exact friendship generation.
 if (redis.call("GET",KEYS[10]) or "")~=ARGV[13] then return {0,"{}"} end
 local raw=redis.call("HGET",KEYS[3],ARGV[4])
@@ -162,7 +166,7 @@ export async function processExperimentalMessage(actor:string,version:number,ori
   const eventKey=request.action==="send"?digest(JSON.stringify([actor,own.deviceId,request.eventId])):""
   const keys=["user:"+actor,"user:"+peer,registry(actor),registry(peer),"user:"+actor+":friends","user:"+peer+":friends",
     "e2ee:experimental-message-nonce:"+digest(JSON.stringify([actor,own.deviceId,request.nonce])),
-    "e2ee:experimental-messages:"+roomDigest,"e2ee:experimental-message-sequence:"+roomDigest,generationKey]
+    "e2ee:experimental-messages:"+roomDigest,"e2ee:experimental-message-sequence:"+roomDigest,generationKey,conversationPolicyKey([actor,peer].sort().join("--"))]
   const [status,raw]=await db.eval(experimentalMessageAtomic,keys,[actor,peer,String(version),own.deviceId,own.ed25519,own.curve25519,
     request.action,String(request.timestamp),request.roomId,eventKey,JSON.stringify(record),String(request.action==="history"?request.after:0),generation.data]) as [number|string,unknown]
   const body=typeof raw==="string"?JSON.parse(raw):raw

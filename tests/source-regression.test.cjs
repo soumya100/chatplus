@@ -1230,3 +1230,17 @@ test("activation preparation requires a matching signed revision and leaves the 
   assert.match(store,/current\.activationApprovals\[role\]=\{revision:|current\.activationApprovals\[role\]=\{revision=/);
   assert.doesNotMatch(store,/redis\.call\("(?:SET|DEL|EXPIRE|PEXPIRE)",KEYS\[9\]/);
 });
+
+
+test("encrypted composer has no automatic plaintext fallback and only retries durable ciphertext",()=>{
+  const ui=read("src/components/Chat/ExperimentalConversation.tsx");
+  const browser=read("src/lib/e2ee/browser-enrollment.ts");
+  const chat=read("src/components/Chat/index.tsx");
+  const store=read("src/lib/e2ee/message-store.ts");
+  assert.match(ui,/matchesPendingDraft\(readiness,attempt\.current\)/);
+  assert.match(ui,/action==="retry"&&composer\.kind!=="retry"/);
+  assert.match(browser,/await journalWrite\(key,pending\)[\s\S]*?signal\?\.throwIfAborted\(\)[\s\S]*?experimentalMessageRequest\(machine,scope,accountId,version,identity,target,roomId,"send",pending,signal\)/);
+  assert.match(chat,/experiment\?\(status\.experimentAvailable\?/);
+  assert.match(chat,/Encrypted test mode unavailable/);
+  assert.match(store,/redis\.call\("EXISTS",KEYS\[11\]\)==1/);
+});

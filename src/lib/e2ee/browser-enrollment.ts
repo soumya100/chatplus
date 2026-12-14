@@ -9,6 +9,7 @@ import { experimentalMessageRequestSchema, experimentalMessageStatement, experim
 import { SESSION_CHALLENGE_TYPE,SESSION_RECEIPT_TYPE,SESSION_CHALLENGE_TTL_MS,sessionChallengeMetadata,sessionSecretSchema,sessionEvidenceSchema,sessionCommitmentInput,sameSession,validateSessionChallenge,sessionEvidenceCurrent,sessionConfirmationCurrent,sessionConfirmationStatement,sessionConfirmationSchema,signedSessionReceiptSchema,type SessionConfirmation,type SessionEvidence,type SessionSecret } from "./session-readiness"
 import { roomKeyRecoveryDecision,type RoomKeyPacketProgress,type RoomKeyBatchStage } from "./room-key-recovery"
 import {prepareNativeOlmClaim,type OlmClaimIntent} from "./olm-claim-recovery"
+import {experimentalComposerState,type ExperimentalComposerState} from "./experimental-composer-state"
 import { DEVICE_PROBE_TYPE, DEVICE_EVENT_RETENTION_MS, deviceProbeContent, deviceEventStatement, deviceEventIdentity, deviceEventRequestSchema, validateDeviceInbox, reconstructSendProof, olmEventContent, extractOlmEnvelope, validateMultiAccountRoomKeyPackets, validateTestRoomKey, type DeviceEventProof, type DeviceEnvelope, type QueuedDeviceEvent } from "./device-event-contract"
 
 type LocalDevice = { scope: string; deviceId: string; storeSecret: string }
@@ -832,28 +833,50 @@ async function experimentalMessageRequest(machine:Machine,scope:string,actor:str
 
 // A new send requires a completed room-key fanout marker. A retry must
 // explicitly reuse the exact journalled ciphertext and event ID, not new text.
-export async function sendExperimentalMessage(accountId:string,target:string,text?:string){
+export async function inspectExperimentalComposer(accountId:string,target:string,signal?:AbortSignal):Promise<ExperimentalComposerState>{
+  const result=await withRegisteredBrowser(accountId,async(scope,identity,devices,machine,version)=>{
+    await assertOlmClaimSettled(scope,identity.deviceId,target)
+    await assertOlmClaimSettled(scope,identity.deviceId,accountId)
+    const directory=await queryPeer(machine,scope,identity,accountId,version,target,signal)
+    if(!directory.devices.length||directory.devices.some(d=>d.comparison!=="matched"))return {kind:"blocked",reason:"Compare every active peer device in Security settings."} as const
+    const peer=recipientSnapshot(directory.devices)
+    const siblings=await comparedSiblingSnapshot(scope,identity,devices)
+    const roomId=directory.context.roomId
+    const pending=await journalRead<PendingTestMessage>(JSON.stringify(["test-message-out",scope,identity.deviceId,target,roomId]))
+    const marker=await journalRead<TestSessionMarker>(JSON.stringify(["test-session",scope,identity.deviceId,target,roomId]))
+    signal?.throwIfAborted()
+    if(await experimentalRoomId(accountId,target,signal)!==roomId)throw new Error("Conversation changed.")
+    return experimentalComposerState({identity,peer,siblings,pending,marker,now:Date.now(),retentionMs:EXPERIMENTAL_MESSAGE_RETENTION_MS})
+  },Boolean(signal),signal)
+  signal?.throwIfAborted()
+  return result??{kind:"blocked",reason:"Register this browser in Security settings."}
+}
+export async function sendExperimentalMessage(accountId:string,target:string,text?:string,options?:{signal?:AbortSignal;eventId?:string}){
+  const signal=options?.signal
+  signal?.throwIfAborted()
   const result=await withRegisteredBrowser(accountId,async(scope,identity,_devices,machine,version)=>{
     await assertOlmClaimSettled(scope,identity.deviceId,target)
     await assertOlmClaimSettled(scope,identity.deviceId,accountId)
     const sdk=await import("@matrix-org/matrix-sdk-crypto-wasm")
-    const directory=await queryPeer(machine,scope,identity,accountId,version,target)
+    const directory=await queryPeer(machine,scope,identity,accountId,version,target,signal)
     if(!directory.devices.length||directory.devices.some(d=>d.comparison!=="matched")) throw new Error("Compare every peer device first.")
     const snapshot=recipientSnapshot(directory.devices)
     const pins=await readPins(scope,identity.deviceId)
     const siblings:PeerDevice[]=_devices.filter(d=>d.revokedAt===null&&d.deviceId!==identity.deviceId).map(d=>({...d,comparison:comparisonStatus(d,pins.find(p=>p.deviceId===d.deviceId))}))
     if(siblings.some(d=>d.comparison!=="matched"))throw new Error("Compare every active sibling device first.")
     const ownSnapshot=recipientSnapshot(siblings)
-    await pruneJournal()
     const roomId=directory.context.roomId
     const key=JSON.stringify(["test-message-out",scope,identity.deviceId,target,roomId])
     let pending=await journalRead<PendingTestMessage>(key)
     if(pending&&text!==undefined) throw new Error("An encrypted message is pending. Use retry before composing another.")
     if(!pending&&text===undefined) return "No pending encrypted message."
+    const marker=await journalRead<TestSessionMarker>(JSON.stringify(["test-session",scope,identity.deviceId,target,roomId]))
+    const readiness=experimentalComposerState({identity,peer:snapshot,siblings:ownSnapshot,pending,marker,now:Date.now(),retentionMs:EXPERIMENTAL_MESSAGE_RETENTION_MS})
+    if(readiness.kind==="blocked")throw new Error(readiness.reason)
+    signal?.throwIfAborted()
     if(!pending){
-      const marker=await journalRead<TestSessionMarker>(JSON.stringify(["test-session",scope,identity.deviceId,target,roomId]))
-      if(!marker||marker.expiresAt<=Date.now()||JSON.stringify(marker.recipients)!==JSON.stringify(snapshot)||JSON.stringify(marker.ownRecipients||[])!==JSON.stringify(ownSnapshot)) throw new Error("Rotate and exchange a test room key for all current devices first.")
-      const eventId=hex(crypto.getRandomValues(new Uint8Array(16)))
+      if(!marker||readiness.kind!=="ready")throw new Error("Rotate and exchange a test room key for all current devices first.")
+      const eventId=options?.eventId??hex(crypto.getRandomValues(new Uint8Array(16)))
       const body=testMessageContent.parse({msgtype:"m.text",body:text?.trim(),chatplus_event_id:eventId})
       const content=megolmCiphertextSchema.parse(JSON.parse(await machine.encryptRoomEvent(new sdk.RoomId(roomId),"m.room.message",JSON.stringify(body))))
       if(content.session_id!==marker.sessionId||content.device_id!==identity.deviceId||content.sender_key!==identity.curve25519){
@@ -866,11 +889,14 @@ export async function sendExperimentalMessage(accountId:string,target:string,tex
     }
     if(pending.createdAt+EXPERIMENTAL_MESSAGE_RETENTION_MS<=Date.now()) throw new Error("Pending encrypted message expired.")
     if(JSON.stringify(pending.recipients)!==JSON.stringify(snapshot)||JSON.stringify(pending.ownRecipients||[])!==JSON.stringify(ownSnapshot)||pending.content.device_id!==identity.deviceId||pending.content.sender_key!==identity.curve25519) throw new Error("Pending encrypted message has a different recipient roster; it cannot be sent.")
-    const reply=await experimentalMessageRequest(machine,scope,accountId,version,identity,target,roomId,"send",pending)
+    // Once native encryption has advanced, persist its ciphertext even when
+    // the UI aborts. Never re-encrypt a possibly committed send on retry.
+    signal?.throwIfAborted()
+    const reply=await experimentalMessageRequest(machine,scope,accountId,version,identity,target,roomId,"send",pending,signal)
     if(reply.eventId!==pending.eventId||!Number.isSafeInteger(reply.sequence)||reply.sequence<1||typeof reply.duplicate!=="boolean") throw new Error("Invalid encrypted message receipt.")
     await journalWrite(key,undefined)
     return "Encrypted test message accepted. Recipient decryption is not confirmed."
-  })
+  },Boolean(signal),signal)
   if(result===null) throw new Error("Register this browser first.")
   return result
 }

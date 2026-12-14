@@ -6,7 +6,8 @@ import {pusherClient} from "@/lib/pusher"
 import {e2eeWakeupChannel,e2eeWakeupSchema,E2EE_WAKEUP_EVENT} from "@/lib/e2ee/wakeup-contract"
 import {sasSessionIdentity} from "@/lib/e2ee/sas-contract"
 import Link from "next/link"
-import {readExperimentalMessages,sendExperimentalMessage,type TestMessageView} from "@/lib/e2ee/browser-enrollment"
+import {inspectExperimentalComposer,readExperimentalMessages,sendExperimentalMessage,type TestMessageView} from "@/lib/e2ee/browser-enrollment"
+import {matchesPendingDraft,type ExperimentalComposerState} from "@/lib/e2ee/experimental-composer-state"
 
 type Props={accountId:string;peerId:string;peerName:string}
 export default function ExperimentalConversation(props:Props){
@@ -19,6 +20,9 @@ export default function ExperimentalConversation(props:Props){
 function ActiveExperimentalConversation({accountId,peerId,peerName}:Props){
   const [messages,setMessages]=useState<TestMessageView[]>([])
   const [draft,setDraft]=useState("")
+  const [composer,setComposer]=useState<ExperimentalComposerState>({kind:"blocked",reason:"Checking encrypted composer readiness…"})
+  const [uncertain,setUncertain]=useState(false)
+  const attempt=useRef<string|null>(null)
   const [busy,setBusy]=useState(false)
   const [notice,setNotice]=useState("")
   const [error,setError]=useState("")
@@ -34,11 +38,22 @@ function ActiveExperimentalConversation({accountId,peerId,peerName}:Props){
     setBusy(true)
     try{
       const next=await readExperimentalMessages(accountId,peerId,AbortSignal.any([owner.signal,AbortSignal.timeout(15000)]))
-      if(lifecycle.current===owner&&!owner.signal.aborted){setMessages(next);setError("")}
+      if(lifecycle.current===owner&&!owner.signal.aborted)setMessages(next)
+      const readiness=await inspectExperimentalComposer(accountId,peerId,AbortSignal.any([owner.signal,AbortSignal.timeout(15000)]))
+      if(lifecycle.current===owner&&!owner.signal.aborted){
+        setComposer(readiness)
+        if(matchesPendingDraft(readiness,attempt.current)){
+          setDraft("")
+          attempt.current=null
+          setUncertain(false)
+          setNotice("Your ciphertext was saved locally. Retry the existing encrypted message; do not compose it again.")
+        }
+      }
     }catch{
       if(lifecycle.current===owner&&!owner.signal.aborted){
         setMessages([])
-        setError("Encrypted test history unavailable. Retry after checking your device and session.")
+        setComposer({kind:"blocked",reason:"Unable to verify encrypted composer readiness. Refresh or check Security settings."})
+        setError("Encrypted test history or readiness unavailable. Retry after checking your device and session.")
       }
     }finally{inFlight.current=false;if(lifecycle.current===owner&&!owner.signal.aborted)setBusy(false)}
   },[accountId,peerId])
@@ -78,18 +93,24 @@ function ActiveExperimentalConversation({accountId,peerId,peerName}:Props){
   async function act(action:"send"|"retry"|"history"){
     if(action==="history"){await refresh(true);return}
     const owner=lifecycle.current
-    if(!owner||owner.signal.aborted||inFlight.current||action==="send"&&!draft.trim())return
+    if(!owner||owner.signal.aborted||inFlight.current||action==="send"&&(!draft.trim()||uncertain||composer.kind!=="ready")||action==="retry"&&composer.kind!=="retry")return
+    const eventId=action==="send"?Array.from(crypto.getRandomValues(new Uint8Array(16)),byte=>byte.toString(16).padStart(2,"0")).join(""):undefined
+    if(eventId)attempt.current=eventId
     inFlight.current=true
     setBusy(true)
     setNotice("")
     setError("")
     try{
-      const result=await sendExperimentalMessage(accountId,peerId,action==="send"?draft:undefined)
+      const result=await sendExperimentalMessage(accountId,peerId,action==="send"?draft:undefined,{eventId,signal:AbortSignal.any([owner.signal,AbortSignal.timeout(20000)])})
       if(lifecycle.current===owner&&!owner.signal.aborted){
         setNotice(result)
-        if(action==="send")setDraft("")
+        if(action==="send"){setDraft("");attempt.current=null;setUncertain(false)}
       }
-    }catch{if(lifecycle.current===owner&&!owner.signal.aborted)setError("Encrypted test operation failed. Check device comparison, test room-key exchange and pending retry in Security settings. No plaintext fallback.")}
+    }catch{if(lifecycle.current===owner&&!owner.signal.aborted){
+      if(action==="send")setUncertain(true)
+      setComposer({kind:"blocked",reason:"Refreshing delivery state before another send."})
+      setError("Encrypted test operation did not return a confirmed receipt. Check the pending ciphertext before attempting another send. No plaintext fallback.")
+    }}
     finally{inFlight.current=false;if(lifecycle.current===owner&&!owner.signal.aborted)setBusy(false)}
     if(lifecycle.current===owner&&!owner.signal.aborted)await refresh(true)
   }
@@ -108,11 +129,15 @@ function ActiveExperimentalConversation({accountId,peerId,peerName}:Props){
     <form aria-busy={busy} className="shrink-0 space-y-2 border-t bg-white px-4 py-3 dark:border-zinc-800 dark:bg-zinc-900" onSubmit={event=>{event.preventDefault();void act("send")}}>
       {error&&<p role="alert" className="text-xs text-rose-600 dark:text-rose-300">{error}</p>}
       {notice&&<p role="status" className="text-xs text-gray-600 dark:text-gray-300">{notice}</p>}
-      <label htmlFor="main-chat-test-message" className="block text-xs font-semibold">Synthetic test message</label>
-      <textarea id="main-chat-test-message" autoComplete="off" required maxLength={500} rows={2} value={draft} disabled={busy} onChange={e=>setDraft(e.target.value)} className="w-full rounded-xl border border-gray-300 bg-transparent p-3 text-sm dark:border-zinc-700"/>
+      <div role="status" className="rounded-lg border px-3 py-2 text-xs dark:border-zinc-700">
+        {composer.kind==="ready"?"Ready for encrypted test text.":composer.kind==="retry"?"An encrypted message is pending. Retry the exact saved ciphertext before composing another.":composer.reason}
+      </div>
+      {uncertain&&<p role="alert" className="text-xs text-amber-700 dark:text-amber-300">Delivery of this draft is uncertain. Review history and pending status before editing it or starting a new message.</p>}
+      <div className="flex items-center justify-between"><label htmlFor="main-chat-test-message" className="block text-xs font-semibold">Synthetic test message</label><span className="text-xs text-gray-500">{draft.length}/500</span></div>
+      <textarea id="main-chat-test-message" autoComplete="off" required maxLength={500} rows={2} value={draft} disabled={busy||composer.kind==="retry"} onChange={e=>{setDraft(e.target.value);attempt.current=null;setUncertain(false)}} className="w-full rounded-xl border border-gray-300 bg-transparent p-3 text-sm dark:border-zinc-700"/>
       <div className="flex flex-wrap gap-2">
-        <button type="submit" disabled={busy||!draft.trim()} className="min-h-[44px] rounded-xl bg-indigo-600 px-4 text-sm font-semibold text-white disabled:opacity-50">Encrypt and send test message</button>
-        <button type="button" disabled={busy} onClick={()=>void act("retry")} className="min-h-[44px] rounded-xl border px-3 text-xs font-semibold disabled:opacity-50">Retry encrypted message</button>
+        <button type="submit" disabled={busy||uncertain||composer.kind!=="ready"||!draft.trim()} className="min-h-[44px] rounded-xl bg-indigo-600 px-4 text-sm font-semibold text-white disabled:opacity-50">Encrypt and send test message</button>
+        <button type="button" disabled={busy||composer.kind!=="retry"} onClick={()=>void act("retry")} className="min-h-[44px] rounded-xl border px-3 text-xs font-semibold disabled:opacity-50">Retry encrypted message</button>
         <button type="button" disabled={busy} onClick={()=>void act("history")} className="min-h-[44px] rounded-xl border px-3 text-xs font-semibold disabled:opacity-50">Retrieve and decrypt history</button>
       </div>
     </form>

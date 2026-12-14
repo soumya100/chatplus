@@ -659,13 +659,14 @@ function DirectConversation(props:ChatProps){
   return <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
     <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-gray-200 bg-white px-4 py-2 text-xs dark:border-zinc-800 dark:bg-zinc-900" aria-label="Conversation encryption status">
       <span className="font-medium text-gray-600 dark:text-gray-300">Not end-to-end encrypted</span>
-      {status.experimentAvailable&&<div className="flex flex-wrap items-center gap-3">
+      {(status.experimentAvailable||experiment)&&<div className="flex flex-wrap items-center gap-3">
         <Link href="/dashboard/security" className="font-medium text-indigo-600 dark:text-indigo-300">Prepare encryption</Link>
         <button type="button" onClick={()=>setExperiment(v=>!v)} className="min-h-[36px] rounded-lg border px-3 font-semibold">{experiment?"Return to legacy chat":"Open encrypted test conversation"}</button>
       </div>}
     </div>
-    {experiment&&status.experimentAvailable?
+    {experiment?(status.experimentAvailable?
       <ExperimentalConversation key={chatId} accountId={sessionId} peerId={chatPartner.id} peerName={chatPartner.name}/>:
+      <section aria-label="Encrypted test mode unavailable" className="flex flex-1 items-center justify-center px-6 text-center text-sm">Encrypted test mode is unavailable. Messaging is paused; return to legacy chat explicitly if you intend to send plaintext.</section>):
       <LegacyChat {...props} beforePlaintextSend={beforePlaintextSend}/>}
   </div>
 }
