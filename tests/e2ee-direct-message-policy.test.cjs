@@ -167,3 +167,39 @@ test("cross-conversation forwarding requires the exact currently reserved destin
   assert.throws(()=>st.requireDirectForwardDestination(valid,"alice","bob"));
   assert.throws(()=>st.requireDirectForwardDestination(valid,"alice","alice"));
 });
+
+
+test("direct offline outbox migrates a single message, preserves FIFO and reserves durable retry backoff",()=>{
+  const q=load("src/lib/e2ee/direct-outbox.ts",{"./message-contract":m});
+  const key=n=>Buffer.alloc(32,n).toString("base64").replace(/=+$/,"");
+  const now=Date.now(),peer=[{deviceId:"bob-device",ed25519:key(1),curve25519:key(2)}];
+  const msg=n=>({eventId:n.toString(16).padStart(32,"0"),createdAt:now,recipients:peer,ownRecipients:[],content:{algorithm:"m.megolm.v1.aes-sha2",ciphertext:"YQ",device_id:"alice-device",sender_key:key(3),session_id:key(4)}});
+  let out=q.readDirectOutbox(msg(1));
+  assert.deepEqual(out.entries[0].message,msg(1));
+  for(let n=2;n<=10;n++)out=q.appendDirectOutbox(out,msg(n),now);
+  assert.equal(out.entries.length,10);
+  assert.throws(()=>q.appendDirectOutbox(out,msg(11),now));
+  assert.throws(()=>q.appendDirectOutbox(q.readDirectOutbox(msg(1)),msg(1),now));
+  const reserved=q.reserveDirectAttempt(out,now);
+  assert.equal(reserved.entries[0].attempts,1);
+  assert.equal(reserved.entries[0].nextAttemptAt,now+15000);
+  assert.equal(q.reserveDirectAttempt(reserved,now+1),undefined);
+  const saturated={...reserved,entries:[{...reserved.entries[0],attempts:16,nextAttemptAt:0},...reserved.entries.slice(1)]};
+  assert.equal(q.reserveDirectAttempt(saturated,now).entries[0].nextAttemptAt,now+300000);
+  assert.equal(q.reserveDirectAttempt(saturated,now).entries[0].attempts,16);
+  assert.throws(()=>q.appendDirectOutbox(undefined,{...msg(11),createdAt:now+1},now));
+  assert.throws(()=>q.appendDirectOutbox(undefined,{...msg(11),createdAt:now-m.EXPERIMENTAL_MESSAGE_RETENTION_MS},now));
+  const retry=q.reserveDirectAttempt(reserved,now+15000);
+  assert.equal(retry.entries[0].nextAttemptAt,now+45000);
+  assert.throws(()=>q.removeDirectHead(retry,msg(2).eventId));
+  out=q.removeDirectHead(retry,msg(1).eventId);
+  assert.equal(out.entries[0].message.eventId,msg(2).eventId);
+  assert.equal(out.entries[0].attempts,0);
+  assert.equal(q.canAppendDirectOutbox(out,now,peer,[],"alice-device",key(3),key(4)),true);
+  assert.equal(q.canAppendDirectOutbox(out,now,peer,[],"alice-device",key(3),key(5)),false);
+  assert.equal(q.canAppendDirectOutbox(out,now+m.EXPERIMENTAL_MESSAGE_RETENTION_MS,peer,[],"alice-device",key(3),key(4)),false);
+  assert.throws(()=>q.readDirectOutbox({version:1,entries:[]}));
+  assert.throws(()=>q.readDirectOutbox({...msg(1),body:"plaintext"}));
+  for(let n=2;n<=10;n++)out=q.removeDirectHead(out,msg(n).eventId);
+  assert.equal(out,undefined);
+});

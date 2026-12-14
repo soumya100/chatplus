@@ -1,7 +1,7 @@
 export type ExperimentalComposerState=
   |{kind:"ready"}
-  |{kind:"retry";eventId:string}
-  |{kind:"blocked";reason:string;eventId?:string}
+  |{kind:"retry";eventId:string;queueCount?:number}
+  |{kind:"blocked";reason:string;eventId?:string;queueCount?:number}
 
 type Identity={deviceId:string;ed25519:string;curve25519:string}
 type Pending={eventId:string;createdAt:number;recipients:Identity[];ownRecipients?:Identity[];content:{device_id:string;sender_key:string}}

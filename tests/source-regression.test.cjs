@@ -1366,3 +1366,15 @@ test("forwarding another conversation never dispatches legacy actions or source-
   assert.match(ui,/sendExperimentalMessage\(accountId,destination,draft,\{directActivationId:activationId,eventId,signal,directAction:\{kind:"forward"\}\}\)/);
   assert.match(ui,/Open destination to reconcile forwarding/);
 });
+
+
+test("direct offline queue keeps exact FIFO ciphertext and durable retry schedule under native lock",()=>{
+  const browser=read("src/lib/e2ee/browser-enrollment.ts");
+  const outbox=read("src/lib/e2ee/direct-outbox.ts");
+  assert.match(browser,/await journalUpdate\(\[\[key,updated\],\[markerKey/);
+  assert.match(browser,/reserveDirectAttempt\(outbox,Date.now\(\)\)/);
+  assert.match(browser,/removeDirectHead\(reserved,pending.eventId\)/);
+  assert.match(browser,/removeDirectHead\(outbox,pending.eventId\)/);
+  assert.match(outbox,/DIRECT_OUTBOX_LIMIT=10/);
+  assert.match(outbox,/Math.min\(300000,15000\*/);
+});

@@ -10,6 +10,7 @@ import { SESSION_CHALLENGE_TYPE,SESSION_RECEIPT_TYPE,SESSION_CHALLENGE_TTL_MS,se
 import { roomKeyRecoveryDecision,type RoomKeyPacketProgress,type RoomKeyBatchStage } from "./room-key-recovery"
 import {prepareNativeOlmClaim,type OlmClaimIntent} from "./olm-claim-recovery"
 import {experimentalComposerState,directRotationNeeded,directMaintenanceDecision,type ExperimentalComposerState} from "./experimental-composer-state"
+import {readDirectOutbox,appendDirectOutbox,removeDirectHead,reserveDirectAttempt,canAppendDirectOutbox,type DirectOutbox} from "./direct-outbox"
 import {makeDirectPlaintext,parseDirectPlaintext,type DirectAction,type DirectReference} from "./direct-message-actions"
 import {directRoomInput,directRoomContextSchema,directMessageRequestSchema,directMessageStatement,directMessageIdentity,reconstructDirectSend,validateDirectHistory,directReceiptSchema,type DirectSend,type DirectRoomContext,type DirectMessageProof,type DirectHistoryEvent} from "./direct-message-contract"
 import { DEVICE_PROBE_TYPE, DEVICE_EVENT_RETENTION_MS, deviceProbeContent, deviceEventStatement, deviceEventIdentity, deviceEventRequestSchema, validateDeviceInbox, reconstructSendProof, olmEventContent, extractOlmEnvelope, validateMultiAccountRoomKeyPackets, validateTestRoomKey, validateDirectPreparationRoomKey, type DeviceEventProof, type DeviceEnvelope, type QueuedDeviceEvent } from "./device-event-contract"
@@ -797,7 +798,7 @@ export async function shareExperimentalRoomKey(accountId: string, target: string
     if(options?.automatic){
       // Recheck under the same Web Lock that owns native mutations.
       // Another tab may have sent or rotated since foreground inspection.
-      const pending=await journalRead<PendingTestMessage>(JSON.stringify(["direct-message-out",scope,identity.deviceId,target,roomId]))
+      const pending=await directPending(JSON.stringify(["direct-message-out",scope,identity.deviceId,target,roomId]))
       if(pending)return "Pending ciphertext preserved; automatic rotation deferred."
       const marker=await journalRead<TestSessionMarker>(markerKey)
       if(decision==="new"&&!directRotationNeeded(marker,snapshot,ownSnapshot,Date.now()))return "Direct session is current."
@@ -911,6 +912,12 @@ export async function shareExperimentalRoomKey(accountId: string, target: string
 
 
 type PendingTestMessage=Pick<ExperimentalSend,"eventId"|"createdAt"|"recipients"|"ownRecipients"|"content">
+async function loadDirectOutbox(key:string){return readDirectOutbox(await journalRead<unknown>(key))}
+async function directPending(key:string){return (await loadDirectOutbox(key))?.entries[0]?.message}
+function addDirectPending(current:DirectOutbox|undefined,pending:PendingTestMessage){
+  if(!pending.ownRecipients)throw Error("Direct ciphertext requires explicit sibling audience.")
+  return appendDirectOutbox(current,{...pending,ownRecipients:pending.ownRecipients},Date.now())
+}
 type TestSessionMarker={sessionId:string;recipients:ReturnType<typeof recipientSnapshot>;ownRecipients?:ReturnType<typeof recipientSnapshot>;expiresAt:number;sentCount?:number}
 // Never persist offline authorization. A fresh online verification is
 // required after reload, session change, or two minutes without contact.
@@ -935,7 +942,10 @@ export async function queueOfflineDirectMessage(accountId:string,target:string,a
     const key=JSON.stringify(["direct-message-out",scope,record.deviceId,target,roomId])
     const markerKey=JSON.stringify(["direct-preparation-session",scope,record.deviceId,target,roomId])
     const marker=await journalRead<TestSessionMarker>(markerKey)
-    if(await journalRead<PendingTestMessage>(key)||await journalRead<RoomKeyBatch>(JSON.stringify(["active-direct-room-out",scope,record.deviceId,target,roomId])))throw Error("Pending ciphertext or key exchange must be reconciled first.")
+    const outbox=await loadDirectOutbox(key)
+    if(outbox?.entries.some(entry=>entry.message.eventId===eventId))throw Error("This event is already queued.")
+    if(await journalRead<RoomKeyBatch>(JSON.stringify(["active-direct-room-out",scope,record.deviceId,target,roomId])))throw Error("Pending key exchange must be reconciled first.")
+    if(!canAppendDirectOutbox(outbox,Date.now(),grant.peer,grant.siblings,record.deviceId,grant.identity.curve25519,grant.sessionId))throw Error("Offline outbox is full, expired or bound to another device session.")
     if(!marker||marker.sessionId!==grant.sessionId||directRotationNeeded(marker,grant.peer,grant.siblings,Date.now()))throw Error("Direct session needs online rotation.")
     const peerPins=await readPins(scope,record.deviceId,await accountScope(target)),ownPins=await readPins(scope,record.deviceId)
     if(grant.peer.some(d=>comparisonStatus({...d,name:d.deviceId,revokedAt:null},peerPins.find(p=>p.deviceId===d.deviceId))!=="matched")||grant.siblings.some(d=>comparisonStatus({...d,name:d.deviceId,revokedAt:null},ownPins.find(p=>p.deviceId===d.deviceId))!=="matched"))throw Error("Local device comparison changed.")
@@ -957,8 +967,9 @@ export async function queueOfflineDirectMessage(accountId:string,target:string,a
       // No plaintext is written to the journal; no network request is made.
       // Once encrypted, keep the exact event even if the view was aborted.
       const pending:PendingTestMessage={eventId,createdAt:Date.now(),recipients:grant.peer,ownRecipients:grant.siblings,content}
-      await journalUpdate([[key,pending],[markerKey,{...marker,sentCount:(marker.sentCount??0)+1}]])
-      return "Encrypted message queued on this device. It will be revalidated on reconnect."
+      const updated=addDirectPending(outbox,pending)
+      await journalUpdate([[key,updated],[markerKey,{...marker,sentCount:(marker.sentCount??0)+1}]])
+      return {message:"Encrypted message queued on this device. It will be revalidated on reconnect.",count:updated.entries.length,headId:updated.entries[0].message.eventId}
     }finally{machine.close()}
   })
 }
@@ -967,20 +978,25 @@ export async function reconcileDirectPending(accountId:string,target:string,acti
     const context=await experimentalRoomContext(accountId,target,signal)
     const direct=await activeDirectRoomContext(accountId,target,activationId,context.generation,signal)
     const key=JSON.stringify(["direct-message-out",scope,identity.deviceId,target,direct.roomId])
-    const pending=await journalRead<PendingTestMessage>(key)
-    if(!pending)return {state:"none"} as const
+    const outbox=await loadDirectOutbox(key)
+    if(!outbox)return {state:"none"} as const
+    const pending=outbox.entries[0].message
+    const reserved=reserveDirectAttempt(outbox,Date.now())
+    if(!reserved)return {state:"deferred",eventId:pending.eventId,count:outbox.entries.length,nextAttemptAt:outbox.entries[0].nextAttemptAt} as const
+    await journalWrite(key,reserved)
     if(!pending.ownRecipients||pending.createdAt<direct.activatedAt||pending.content.device_id!==identity.deviceId||pending.content.sender_key!==identity.curve25519)throw Error("Pending ciphertext identity mismatch.")
     const fingerprint=await sha256Text(directMessageIdentity(location.origin,accountId,{...pending,ownRecipients:pending.ownRecipients,action:"send",deviceId:identity.deviceId,peerAccountId:target,roomId:direct.roomId,activationId:direct.activationId} as DirectSend))
     const reply=directReceiptSchema.parse(await directCiphertextRequest(machine,scope,accountId,version,identity,direct,"receipt",{eventId:pending.eventId,fingerprint},signal))
     if(reply.eventId!==pending.eventId)throw Error("Unexpected delivery reconciliation.")
     if(reply.state==="accepted"){
       if(reply.fingerprint!==fingerprint)throw Error("Delivery fingerprint mismatch.")
-      await journalWrite(key,undefined)
-      return {state:"accepted",eventId:pending.eventId} as const
+      const remaining=removeDirectHead(reserved,pending.eventId)
+      await journalWrite(key,remaining)
+      return {state:"accepted",eventId:pending.eventId,count:remaining?.entries.length??0} as const
     }
     // Unknown is not proof of non-delivery. Preserve the same pending
     // ciphertext; only the existing idempotent send may be retried.
-    return {state:"unknown",eventId:pending.eventId} as const
+    return {state:"unknown",eventId:pending.eventId,count:reserved.entries.length} as const
   },true,signal)
   return result??{state:"none"} as const
 }
@@ -1028,7 +1044,7 @@ export async function maintainDirectSession(accountId:string,target:string,activ
     const pins=await readPins(scope,identity.deviceId)
     const siblings=devices.filter(d=>d.revokedAt===null&&d.deviceId!==identity.deviceId)
     const compared:PeerDevice[]=siblings.map(d=>({...d,comparison:comparisonStatus(d,pins.find(p=>p.deviceId===d.deviceId))})).filter(d=>d.comparison==="matched")
-    const pending=await journalRead<PendingTestMessage>(JSON.stringify(["direct-message-out",scope,identity.deviceId,target,direct.roomId]))
+    const pending=await directPending(JSON.stringify(["direct-message-out",scope,identity.deviceId,target,direct.roomId]))
     const marker=await journalRead<TestSessionMarker>(JSON.stringify(["direct-preparation-session",scope,identity.deviceId,target,direct.roomId]))
     const batch=await journalRead<RoomKeyBatch>(JSON.stringify(["active-direct-room-out",scope,identity.deviceId,target,direct.roomId]))
     const claimInterrupted=Boolean(await journalRead<OlmClaimIntent>(olmClaimKey(scope,identity.deviceId,target))||await journalRead<OlmClaimIntent>(olmClaimKey(scope,identity.deviceId,accountId)))
@@ -1057,7 +1073,9 @@ export async function inspectExperimentalComposer(accountId:string,target:string
     const siblings=await comparedSiblingSnapshot(scope,identity,devices)
     const direct=directActivationId?await activeDirectRoomContext(accountId,target,directActivationId,directory.context.generation,signal):null
     const roomId=direct?.roomId||directory.context.roomId
-    const pending=await journalRead<PendingTestMessage>(JSON.stringify([direct?"direct-message-out":"test-message-out",scope,identity.deviceId,target,roomId]))
+    const key=JSON.stringify([direct?"direct-message-out":"test-message-out",scope,identity.deviceId,target,roomId])
+    const outbox=direct?await loadDirectOutbox(key):undefined
+    const pending=direct?outbox?.entries[0]?.message:await journalRead<PendingTestMessage>(key)
     const marker=await journalRead<TestSessionMarker>(JSON.stringify([direct?"direct-preparation-session":"test-session",scope,identity.deviceId,target,roomId]))
     signal?.throwIfAborted()
     if(direct){
@@ -1068,7 +1086,7 @@ export async function inspectExperimentalComposer(accountId:string,target:string
     const readiness=experimentalComposerState({identity,peer,siblings,pending,marker,now:Date.now(),retentionMs:EXPERIMENTAL_MESSAGE_RETENTION_MS})
     const sessionIdentity=sasSessionIdentity(accountId,version,authenticatedAt)
     if(direct&&marker&&readiness.kind==="ready"&&sessionIdentity)offlineDirectGrant={accountId,target,context:direct,identity,peer,siblings,sessionIdentity,sessionId:marker.sessionId,expiresAt:Math.min(Date.now()+120000,marker.expiresAt-120000)}
-    return readiness
+    return direct&&outbox?{...readiness,queueCount:outbox.entries.length}:readiness
   },Boolean(signal),signal)
   signal?.throwIfAborted()
   return result??{kind:"blocked",reason:"Register this browser in Security settings."}
@@ -1092,7 +1110,8 @@ export async function sendExperimentalMessage(accountId:string,target:string,tex
     const roomId=direct?.roomId||directory.context.roomId
     const key=JSON.stringify([direct?"direct-message-out":"test-message-out",scope,identity.deviceId,target,roomId])
     const markerKey=JSON.stringify([direct?"direct-preparation-session":"test-session",scope,identity.deviceId,target,roomId])
-    let pending=await journalRead<PendingTestMessage>(key)
+    let outbox=direct?await loadDirectOutbox(key):undefined
+    let pending:PendingTestMessage|undefined=direct?outbox?.entries[0]?.message:await journalRead<PendingTestMessage>(key)
     if(options?.expectedPendingId&&(!pending||pending.eventId!==options.expectedPendingId||text!==undefined))throw Error("Pending ciphertext changed; refresh before retry.")
     if(pending&&text!==undefined) throw new Error("An encrypted message is pending. Use retry before composing another.")
     if(!pending&&text===undefined) return "No pending encrypted message."
@@ -1115,8 +1134,10 @@ export async function sendExperimentalMessage(accountId:string,target:string,tex
       pending={eventId,createdAt:Date.now(),recipients:snapshot,ownRecipients:ownSnapshot,content}
       // Commit ciphertext and the rotation counter together; never
       // advance the visible send state without durable ciphertext.
-      if(direct)await journalUpdate([[key,pending],[markerKey,{...marker,sentCount:(marker.sentCount??0)+1}]])
-      else await journalWrite(key,pending)
+      if(direct){
+        outbox=addDirectPending(outbox,pending)
+        await journalUpdate([[key,outbox],[markerKey,{...marker,sentCount:(marker.sentCount??0)+1}]])
+      }else await journalWrite(key,pending)
     }
     if(pending.createdAt+EXPERIMENTAL_MESSAGE_RETENTION_MS<=Date.now()) throw new Error("Pending encrypted message expired.")
     if(JSON.stringify(pending.recipients)!==JSON.stringify(snapshot)||JSON.stringify(pending.ownRecipients||[])!==JSON.stringify(ownSnapshot)||pending.content.device_id!==identity.deviceId||pending.content.sender_key!==identity.curve25519) throw new Error("Pending encrypted message has a different recipient roster; it cannot be sent.")
@@ -1125,7 +1146,10 @@ export async function sendExperimentalMessage(accountId:string,target:string,tex
     signal?.throwIfAborted()
     const reply=direct?await directCiphertextRequest(machine,scope,accountId,version,identity,direct,"send",pending,signal):await experimentalMessageRequest(machine,scope,accountId,version,identity,target,roomId,"send",pending,signal)
     if(reply.eventId!==pending.eventId||!Number.isSafeInteger(reply.sequence)||reply.sequence<1||typeof reply.duplicate!=="boolean") throw new Error("Invalid encrypted message receipt.")
-    await journalWrite(key,undefined)
+    if(direct){
+      if(!outbox)throw Error("Missing direct outbox.")
+      await journalWrite(key,removeDirectHead(outbox,pending.eventId))
+    }else await journalWrite(key,undefined)
     return direct?"Direct pilot ciphertext accepted. Recipient decryption is not confirmed.":"Encrypted test message accepted. Recipient decryption is not confirmed."
   },Boolean(signal),signal)
   if(result===null) throw new Error("Register this browser first.")
