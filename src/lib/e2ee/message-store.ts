@@ -5,7 +5,7 @@ import { experimentalMessageIdentity, EXPERIMENTAL_MESSAGE_RETENTION_MS, type Ex
 import { experimentalRoomFor, verifyExperimentalMessage } from "./message-policy"
 import { friendshipGenerationKey } from "./friendship-generation"
 import {conversationPolicyKey} from "./conversation-policy"
-import {directMessageIdentity,type DirectMessageRequest,type DirectSend} from "./direct-message-contract"
+import {DIRECT_MESSAGE_RETENTION_MS,directMessageIdentity,type DirectMessageRequest,type DirectSend} from "./direct-message-contract"
 import {decodeDirectPolicy,verifyDirectMessage} from "./direct-message-policy"
 import { experimentalGenerationSchema } from "./message-contract"
 import { getDirectChatAuthorization } from "../chat-access"
@@ -30,8 +30,8 @@ if redis.call("SISMEMBER",KEYS[5],ARGV[2])~=1 or redis.call("SISMEMBER",KEYS[6],
 -- The experimental transport cannot serve a reserved real conversation.
 -- The direct pilot requires the exact previously validated persistent policy.
 -- No policy mutation or implicit fallback is allowed in this transaction.
-if #KEYS~=11 then return {0,"{}"} end
 local mode=ARGV[14] or "experimental"
+if (mode=="experimental" and #KEYS~=11) or (mode=="direct" and #KEYS~=14) then return {0,"{}"} end
 local activationId=""
 local activatedAt=0
 if mode=="experimental" then
@@ -66,6 +66,9 @@ local signedAt=tonumber(ARGV[8])
 if activatedAt>now then return {0,"{}"} end
 if not signedAt or signedAt~=math.floor(signedAt) or math.abs(now-signedAt)>60000 then return {0,"{}"} end
 local room=ARGV[9]
+local retention=mode=="direct" and 2592000000 or 604800000
+local after=tonumber(ARGV[12])
+if not after or after<0 or after~=math.floor(after) or after>1000000000000 then return {0,"{}"} end
 local record=nil
 if action=="send" then
   record=cjson.decode(ARGV[11])
@@ -73,7 +76,7 @@ if action=="send" then
   local expires=tonumber(record.expiresAt)
   if not created or created~=math.floor(created) or created<=0 or created>now or created<activatedAt or
      (record.activationId or "")~=activationId or
-     not expires or expires~=created+604800000 or expires<=now or
+     not expires or expires~=created+retention or expires<=now or created<=now-604800000 or
      type(record.proof)~="table" or record.proof.timestamp~=signedAt or
      record.roomId~=room or record.senderAccountId~=ARGV[1] or record.peerAccountId~=ARGV[2] or record.senderDeviceId~=ARGV[4] or
      record.content.device_id~=ARGV[4] or record.content.sender_key~=ARGV[6] then return {0,"{}"} end
@@ -82,32 +85,125 @@ end
 if not redis.call("SET",KEYS[7],"1","EX",180,"NX") then return {-1,"{}"} end
 local count=0
 local visible={}
-local items=redis.call("HGETALL",KEYS[8])
-for i=1,#items,2 do
-  local item=cjson.decode(items[i+1])
-  if tonumber(item.expiresAt)<=now then redis.call("HDEL",KEYS[8],items[i])
-  else
-    count=count+1
-    if action=="history" and item.roomId==room and (item.activationId or "")==activationId and tonumber(item.createdAt)>=activatedAt and tonumber(item.sequence)>tonumber(ARGV[12]) then
-      local permitted=item.senderAccountId==ARGV[1] and item.peerAccountId==ARGV[2] and item.senderDeviceId==ARGV[4] and item.content.sender_key==ARGV[6]
-      local audience=nil
-      if item.senderAccountId==ARGV[2] and item.peerAccountId==ARGV[1] then audience=item.recipients
-      elseif item.senderAccountId==ARGV[1] and item.peerAccountId==ARGV[2] and item.senderDeviceId~=ARGV[4] then audience=item.ownRecipients end
-      if audience then
-        for _,recipient in ipairs(audience) do
-          if recipient.deviceId==ARGV[4] and recipient.ed25519==ARGV[5] and recipient.curve25519==ARGV[6] then permitted=true end
-        end
-      end
-      if permitted then table.insert(visible,item) end
-    end
+-- Direct storage uses bounded sorted indexes. A marker distinguishes a
+-- never-indexed pilot room from a damaged index; never silently rebuild a
+-- large or partially indexed room. Preserve old seven-day row expiries.
+local function directRow(item)
+  if type(item)~="table" or item.roomId~=room or item.activationId~=activationId or
+    type(item.sequence)~="number" or item.sequence<1 or item.sequence~=math.floor(item.sequence) or item.sequence>1000000000000 or
+    type(item.createdAt)~="number" or item.createdAt<activatedAt or type(item.expiresAt)~="number" or
+    (item.expiresAt~=item.createdAt+604800000 and item.expiresAt~=item.createdAt+2592000000) then return false end
+  return true
+end
+local function refreshDirectExpiry()
+  local last=redis.call("ZREVRANGE",KEYS[13],0,0,"WITHSCORES")
+  if #last==2 then
+    local deadline=tonumber(last[2])
+    redis.call("PEXPIREAT",KEYS[8],deadline)
+    redis.call("PEXPIREAT",KEYS[12],deadline)
+    redis.call("PEXPIREAT",KEYS[13],deadline)
   end
 end
-if action=="history" then
-  table.sort(visible,function(x,y) return x.sequence<y.sequence end)
-  local page={}
-  local nextAfter=tonumber(ARGV[12])
-  for i=1,math.min(20,#visible) do page[i]=visible[i];nextAfter=visible[i].sequence end
-  return {1,cjson.encode({events=page,nextAfter=nextAfter,hasMore=#visible>20})}
+local function permitted(item)
+  local allowed=item.senderAccountId==ARGV[1] and item.peerAccountId==ARGV[2] and item.senderDeviceId==ARGV[4] and item.content.sender_key==ARGV[6]
+  local audience=nil
+  if item.senderAccountId==ARGV[2] and item.peerAccountId==ARGV[1] then audience=item.recipients
+  elseif item.senderAccountId==ARGV[1] and item.peerAccountId==ARGV[2] and item.senderDeviceId~=ARGV[4] then audience=item.ownRecipients end
+  if audience then
+    for _,recipient in ipairs(audience) do
+      if recipient.deviceId==ARGV[4] and recipient.ed25519==ARGV[5] and recipient.curve25519==ARGV[6] then allowed=true end
+    end
+  end
+  return allowed
+end
+if mode=="direct" then
+  local indexed=redis.call("GET",KEYS[14])
+  local rows=redis.call("HLEN",KEYS[8])
+  local seqCount=redis.call("ZCARD",KEYS[12])
+  local expiryCount=redis.call("ZCARD",KEYS[13])
+  local counter=tonumber(redis.call("GET",KEYS[9]) or "0")
+  if not counter or counter<0 or counter~=math.floor(counter) or counter>1000000000000 then return {-6,"{}"} end
+  if not indexed then
+    if rows>64 or seqCount~=0 or expiryCount~=0 then return {-6,"{}"} end
+    local legacy=redis.call("HGETALL",KEYS[8])
+    local seen={}
+    -- Validate the entire small legacy room before any index writes.
+    for i=1,#legacy,2 do
+      local item=cjson.decode(legacy[i+1])
+      if not directRow(item) or seen[item.sequence] or item.sequence>counter then return {-6,"{}"} end
+      seen[item.sequence]=true
+    end
+    for i=1,#legacy,2 do
+      local item=cjson.decode(legacy[i+1])
+      if item.expiresAt<=now then redis.call("HDEL",KEYS[8],legacy[i])
+      else
+        redis.call("ZADD",KEYS[12],item.sequence,legacy[i])
+        redis.call("ZADD",KEYS[13],item.expiresAt,legacy[i])
+      end
+    end
+    redis.call("SET",KEYS[14],"v1")
+    if counter>0 then redis.call("PERSIST",KEYS[9]) end
+    refreshDirectExpiry()
+  elseif indexed~="v1" or rows~=seqCount or rows~=expiryCount or (rows>0 and counter==0) then return {-6,"{}"} end
+  -- Bounded opportunistic deletion. Expired rows are never returned, even
+  -- when the physical purge backlog is larger than a single batch.
+  local expired=redis.call("ZRANGEBYSCORE",KEYS[13],"-inf",now,"LIMIT",0,64)
+  for _,key in ipairs(expired) do
+    local raw=redis.call("HGET",KEYS[8],key)
+    if not raw then return {-6,"{}"} end
+    local item=cjson.decode(raw)
+    if not directRow(item) or item.expiresAt>now or tonumber(redis.call("ZSCORE",KEYS[12],key))~=item.sequence then return {-6,"{}"} end
+    redis.call("HDEL",KEYS[8],key)
+    redis.call("ZREM",KEYS[12],key)
+    redis.call("ZREM",KEYS[13],key)
+  end
+  count=redis.call("HLEN",KEYS[8])
+  if action=="history" then
+    local scan=redis.call("ZRANGEBYSCORE",KEYS[12],"("..ARGV[12],"+inf","WITHSCORES","LIMIT",0,81)
+    local page={}
+    local nextAfter=after
+    local scanned=0
+    for i=1,math.min(160,#scan),2 do
+      local raw=redis.call("HGET",KEYS[8],scan[i])
+      if not raw then return {-6,"{}"} end
+      local item=cjson.decode(raw)
+      if not directRow(item) or item.sequence~=tonumber(scan[i+1]) or item.sequence<=nextAfter or item.sequence>counter or
+         tonumber(redis.call("ZSCORE",KEYS[13],scan[i]))~=item.expiresAt then return {-6,"{}"} end
+      nextAfter=item.sequence
+      scanned=scanned+1
+      if item.expiresAt>now and permitted(item) then table.insert(page,item) end
+      if #page==20 then break end
+    end
+    return {1,cjson.encode({events=page,nextAfter=nextAfter,hasMore=(#scan/2)>scanned})}
+  end
+else
+  local items=redis.call("HGETALL",KEYS[8])
+  for i=1,#items,2 do
+    local item=cjson.decode(items[i+1])
+    if tonumber(item.expiresAt)<=now then redis.call("HDEL",KEYS[8],items[i])
+    else
+      count=count+1
+      if action=="history" and item.roomId==room and (item.activationId or "")==activationId and tonumber(item.createdAt)>=activatedAt and tonumber(item.sequence)>tonumber(ARGV[12]) then
+        local permitted=item.senderAccountId==ARGV[1] and item.peerAccountId==ARGV[2] and item.senderDeviceId==ARGV[4] and item.content.sender_key==ARGV[6]
+        local audience=nil
+        if item.senderAccountId==ARGV[2] and item.peerAccountId==ARGV[1] then audience=item.recipients
+        elseif item.senderAccountId==ARGV[1] and item.peerAccountId==ARGV[2] and item.senderDeviceId~=ARGV[4] then audience=item.ownRecipients end
+        if audience then
+          for _,recipient in ipairs(audience) do
+            if recipient.deviceId==ARGV[4] and recipient.ed25519==ARGV[5] and recipient.curve25519==ARGV[6] then permitted=true end
+          end
+        end
+        if permitted then table.insert(visible,item) end
+      end
+    end
+  end
+  if action=="history" then
+    table.sort(visible,function(x,y) return x.sequence<y.sequence end)
+    local page={}
+    local nextAfter=tonumber(ARGV[12])
+    for i=1,math.min(20,#visible) do page[i]=visible[i];nextAfter=visible[i].sequence end
+    return {1,cjson.encode({events=page,nextAfter=nextAfter,hasMore=#visible>20})}
+  end
 end
 -- The send record was validated before any replay or history mutation.
 -- Require all current active recipient identities, including active devices
@@ -153,14 +249,23 @@ if ownCount~=#siblings then return {-3,"{}"} end
 local existing=redis.call("HGET",KEYS[8],ARGV[10])
 if existing then
   local old=cjson.decode(existing)
+  if mode=="direct" and (not directRow(old) or tonumber(redis.call("ZSCORE",KEYS[12],ARGV[10]))~=old.sequence or tonumber(redis.call("ZSCORE",KEYS[13],ARGV[10]))~=old.expiresAt) then return {-6,"{}"} end
   if old.fingerprint~=record.fingerprint then return {-2,"{}"} end
   return {1,cjson.encode({eventId=old.eventId,sequence=old.sequence,duplicate=true})}
 end
-if count>=64 then return {-4,"{}"} end
+if count>=(mode=="direct" and 2048 or 64) then return {-4,"{}"} end
+if mode=="direct" and tonumber(redis.call("GET",KEYS[9]) or "0")>=1000000000000 then return {-6,"{}"} end
 record.sequence=redis.call("INCR",KEYS[9])
 redis.call("HSET",KEYS[8],ARGV[10],cjson.encode(record))
-redis.call("EXPIRE",KEYS[8],691200)
-redis.call("EXPIRE",KEYS[9],691200)
+if mode=="direct" then
+  redis.call("ZADD",KEYS[12],record.sequence,ARGV[10])
+  redis.call("ZADD",KEYS[13],record.expiresAt,ARGV[10])
+  redis.call("PERSIST",KEYS[9])
+  refreshDirectExpiry()
+else
+  redis.call("EXPIRE",KEYS[8],691200)
+  redis.call("EXPIRE",KEYS[9],691200)
+end
 return {1,cjson.encode({eventId=record.eventId,sequence=record.sequence,duplicate=false})}
 `
 
@@ -207,7 +312,7 @@ async function processCiphertext(actor:string,version:number,origin:string,reque
   const record=request.action==="send"?{
     eventId:request.eventId,roomId:request.roomId,senderAccountId:actor,peerAccountId:peer,senderDeviceId:own.deviceId,...(policy?{activationId}:{}),
     content:request.content,recipients:request.recipients,...(request.ownRecipients===undefined?{}:{ownRecipients:request.ownRecipients}),createdAt:request.createdAt,
-    expiresAt:request.createdAt+EXPERIMENTAL_MESSAGE_RETENTION_MS,
+    expiresAt:request.createdAt+(policy?DIRECT_MESSAGE_RETENTION_MS:EXPERIMENTAL_MESSAGE_RETENTION_MS),
     fingerprint:digest(policy?directMessageIdentity(origin,actor,request as DirectSend):experimentalMessageIdentity(origin,actor,request)),
     proof:{authVersion:version,timestamp:request.timestamp,nonce:request.nonce,signature:request.signature},
   }:{}
@@ -215,6 +320,7 @@ async function processCiphertext(actor:string,version:number,origin:string,reque
   const keys=["user:"+actor,"user:"+peer,registry(actor),registry(peer),"user:"+actor+":friends","user:"+peer+":friends",
     namespace+"-message-nonce:"+digest(JSON.stringify([actor,own.deviceId,request.nonce])),
     policy?"e2ee:direct-messages:"+roomDigest:"e2ee:experimental-messages:"+roomDigest,namespace+"-message-sequence:"+roomDigest,generationKey,policyKey]
+  if(policy)keys.push("e2ee:direct-sequence-index:"+roomDigest,"e2ee:direct-expiry-index:"+roomDigest,"e2ee:direct-index-version:"+roomDigest)
   const [status,raw]=await db.eval(experimentalMessageAtomic,keys,[actor,peer,String(version),own.deviceId,own.ed25519,own.curve25519,
     request.action,String(request.timestamp),request.roomId,eventKey,JSON.stringify(record),String(request.action==="history"?request.after:0),generation.data,mode,typeof rawPolicy==="string"?rawPolicy:"",activationId]) as [number|string,unknown]
   const body=typeof raw==="string"?JSON.parse(raw):raw

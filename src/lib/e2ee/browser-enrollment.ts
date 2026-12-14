@@ -974,7 +974,15 @@ async function verifyHistorySignature(event:ExperimentalHistoryEvent|DirectHisto
 
 // Fetch a bounded history afresh. Decrypted text is returned only to the
 // visible React state, never persisted, sent to telemetry or server search.
-export async function readExperimentalMessages(accountId:string,target:string,signal?:AbortSignal,directActivationId?:string):Promise<TestMessageView[]>{
+export async function readExperimentalMessages(accountId:string,target:string,signal?:AbortSignal):Promise<TestMessageView[]>{
+  return (await readCiphertextHistory(accountId,target,signal)).messages
+}
+export async function readDirectMessagePage(accountId:string,target:string,activationId:string,after:number,signal?:AbortSignal){
+  if(!activationId||!Number.isSafeInteger(after)||after<0)throw Error("Invalid direct history cursor.")
+  return readCiphertextHistory(accountId,target,signal,activationId,after)
+}
+async function readCiphertextHistory(accountId:string,target:string,signal?:AbortSignal,directActivationId?:string,startAfter=0):Promise<{messages:TestMessageView[];nextAfter:number;hasMore:boolean}>{
+
   const result=await withRegisteredBrowser(accountId,async(scope,identity,_devices,machine,version)=>{
     const sdk=await import("@matrix-org/matrix-sdk-crypto-wasm")
     const directory=await queryPeer(machine,scope,identity,accountId,version,target,signal)
@@ -993,8 +1001,8 @@ export async function readExperimentalMessages(accountId:string,target:string,si
     }
     const views:TestMessageView[]=[]
     const seen=new Set<string>()
-    let after=0
-    for(let i=0;i<4;i++){
+    let after=startAfter
+    for(let i=0;i<(direct?1:4);i++){
       const raw=direct?await directCiphertextRequest(machine,scope,accountId,version,identity,direct,"history",{after},signal):await experimentalMessageRequest(machine,scope,accountId,version,identity,target,roomId,"history",{after},signal)
       const page=direct?validateDirectHistory(raw,direct,accountId,target,identity,after):validateExperimentalHistory(raw,roomId,accountId,target,identity,after)
       for(const event of page.events){
@@ -1024,10 +1032,13 @@ export async function readExperimentalMessages(accountId:string,target:string,si
         views.push(view)
       }
       after=page.nextAfter
+      if(direct){
+        await activeDirectRoomContext(accountId,target,direct.activationId,direct.generation,signal)
+        return {messages:views,nextAfter:after,hasMore:page.hasMore}
+      }
       if(!page.hasMore){
-        if(direct)await activeDirectRoomContext(accountId,target,direct.activationId,direct.generation,signal)
-        else if(await experimentalRoomId(accountId,target,signal)!==roomId)throw new Error("Experimental room changed. Refresh to retry.")
-        return views
+        if(await experimentalRoomId(accountId,target,signal)!==roomId)throw new Error("Experimental room changed. Refresh to retry.")
+        return {messages:views,nextAfter:after,hasMore:false}
       }
     }
     throw new Error("Experimental history changed during retrieval. Refresh to retry.")

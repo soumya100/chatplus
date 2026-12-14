@@ -6,7 +6,7 @@ import {pusherClient} from "@/lib/pusher"
 import {e2eeWakeupChannel,e2eeWakeupSchema,E2EE_WAKEUP_EVENT} from "@/lib/e2ee/wakeup-contract"
 import {sasSessionIdentity} from "@/lib/e2ee/sas-contract"
 import Link from "next/link"
-import {inspectExperimentalComposer,readExperimentalMessages,sendExperimentalMessage,type TestMessageView} from "@/lib/e2ee/browser-enrollment"
+import {inspectExperimentalComposer,readExperimentalMessages,readDirectMessagePage,sendExperimentalMessage,type TestMessageView} from "@/lib/e2ee/browser-enrollment"
 import {matchesPendingDraft,type ExperimentalComposerState} from "@/lib/e2ee/experimental-composer-state"
 
 type Props={accountId:string;peerId:string;peerName:string;directActivationId?:string}
@@ -20,6 +20,9 @@ export default function ExperimentalConversation(props:Props){
 function ActiveExperimentalConversation({accountId,peerId,peerName,directActivationId}:Props){
   const [messages,setMessages]=useState<TestMessageView[]>([])
   const [draft,setDraft]=useState("")
+  const cursor=useRef(0)
+  const previousCursors=useRef<number[]>([])
+  const [page,setPage]=useState({number:1,nextAfter:0,hasMore:false})
   const [composer,setComposer]=useState<ExperimentalComposerState>({kind:"blocked",reason:"Checking encrypted composer readiness…"})
   const [uncertain,setUncertain]=useState(false)
   const attempt=useRef<string|null>(null)
@@ -29,7 +32,7 @@ function ActiveExperimentalConversation({accountId,peerId,peerName,directActivat
   const lifecycle=useRef<AbortController|null>(null)
   const inFlight=useRef(false)
   const lastRead=useRef(0)
-  const refresh=useCallback(async(manual=false)=>{
+  const refresh=useCallback(async(manual=false,requestedCursor?:number,requestedStack?:number[])=>{
     const owner=lifecycle.current
     if(!owner||owner.signal.aborted||inFlight.current||(!manual&&document.visibilityState!=="visible"))return
     if(!manual&&Date.now()-lastRead.current<5000)return
@@ -37,8 +40,20 @@ function ActiveExperimentalConversation({accountId,peerId,peerName,directActivat
     inFlight.current=true
     setBusy(true)
     try{
-      const next=await readExperimentalMessages(accountId,peerId,AbortSignal.any([owner.signal,AbortSignal.timeout(15000)]),directActivationId)
-      if(lifecycle.current===owner&&!owner.signal.aborted)setMessages(next)
+      const signal=AbortSignal.any([owner.signal,AbortSignal.timeout(15000)])
+      if(directActivationId){
+        const requested=requestedCursor??cursor.current
+        const next=await readDirectMessagePage(accountId,peerId,directActivationId,requested,signal)
+        if(lifecycle.current===owner&&!owner.signal.aborted){
+          cursor.current=requested
+          if(requestedStack)previousCursors.current=requestedStack
+          setMessages(next.messages)
+          setPage({number:previousCursors.current.length+1,nextAfter:next.nextAfter,hasMore:next.hasMore})
+        }
+      }else{
+        const next=await readExperimentalMessages(accountId,peerId,signal)
+        if(lifecycle.current===owner&&!owner.signal.aborted)setMessages(next)
+      }
       const readiness=await inspectExperimentalComposer(accountId,peerId,AbortSignal.any([owner.signal,AbortSignal.timeout(15000)]),directActivationId)
       if(lifecycle.current===owner&&!owner.signal.aborted){
         setComposer(readiness)
@@ -52,6 +67,7 @@ function ActiveExperimentalConversation({accountId,peerId,peerName,directActivat
     }catch{
       if(lifecycle.current===owner&&!owner.signal.aborted){
         setMessages([])
+        setPage(p=>({...p,hasMore:false}))
         setComposer({kind:"blocked",reason:"Unable to verify encrypted composer readiness. Refresh or check Security settings."})
         setError("Encrypted test history or readiness unavailable. Retry after checking your device and session.")
       }
@@ -117,10 +133,15 @@ function ActiveExperimentalConversation({accountId,peerId,peerName,directActivat
   return <section aria-label="Experimental encrypted conversation" className="flex min-h-0 flex-1 flex-col overflow-hidden bg-slate-50 dark:bg-zinc-950">
     <header className="shrink-0 space-y-1 border-b border-indigo-200 px-4 py-3 dark:border-indigo-900">
       <p className="text-sm font-semibold">{directActivationId?"Reserved direct ciphertext pilot":"Encrypted test conversation"} with {peerName}</p>
-      <p className="text-xs text-gray-600 dark:text-gray-300">{directActivationId?"Restricted pilot only: synthetic text, seven-day retention and a 64-message limit. No production cutover. Rotate or retrieve keys in Security settings. ":"Synthetic test text only. This isolated history is not the normal conversation. "} Compare devices and exchange a test room key in <Link href="/dashboard/security" className="font-semibold text-indigo-600 underline dark:text-indigo-300">Security settings</Link> first. {directActivationId?"Plaintext remains blocked. Pilot history refreshes every 30 seconds while visible.":"Real chat encryption is inactive. Open test history refreshes on content-free realtime hints and every 30 seconds while visible."}</p>
+      <p className="text-xs text-gray-600 dark:text-gray-300">{directActivationId?"Restricted pilot only: synthetic text, up to 30-day retention and a 2,048-message quota (older pilot rows retain their original expiry). No production cutover. Rotate or retrieve keys in Security settings. ":"Synthetic test text only. This isolated history is not the normal conversation. "} Compare devices and exchange a test room key in <Link href="/dashboard/security" className="font-semibold text-indigo-600 underline dark:text-indigo-300">Security settings</Link> first. {directActivationId?"Plaintext remains blocked. Pilot history refreshes every 30 seconds while visible.":"Real chat encryption is inactive. Open test history refreshes on content-free realtime hints and every 30 seconds while visible."}</p>
     </header>
+    {directActivationId&&<nav aria-label="Encrypted history pagination" className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b px-4 py-2 text-xs dark:border-zinc-800">
+      <button type="button" disabled={busy||page.number===1} onClick={()=>{const stack=[...previousCursors.current];const previous=stack.pop();if(previous!==undefined)void refresh(true,previous,stack)}} className="rounded-lg border px-3 py-2 disabled:opacity-50">Previous page</button>
+      <span>Page {page.number}</span>
+      <button type="button" disabled={busy||!page.hasMore} onClick={()=>void refresh(true,page.nextAfter,[...previousCursors.current,cursor.current])} className="rounded-lg border px-3 py-2 disabled:opacity-50">Next page</button>
+    </nav>}
     <div aria-label="Encrypted test history" className="min-h-0 flex-1 space-y-3 overflow-auto px-4 py-4">
-      {!messages.length&&<p className="text-center text-xs text-gray-500">Retrieve test history to decrypt locally.</p>}
+      {!messages.length&&<p className="text-center text-xs text-gray-500">{directActivationId&&page.hasMore?"No ciphertext addressed to this device on this page. Continue to the next page.":"No messages available on this page."}</p>}
       {messages.map(item=><article key={item.id} className={item.outgoing?"ml-auto w-fit max-w-[85%] rounded-2xl bg-indigo-600 px-4 py-3 text-white":"mr-auto w-fit max-w-[85%] rounded-2xl border bg-white px-4 py-3 dark:border-zinc-800 dark:bg-zinc-900"}>
         <p className="text-xs font-medium">{item.outgoing?"You":"Peer"} · {item.status==="decrypted"?"Locally decrypted":"Unavailable"}</p>
         <p className="mt-1 whitespace-pre-wrap break-words text-sm">{item.body??"Encrypted message unavailable: missing key or unverified sender."}</p>

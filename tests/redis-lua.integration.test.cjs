@@ -1066,6 +1066,10 @@ test("experimental ciphertext history is roster-bound, device-scoped, idempotent
   async function call(action,nonce,options={}){
     const actor=options.actor||"alice",peer=actor==="alice"?"bob":"alice",own=options.device||(actor==="alice"?a:b);
     const keys=["user:"+actor,"user:"+peer,"registry:"+actor,"registry:"+peer,"friends:"+actor,"friends:"+peer,"nonce:"+nonce,options.generation?"history:"+options.generation:"history",options.generation?"sequence:"+options.generation:"sequence","friendship:message","policy:message"];
+    if(options.mode==="direct"){
+      keys[7]="direct-history:"+options.generation;keys[8]="direct-sequence:"+options.generation;
+      keys.push("direct-index:"+options.generation,"direct-expiry:"+options.generation,"direct-version:"+options.generation);
+    }
     const args=[actor,peer,String(options.version??(actor==="alice"?2:3)),own.deviceId,own.ed25519,own.curve25519,action,String(options.now??now),room,options.key||"event:1",JSON.stringify(options.record||record),String(options.after??0),options.generation??"",options.mode||"experimental",options.policy||"",options.activationId||""];
     const [status,body]=(await evalLua(script,keys,args)).split("\n");
     return [Number(status),JSON.parse(body)];
@@ -1149,7 +1153,7 @@ test("experimental ciphertext history is roster-bound, device-scoped, idempotent
   assert.deepEqual(fresh[1].events,{});
   const generation="a".repeat(64),activationId="c".repeat(32);
   const directPolicy="chatplus-e2ee-direct-v1:"+JSON.stringify({version:1,mode:"encrypted-direct",participants:["alice","bob"],generation,activationId,roomId:room,activatedAt:now-2000});
-  const direct={...record,eventId:"direct",fingerprint:"direct-fingerprint",activationId,ownRecipients:[],recipients:[revised.recipients[1]]};
+  const direct={...record,eventId:"direct",fingerprint:"direct-fingerprint",activationId,ownRecipients:[],recipients:[revised.recipients[1]],expiresAt:record.createdAt+2592000000};
   const options={generation,mode:"direct",policy:directPolicy,activationId,record:direct,key:"direct-event"};
   assert.equal((await call("send","direct-no-policy",options))[0],0);
   await redis(["SET","policy:message",directPolicy,"EX",60]);
@@ -1157,7 +1161,7 @@ test("experimental ciphertext history is roster-bound, device-scoped, idempotent
   await redis(["SET","policy:message",directPolicy]);
   assert.equal((await call("send","direct-wrong-policy",{...options,policy:directPolicy+" "}))[0],0);
   assert.equal((await call("send","direct-wrong-id",{...options,activationId:"d".repeat(32)}))[0],0);
-  assert.equal((await call("send","direct-before-cutover",{...options,record:{...direct,createdAt:now-3000,expiresAt:now-3000+604800000}}))[0],0);
+  assert.equal((await call("send","direct-before-cutover",{...options,record:{...direct,createdAt:now-3000,expiresAt:now-3000+2592000000}}))[0],0);
   assert.equal((await call("send","direct-correct",options))[0],1);
   assert.equal((await call("history","direct-history",{...options,actor:"bob",device:other}))[1].events[0].activationId,activationId);
   assert.equal((await call("history","experimental-after-cutover",{generation,actor:"bob",device:other}))[0],0);
@@ -1877,4 +1881,82 @@ test("staging cutover requires both explicit approvals and atomically creates on
   assert.equal((await commit("repeat-after-commit"))[0],-4);
   assert.equal((await call("cancel","cancel-after"))[0],1);
   assert.equal(await redis(["GET","staging:policy"]),raw);
+});
+
+
+test("indexed direct history migrates bounded pilot rows, scales beyond 64 and never leaks unseen or expired events",{skip:!enabled},async()=>{
+  await redis(["FLUSHDB"]);
+  const script=lua("src/lib/e2ee/message-store.ts","experimentalMessageAtomic");
+  const a={deviceId:"alice-device",ed25519:"a-ed",curve25519:"a-curve",revokedAt:null},b={deviceId:"bob-device",ed25519:"b-ed",curve25519:"b-curve",revokedAt:null},c={deviceId:"bob-new-device",ed25519:"c-ed",curve25519:"c-curve",revokedAt:null};
+  const pub=({deviceId,ed25519,curve25519})=>({deviceId,ed25519,curve25519});
+  const now=Date.now(),day=86400000,generation="a".repeat(64),activationId="b".repeat(32),room="!chatplus-direct-"+"c".repeat(64)+":chatplus.invalid";
+  const policy="chatplus-e2ee-direct-v1:"+JSON.stringify({version:1,mode:"encrypted-direct",participants:["alice","bob"],generation,activationId,roomId:room,activatedAt:now-40*day});
+  await redis(["SET","user:alice",JSON.stringify({id:"alice",auth:{sessionVersion:2}})]);
+  await redis(["SET","user:bob",JSON.stringify({id:"bob",auth:{sessionVersion:3}})]);
+  await redis(["SADD","friends:alice","bob"]);await redis(["SADD","friends:bob","alice"]);
+  await redis(["HSET","registry:alice",a.deviceId,JSON.stringify(a)]);
+  await redis(["HSET","registry:bob",b.deviceId,JSON.stringify(b)]);
+  await redis(["SET","generation",generation]);await redis(["SET","policy",policy]);
+  const make=(n,createdAt=now-1000,retention=30*day,recipients=[b])=>({eventId:"event-"+n,roomId:room,activationId,senderAccountId:"alice",peerAccountId:"bob",senderDeviceId:a.deviceId,content:{device_id:a.deviceId,sender_key:a.curve25519,ciphertext:"ciphertext-only"},recipients:recipients.map(pub),ownRecipients:[],fingerprint:"fingerprint-"+n,createdAt,expiresAt:createdAt+retention,proof:{timestamp:now}});
+  const expired={...make(1,now-8*day,7*day),queuedAt:now-8*day,sequence:1};
+  const old={...make(2,now-day,7*day),queuedAt:now-day,sequence:2};
+  await redis(["HSET","history","event-1",JSON.stringify(expired),"event-2",JSON.stringify(old)]);
+  await redis(["SET","sequence","2","EX","691200"]);
+  async function call(action,nonce,{actor="alice",device=actor==="alice"?a:b,after=0,record=make(3),key=record.eventId}={}){
+    const peer=actor==="alice"?"bob":"alice";
+    const keys=["user:"+actor,"user:"+peer,"registry:"+actor,"registry:"+peer,"friends:"+actor,"friends:"+peer,"nonce:"+nonce,"history","sequence","generation","policy","seq-index","expiry-index","version"];
+    const args=[actor,peer,actor==="alice"?"2":"3",device.deviceId,device.ed25519,device.curve25519,action,String(now),room,key,JSON.stringify(record),String(after),generation,"direct",policy,activationId];
+    const [status,body]=(await evalLua(script,keys,args)).split("\n");return [Number(status),JSON.parse(body)];
+  }
+  const migrated=(await call("history","migrate",{actor:"bob"}))[1];
+  assert.equal(migrated.events.length,1);
+  assert.equal(migrated.events[0].sequence,2);
+  assert.equal(migrated.events[0].expiresAt,old.expiresAt);
+  assert.equal(await redis(["HEXISTS","history","event-1"]),"0");
+  assert.equal(await redis(["TTL","sequence"]),"-1");
+  for(let n=3;n<=84;n++){
+    const result=await call("send","send-"+n,{record:make(n)});
+    assert.equal(result[0],1);
+    assert.equal(result[1].sequence,n);
+  }
+  const retry=await call("send","retry-84",{record:make(84)});
+  assert.equal(retry[1].duplicate,true);
+  assert.equal(retry[1].sequence,84);
+  assert.equal(await redis(["HLEN","history"]),"83");
+  const page=(await call("history","first-page",{actor:"bob"}))[1];
+  assert.equal(page.events.length,20);
+  assert.equal(page.nextAfter,21);
+  assert.equal(page.hasMore,true);
+  const second=(await call("history","second-page",{actor:"bob",after:page.nextAfter}))[1];
+  assert.equal(second.events[0].sequence,22);
+  await redis(["HSET","registry:bob",c.deviceId,JSON.stringify(c)]);
+  const newRecord=make(85,now-1000,30*day,[b,c]);
+  assert.equal((await call("send","new-roster",{record:newRecord}))[0],1);
+  const invisible=(await call("history","new-device-first",{actor:"bob",device:c}))[1];
+  assert.deepEqual(invisible.events,{});
+  assert.equal(invisible.nextAfter,81);
+  assert.equal(invisible.hasMore,true);
+  const visible=(await call("history","new-device-next",{actor:"bob",device:c,after:invisible.nextAfter}))[1];
+  assert.equal(visible.events.length,1);
+  assert.equal(visible.events[0].sequence,85);
+  assert.equal(visible.hasMore,false);
+  // Insert expired and quota fixtures directly into this disposable Redis.
+  // This exercises bounded pruning and quota rejection without 2,000 HTTP calls.
+  const expiredRow={...make(86,now-31*day,30*day),sequence:86,queuedAt:now-31*day};
+  await redis(["HSET","history","event-86",JSON.stringify(expiredRow)]);
+  await redis(["ZADD","seq-index","86","event-86"]);
+  await redis(["ZADD","expiry-index",String(expiredRow.expiresAt),"event-86"]);
+  await redis(["SET","sequence","86"]);
+  assert.equal((await call("history","prune",{actor:"bob",after:85}))[0],1);
+  assert.equal(await redis(["HEXISTS","history","event-86"]),"0");
+  const seed=JSON.stringify({...make(87,now-1000,30*day,[b,c]),queuedAt:now,sequence:87});
+  await evalLua("local row=cjson.decode(ARGV[1]);for n=87,2050 do row.sequence=n;row.eventId='event-'..n;row.fingerprint='fingerprint-'..n;local id=row.eventId;redis.call('HSET',KEYS[1],id,cjson.encode(row));redis.call('ZADD',KEYS[2],n,id);redis.call('ZADD',KEYS[3],row.expiresAt,id) end;redis.call('SET',KEYS[4],'2050');return 1",["history","seq-index","expiry-index","sequence"],[seed]);
+  assert.equal(await redis(["HLEN","history"]),"2048");
+  assert.equal((await call("send","quota",{record:make(2051,now-1000,30*day,[b,c])}))[0],-4);
+  assert.equal(await redis(["HEXISTS","history","event-2"]),"1");
+  assert.equal(await redis(["GET","sequence"]),"2050");
+  await redis(["ZREM","seq-index","event-2"]);
+  assert.equal((await call("history","corrupt",{actor:"bob"}))[0],-6);
+  assert.equal((await call("send","corrupt-send",{record:make(2051,now-1000,30*day,[b,c])}))[0],-6);
+  assert.equal(await redis(["GET","policy"]),policy);
 });

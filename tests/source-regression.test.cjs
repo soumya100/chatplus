@@ -1294,3 +1294,17 @@ test("irreversible cutover requires independent bilateral approvals and staging 
   assert.match(store,/current\.directAttestedRoom~=ARGV\[21\]/);
   assert.match(store,/if not pilotEligible\(readinessSnapshot\(\)\) then return \{-5,"\{\}"\} end/);
 });
+
+
+test("direct history uses bounded indexed pagination and separate retention",()=>{
+  const store=read("src/lib/e2ee/message-store.ts");
+  const browser=read("src/lib/e2ee/browser-enrollment.ts");
+  const ui=read("src/components/Chat/ExperimentalConversation.tsx");
+  assert.match(store,/e2ee:direct-sequence-index:/);
+  assert.match(store,/e2ee:direct-expiry-index:/);
+  assert.match(store,/rows>64 or seqCount~=0 or expiryCount~=0/);
+  assert.match(store,/ZRANGEBYSCORE",KEYS\[12\],"\("\.\.ARGV\[12\],"\+inf","WITHSCORES","LIMIT",0,81/);
+  assert.match(store,/count>=\(mode==="direct" and 2048 or 64\)|count>=\(mode=="direct" and 2048 or 64\)/);
+  assert.match(browser,/readDirectMessagePage/);
+  assert.match(ui,/Encrypted history pagination/);
+});

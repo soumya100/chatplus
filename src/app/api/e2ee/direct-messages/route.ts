@@ -26,8 +26,8 @@ async function readRequest(req:Request){
     return directMessageRequestSchema.parse(JSON.parse(Buffer.concat(chunks).toString("utf8")))
   }finally{reader.releaseLock()}
 }
-// A default-off pilot only. No activation writer and no implicit conversion
-// of an experimental room. Bounded test retention is not a production SLA.
+// Default-off reserved pilot. Indexed history is still a bounded storage
+// policy, not a production SLA or an experimental-room conversion.
 export async function GET(req:Request){
   try{
     const session=await getServerSession(authOptions)
@@ -52,7 +52,8 @@ export async function POST(req:Request){
     if(!body)return json({message:"Invalid signed ciphertext request."},400)
     const result=await processDirectEncryptedMessage(session.user.id,session.user.authVersion!,origin,body)
     if(result.status===-1||result.status===-2||result.status===-3)return json({message:"Encrypted request conflict. Refresh the current device and conversation state."},409)
-    if(result.status===-4)return json({message:"Pilot ciphertext history limit reached."},429)
+    if(result.status===-4)return json({message:"Pilot ciphertext storage quota reached. Existing unexpired messages were preserved."},429)
+    if(result.status===-6)return json({message:"Encrypted history index unavailable. Contact support; no plaintext fallback."},503)
     if(result.status!==1)return json({message:"Direct encrypted transport unavailable."},403)
     if(body.action==="send"){
       const receipt=experimentalSendReceiptSchema.parse(result.body)

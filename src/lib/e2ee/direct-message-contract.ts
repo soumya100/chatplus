@@ -1,6 +1,10 @@
 import {z} from "zod"
 import {messageRecipientsSchema,siblingRecipientsSchema,megolmCiphertextSchema,experimentalHistoryEvent,messageRecipientSchema,EXPERIMENTAL_MESSAGE_RETENTION_MS} from "./message-contract"
 
+// Fixed pilot policy; not a production SLA. Pending-send retry freshness
+// remains seven days, independent of ciphertext history retention.
+export const DIRECT_MESSAGE_RETENTION_MS=30*24*60*60*1000
+export const DIRECT_MESSAGE_CAPACITY=2048
 const account=z.string().regex(/^[A-Za-z0-9_-]{1,128}$/).refine(id=>!id.includes("--"))
 const device=z.string().regex(/^[A-Za-z0-9_-]{8,64}$/)
 const id=z.string().regex(/^[a-f0-9]{32}$/)
@@ -15,7 +19,7 @@ export type DirectPolicy=z.infer<typeof directPolicySchema>
 const proof={deviceId:device,peerAccountId:account,roomId:directRoomSchema,activationId:id,timestamp,nonce:z.string().regex(/^[a-f0-9]{64}$/),signature:z.string().regex(/^[A-Za-z0-9+/]{85}[AQgw]$/)}
 export const directMessageRequestSchema=z.discriminatedUnion("action",[
   z.object({...proof,action:z.literal("send"),eventId:id,createdAt:timestamp,recipients:messageRecipientsSchema,ownRecipients:siblingRecipientsSchema,content:megolmCiphertextSchema}).strict(),
-  z.object({...proof,action:z.literal("history"),after:z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER)}).strict(),
+  z.object({...proof,action:z.literal("history"),after:z.number().int().nonnegative().max(1000000000000)}).strict(),
 ])
 export type DirectMessageRequest=z.infer<typeof directMessageRequestSchema>
 export type DirectSend=Extract<DirectMessageRequest,{action:"send"}>
@@ -46,7 +50,7 @@ export function reconstructDirectSend(event:DirectHistoryEvent):DirectSend{
 }
 export function validateDirectHistory(raw:unknown,context:DirectRoomContext,actor:string,peer:string,own:z.infer<typeof messageRecipientSchema>,after:number,now=Date.now()){
   if(context.peerAccountId!==peer||actor===peer||context.activatedAt>now)throw Error("Invalid direct room context.")
-  const page=z.object({events:z.array(directHistoryEvent).max(20),nextAfter:z.number().int().nonnegative(),hasMore:z.boolean()}).strict().parse(raw)
+  const page=z.object({events:z.array(directHistoryEvent).max(20),nextAfter:z.number().int().nonnegative().max(1000000000000),hasMore:z.boolean()}).strict().parse(raw)
   let cursor=after
   const ids=new Set<string>()
   for(const event of page.events){
@@ -55,10 +59,12 @@ export function validateDirectHistory(raw:unknown,context:DirectRoomContext,acto
     const incoming=event.senderAccountId===peer&&event.peerAccountId===actor&&event.recipients.some(matches)
     const identity=JSON.stringify([event.senderAccountId,event.senderDeviceId,event.eventId])
     if(event.roomId!==context.roomId||event.activationId!==context.activationId||(!outgoing&&!incoming)||ids.has(identity)||event.sequence<=cursor||
-       event.content.device_id!==event.senderDeviceId||event.createdAt<context.activatedAt||event.expiresAt!==event.createdAt+EXPERIMENTAL_MESSAGE_RETENTION_MS||
+       event.content.device_id!==event.senderDeviceId||event.createdAt<context.activatedAt||![EXPERIMENTAL_MESSAGE_RETENTION_MS,DIRECT_MESSAGE_RETENTION_MS].includes(event.expiresAt-event.createdAt)||
        event.expiresAt<=now||event.createdAt>event.queuedAt||event.queuedAt>now+60000||Math.abs(event.queuedAt-event.proof.timestamp)>60000)throw Error("Unexpected direct ciphertext event.")
     ids.add(identity);cursor=event.sequence
   }
-  if(page.nextAfter!==cursor||(page.hasMore&&!page.events.length))throw Error("Invalid direct history cursor.")
+  // The scan cursor can advance over ciphertext not addressed to this
+  // device. Never require a visible message to advance a bounded page.
+  if(page.nextAfter<cursor||(page.hasMore&&page.nextAfter<=after))throw Error("Invalid direct history cursor.")
   return page
 }

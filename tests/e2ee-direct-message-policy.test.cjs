@@ -57,3 +57,19 @@ test("direct history is strictly activation-scoped with explicit sibling audienc
   for(const change of [{activationId:"f".repeat(32)},{ownRecipients:undefined},{ownRecipients:{}},{recipients:[peer]},{createdAt:now-1001,expiresAt:now-1001+m.EXPERIMENTAL_MESSAGE_RETENTION_MS},{roomId:ep.experimentalRoomFor("https://fixture.example","alice","bob",generation)}])assert.throws(()=>check({...event,...change}));
   assert.throws(()=>m.validateExperimentalHistory({events:[event],nextAfter:1,hasMore:false},roomId,"alice","bob",own,0,now));
 });
+
+
+test("direct history cursor advances over invisible rows, preserving legacy expiry",()=>{
+  const now=Date.now(),key=n=>Buffer.alloc(32,n).toString("base64").replace(/=+$/,"");
+  const own={deviceId:"alice-device",ed25519:key(1),curve25519:key(2)},peer={deviceId:"bob-device",ed25519:key(3),curve25519:key(4)};
+  const activationId="a".repeat(32),generation="b".repeat(64),roomId=p.directRoomFor("https://fixture.example","alice","bob",generation,activationId);
+  const context={peerAccountId:"bob",generation,roomId,activationId,activatedAt:now-1000};
+  const event={eventId:"c".repeat(32),roomId,activationId,senderAccountId:"bob",peerAccountId:"alice",senderDeviceId:peer.deviceId,content:{algorithm:"m.megolm.v1.aes-sha2",ciphertext:"YQ",device_id:peer.deviceId,sender_key:peer.curve25519,session_id:key(5)},recipients:[own],ownRecipients:[],createdAt:now,queuedAt:now,expiresAt:now+c.DIRECT_MESSAGE_RETENTION_MS,sequence:81,fingerprint:"d".repeat(64),proof:{authVersion:3,timestamp:now,nonce:"e".repeat(64),signature:Buffer.alloc(64).toString("base64").replace(/=+$/,"")}};
+  const check=(events,nextAfter,hasMore,after=0)=>c.validateDirectHistory({events,nextAfter,hasMore},context,"alice","bob",own,after,now);
+  assert.equal(check([],80,true).nextAfter,80);
+  assert.equal(check([event],90,true,80).events.length,1);
+  assert.equal(check([{...event,expiresAt:now+m.EXPERIMENTAL_MESSAGE_RETENTION_MS}],81,false,80).events.length,1);
+  assert.throws(()=>check([],80,true,80));
+  assert.throws(()=>check([event],80,false,0));
+  assert.throws(()=>check([{...event,expiresAt:now+12345}],81,false));
+});
