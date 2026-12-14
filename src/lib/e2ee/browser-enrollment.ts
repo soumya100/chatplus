@@ -27,17 +27,33 @@ async function accountScope(accountId: string) {
   if (!window.isSecureContext || !crypto.subtle || !window.indexedDB || !navigator.locks) throw new Error("This browser does not support secure enrollment storage and locking.")
   return hex(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify([location.origin, accountId])))))
 }
+// Version 4 is a one-way writer fence for the multi-message outbox.
+// A v3 tab must never interpret a FIFO journal as a single ciphertext.
+// Upgrade preserves all existing stores and records; no eager rewrite or reset.
 function openDatabase(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
-    const request = indexedDB.open(DB_NAME, 3)
+    const request = indexedDB.open(DB_NAME, 4)
+    let abandoned = false
     request.onupgradeneeded = () => {
+      if (abandoned) { request.transaction?.abort(); return }
       if (!request.result.objectStoreNames.contains(STORE)) request.result.createObjectStore(STORE, { keyPath: "scope" })
       if (!request.result.objectStoreNames.contains(COMPARISONS)) request.result.createObjectStore(COMPARISONS)
       if (!request.result.objectStoreNames.contains(EVENT_JOURNAL)) request.result.createObjectStore(EVENT_JOURNAL)
     }
-    request.onsuccess = () => resolve(request.result)
-    request.onerror = () => reject(new Error("Unable to access local encryption storage."))
-    request.onblocked = () => reject(new Error("Close other ChatPlus tabs and retry."))
+    request.onsuccess = () => {
+      const db = request.result
+      // A rejected blocked request may still complete asynchronously.
+      if (abandoned) { db.close(); return }
+      db.onversionchange = () => db.close()
+      resolve(db)
+    }
+    request.onerror = () => reject(new Error(request.error?.name === "VersionError"
+      ? "Encryption storage requires a newer ChatPlus version. Reload all ChatPlus tabs; do not clear browser data."
+      : "Unable to access local encryption storage."))
+    request.onblocked = () => {
+      abandoned = true
+      reject(new Error("Close other ChatPlus tabs and retry. Do not clear encryption storage."))
+    }
   })
 }
 async function localRecord(scope: string, create: boolean): Promise<LocalDevice | null> {
