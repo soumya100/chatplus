@@ -19,6 +19,11 @@ await copyFile(new URL("../../src/lib/e2ee/message-contract.ts", import.meta.url
 const messageContract = await import(pathToFileURL(resolve(policyDir, "message-contract.mts")).href);
 await copyFile(new URL("../../src/lib/e2ee/sas-contract.ts", import.meta.url), resolve(policyDir, "sas-contract.mts"));
 const sasContract = await import(pathToFileURL(resolve(policyDir, "sas-contract.mts")).href);
+// Run the actual browser journal opener, not a duplicate upgrade implementation.
+const journalSource=await readFile(new URL("../../src/lib/e2ee/browser-enrollment.ts",import.meta.url),"utf8");
+const journalConstants=journalSource.slice(journalSource.indexOf('const DB_NAME ='),journalSource.indexOf('const hex ='));
+const journalOpen=journalSource.slice(journalSource.indexOf('function openDatabase():'),journalSource.indexOf('async function localRecord('));
+const journalScript=journalConstants+journalOpen.replace('(): Promise<IDBDatabase>', '()')+"\n";
 const root = resolve("node_modules/@matrix-org/matrix-sdk-crypto-wasm");
 const allowed = new Map([
   ["/crypto/index.mjs", ["index.mjs", "text/javascript"]],
@@ -325,9 +330,60 @@ async function exerciseNativeSas(a,b,{cancel}){
   }
 }
 
+async function journalUpgradeScenario(browser,options) {
+  const context=await browser.newContext(options);
+  try {
+    const oldTab=await context.newPage(),newTab=await context.newPage();
+    await Promise.all([oldTab.goto(origin),newTab.goto(origin)]);
+    const oldValue={eventId:"synthetic-v3-record",content:{ciphertext:"opaque-fixture"}};
+    await oldTab.evaluate(async value=>{
+      const db=await new Promise((resolve,reject)=>{
+        const req=indexedDB.open("chatplus-e2ee-local-devices",3);
+        req.onupgradeneeded=()=>{
+          req.result.createObjectStore("identities",{keyPath:"scope"});
+          req.result.createObjectStore("identity-comparisons");
+          req.result.createObjectStore("device-event-journal");
+        };
+        req.onsuccess=()=>resolve(req.result);
+        req.onerror=()=>reject(req.error);
+      });
+      await new Promise((resolve,reject)=>{
+        const tx=db.transaction("device-event-journal","readwrite");
+        tx.objectStore("device-event-journal").put(value,"fixture");
+        tx.oncomplete=resolve; tx.onerror=tx.onabort=()=>reject(tx.error);
+      });
+      globalThis.oldJournal=db;
+    },oldValue);
+    await newTab.addScriptTag({content:journalScript});
+    await assert.rejects(newTab.evaluate(()=>openDatabase()),/Close other ChatPlus tabs/);
+    await oldTab.evaluate(()=>globalThis.oldJournal.close());
+    // A rejected blocked upgrade must not leak a connection or erase the old record.
+    const migrated=await newTab.evaluate(async()=>{
+      const db=await openDatabase();
+      try{
+        const value=await new Promise((resolve,reject)=>{
+          const tx=db.transaction("device-event-journal","readonly");
+          const req=tx.objectStore("device-event-journal").get("fixture");
+          req.onsuccess=()=>resolve(req.result);req.onerror=()=>reject(req.error);
+        });
+        return {version:db.version,value,stores:Array.from(db.objectStoreNames).sort()};
+      }finally{db.close();}
+    });
+    assert.deepEqual(migrated,{version:4,value:oldValue,stores:["device-event-journal","identities","identity-comparisons"]});
+    const oldResult=await oldTab.evaluate(()=>new Promise((resolve,reject)=>{
+      const req=indexedDB.open("chatplus-e2ee-local-devices",3);
+      req.onerror=()=>resolve(req.error.name);
+      req.onsuccess=()=>{req.result.close();reject(Error("Obsolete writer reopened journal"));};
+    }));
+    assert.equal(oldResult,"VersionError");
+  }finally{await context.close();}
+}
+
 async function scenario(name, engine, options = {}) {
   const browser = await engine.launch();
   try {
+    await journalUpgradeScenario(browser,options);
+    console.log(name+": IndexedDB v3 to v4 journal preservation and obsolete writer fence PASS");
     const a = await (await browser.newContext(options)).newPage();
     const b = await (await browser.newContext(options)).newPage();
     const x = await (await browser.newContext(options)).newPage();
