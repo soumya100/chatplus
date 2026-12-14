@@ -50,3 +50,28 @@ test("source blocks unsupported records, ambiguous duplicates and undrained stat
   for(const changed of [{...snapshot,right:row({...a,text:"conflict"})},{...snapshot,outbox:[0,1]},{...snapshot,issued:true},{...snapshot,watermark:String(now+1)},{...snapshot,watermark:"invalid"},{...snapshot,left:[JSON.stringify(a),"1"]},{...snapshot,left:["not json","1"]},{...snapshot,left:[],right:[]},{...snapshot,left:Array(258).fill("x")}])
     await assert.rejects(source.prepareLegacySourceManifest(scope,changed,secret));
 });
+
+
+test("browser review binds the exact transcript to both pinned devices and the active room",async()=>{
+  const batch=batchFor(await source.prepareLegacySourceManifest(scope,snapshot,secret));
+  const raw={batch,manifest:[b,a],approvedByMe:false,approvedByPeer:true,executionEnabled:false};
+  const context={origin,generation,activationId,roomId,self:participants[1],peer:participants[0]};
+  const review=(response=raw,local=context,clock=()=>now)=>manifest.verifyLegacyReviewResponse(response,local,clock);
+  const result=await review();
+  assert.deepEqual(result.manifest,[a,b]);
+  assert.notEqual(result.manifest[0],a);
+  assert.equal(result.approvedByPeer,true);
+  assert.equal(result.executionEnabled,false);
+  for(const field of ["origin","generation","activationId","roomId"])
+    await assert.rejects(review(raw,{...context,[field]:"changed"}),/scope/);
+  for(const side of ["self","peer"])
+    for(const field of ["accountId","deviceId","curve25519","ed25519","authVersion"])
+      await assert.rejects(review(raw,{...context,[side]:{...context[side],[field]:field==="authVersion"?9:"changed"}}),/identity/);
+  await assert.rejects(review({...raw,manifest:[{...a,text:a.text.trim()},b]}),/mismatch/);
+  for(const patch of [{executionEnabled:true},{approvedByMe:1},{unexpected:true}])
+    await assert.rejects(review({...raw,...patch}),/Invalid migration review/);
+  for(const end of [now-1,batch.expiresAt,NaN]){
+    const times=[now,end];
+    await assert.rejects(review(raw,context,()=>times.shift()),/expired/);
+  }
+});
