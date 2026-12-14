@@ -90,3 +90,19 @@ test("readiness requires sibling attestations for the exact same outbound sessio
   assert.equal(check({...signed,siblingConfirmations:[make(sibling,s,"alice","b".repeat(32))]}),false);
   assert.equal(p.verifyConsent(origin,"alice",2,{...signed,siblingConfirmations:[]},own,now),false);
 });
+
+
+test("activation preparation approval is signed over exact offer and evidence revision and never activates",()=>{
+  const {publicKey,privateKey}=generateKeyPairSync("ed25519");
+  const own={deviceId:"alice-device",ed25519:Buffer.from(publicKey.export({format:"jwk"}).x,"base64url").toString("base64").replace(/=+$/,""),curve25519:Buffer.alloc(32,1).toString("base64").replace(/=+$/,""),revokedAt:null};
+  const now=Date.now(),origin="https://fixture.example";
+  const req={action:"approve-preparation",deviceId:own.deviceId,peerAccountId:"bob",generation:"a".repeat(64),timestamp:now,nonce:"b".repeat(64),offerId:"c".repeat(32),activationRevision:"d".repeat(32)};
+  const signed=c.consentRequestSchema.parse({...req,signature:sign(null,Buffer.from(c.consentStatement(origin,"alice",2,req)),privateKey).toString("base64").replace(/=+$/,"")});
+  assert.equal(p.verifyConsent(origin,"alice",2,signed,own,now),true);
+  assert.equal(p.verifyConsent(origin,"alice",2,{...signed,activationRevision:"e".repeat(32)},own,now),false);
+  assert.equal(p.verifyConsent(origin,"alice",2,{...signed,offerId:"f".repeat(32)},own,now),false);
+  const {activationRevision,...missing}=signed;
+  assert.equal(c.consentRequestSchema.safeParse(missing).success,false);
+  assert.equal(c.consentRequestSchema.safeParse({...signed,activate:true}).success,false);
+  assert.equal(c.consentRequestSchema.safeParse({...signed,action:"activate"}).success,false);
+});

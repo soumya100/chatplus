@@ -966,7 +966,7 @@ async function readinessMaintenance(machine:Machine,scope:string,actor:string,ve
 // Signed, non-activating consent. The exact current peer roster must be
 // independently compared before proposing or accepting. The server checks
 // both full active registries again; incomplete public-key directories fail.
-export async function experimentalConsent(accountId:string,target:string,action:"status"|"propose"|"accept"|"cancel"|"attest",offerId?:string,expectedGeneration?:string):Promise<ConsentStatus>{
+export async function experimentalConsent(accountId:string,target:string,action:"status"|"propose"|"accept"|"cancel"|"attest"|"approve-preparation",offerId?:string,expectedGeneration?:string,activationRevision?:string):Promise<ConsentStatus>{
   const result=await withRegisteredBrowser(accountId,async(scope,identity,devices,machine,version)=>{
     if(!Number.isSafeInteger(version)||version<0)throw new Error("Invalid device session.")
     const sdk=await import("@matrix-org/matrix-sdk-crypto-wasm")
@@ -1013,6 +1013,13 @@ export async function experimentalConsent(accountId:string,target:string,action:
     }
     if(action==="propose")proof.offerId=hex(crypto.getRandomValues(new Uint8Array(16)))
     if(action==="accept"||action==="cancel")proof.offerId=offerId
+    if(action==="approve-preparation"){
+      await assertOlmClaimSettled(scope,identity.deviceId,target)
+      await assertOlmClaimSettled(scope,identity.deviceId,accountId)
+      if(!offerId||!activationRevision)throw new Error("Refresh the activation preparation snapshot first.")
+      proof.offerId=offerId
+      proof.activationRevision=activationRevision
+    }
     proof.timestamp=Date.now()
     const signature=(await machine.sign(consentStatement(location.origin,accountId,version,proof))).getSignature(new sdk.UserId("@u_"+scope+":chatplus.invalid"),new sdk.DeviceKeyId("ed25519:"+identity.deviceId))
     if(!signature)throw new Error("Unable to sign consent request.")

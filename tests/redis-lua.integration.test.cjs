@@ -1158,10 +1158,10 @@ test("E2EE consent requires both distinct participants and exact rosters, expire
   await redis(["SADD","friends:bob","alice"]);
   const pub=d=>({deviceId:d.deviceId,ed25519:d.ed25519,curve25519:d.curve25519});
   let currentGeneration="";
-  async function call(action,nonce,actor="alice",id=offer,time=now,generation=currentGeneration,confirmations=[]){
+  async function call(action,nonce,actor="alice",id=offer,time=now,generation=currentGeneration,confirmations=[],revision=""){
     const peer=actor==="alice"?"bob":"alice",own=actor==="alice"?a:b,other=actor==="alice"?b:a;
     const keys=["user:"+actor,"user:"+peer,"registry:"+actor,"registry:"+peer,"friends:"+actor,"friends:"+peer,"nonce:"+nonce,"consent:fixture","policy:fixture","friendship:fixture","chat:a--b:messages","chat:b--a:messages","chat:a--b:outbox","chat:b--a:outbox","bundle:alice","bundle:bob","upload:watermark"];
-    const args=[actor,peer,actor==="alice"?"2":"3",own.deviceId,own.ed25519,own.curve25519,action,String(time),id,JSON.stringify([pub(own)]),JSON.stringify([pub(other)]),String(ttl),JSON.stringify([{accountId:"alice",deviceId:a.deviceId,matrixUser:"@alice:test"},{accountId:"bob",deviceId:b.deviceId,matrixUser:"@bob:test"}]),generation,JSON.stringify(confirmations),"test-room",require("node:crypto").randomBytes(16).toString("hex")];
+    const args=[actor,peer,actor==="alice"?"2":"3",own.deviceId,own.ed25519,own.curve25519,action,String(time),id,JSON.stringify([pub(own)]),JSON.stringify([pub(other)]),String(ttl),JSON.stringify([{accountId:"alice",deviceId:a.deviceId,matrixUser:"@alice:test"},{accountId:"bob",deviceId:b.deviceId,matrixUser:"@bob:test"}]),generation,JSON.stringify(confirmations),"test-room",require("node:crypto").randomBytes(16).toString("hex"),"[]",revision];
     const [status,body]=(await evalLua(script,keys,args)).split("\n");return [Number(status),JSON.parse(body)];
   }
   assert.equal((await call("status","initial"))[1].state,"none");
@@ -1192,6 +1192,33 @@ test("E2EE consent requires both distinct participants and exact rosters, expire
   assert.equal(complete.readiness.signedSessionReadiness,true);
   assert.equal(complete.activationAllowed,false);
   assert.equal(await redis(["EXISTS","policy:fixture"]),"0");
+  const revision=complete.activationPreparation.revision;
+  const approve=(nonce,actor,rev=revision)=>call("approve-preparation",nonce,actor,offer,Date.now(),currentGeneration,[],rev);
+  assert.equal(complete.activationPreparation.eligible,true);
+  assert.equal((await approve("wrong-revision","alice","f".repeat(32)))[0],-2);
+  const first=(await approve("approve-a","alice"))[1];
+  assert.equal(first.activationPreparation.approvedByMe,true);
+  assert.equal(first.activationPreparation.bothApproved,false);
+  assert.equal((await approve("approve-a-retry","alice"))[1].activationPreparation.bothApproved,false);
+  const both=(await approve("approve-b","bob"))[1];
+  assert.equal(both.activationPreparation.bothApproved,true);
+  assert.equal(both.activationAllowed,false);
+  assert.equal(both.encryptionActive,false);
+  assert.equal(await redis(["EXISTS","policy:fixture"]),"0");
+  const expiredApproval=JSON.parse(await redis(["GET","consent:fixture"]));
+  expiredApproval.activationApprovals.proposer.expiresAt=Date.now()-1;
+  await redis(["SET","consent:fixture",JSON.stringify(expiredApproval),"KEEPTTL"]);
+  assert.equal((await call("status","expired-approval"))[1].activationPreparation.bothApproved,false);
+  await redis(["ZADD","chat:b--a:messages","1","late legacy message"]);
+  assert.equal((await approve("blocked-approval","alice"))[0],-5);
+  assert.equal(await redis(["ZCARD","chat:b--a:messages"]),"1");
+  await redis(["ZREM","chat:b--a:messages","late legacy message"]);
+  assert.equal((await approve("old-approval","alice"))[0],-2);
+  const newRevision=(await call("status","new-revision"))[1].activationPreparation.revision;
+  assert.equal((await approve("renewed-approval","alice",newRevision))[1].activationPreparation.approvedByMe,true);
+  const updated=(await call("attest","replacement-evidence","alice",offer,now,currentGeneration,[ab]))[1];
+  assert.equal(updated.activationPreparation.approvedByMe,false);
+  assert.notEqual(updated.activationPreparation.revision,newRevision);
   const invalidated=(await call("invalidate","rotate","bob"))[1];
   assert.equal(invalidated.state,"agreed");
   assert.equal(invalidated.readiness.mutualConsent,true);

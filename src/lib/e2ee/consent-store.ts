@@ -36,7 +36,7 @@ local function active(key,id,ed,curve)
 end
 if not active(KEYS[3],ARGV[4],ARGV[5],ARGV[6]) then return {0,"{}"} end
 local action=ARGV[7]
-if action~="status" and action~="propose" and action~="accept" and action~="cancel" and action~="attest" and action~="readiness-context" and action~="invalidate" then return {0,"{}"} end
+if action~="status" and action~="propose" and action~="accept" and action~="cancel" and action~="attest" and action~="readiness-context" and action~="invalidate" and action~="approve-preparation" then return {0,"{}"} end
 -- Signed epoch, never a server-selected replacement for an old approval.
 local generation=redis.call("GET",KEYS[10]) or ""
 if generation~=ARGV[14] then return {0,"{}"} end
@@ -87,13 +87,25 @@ if current then
 end
 -- Old agreed records lack a server epoch. Discard only their readiness,
 -- never the consent or the persistent deny-plaintext latch.
+local function resetPreparation()
+  current.activationRevision=ARGV[17]
+  current.activationApprovals=nil
+end
+local function saveCurrent()
+  redis.call("SET",KEYS[8],cjson.encode(current),"PX",math.max(1,tonumber(current.expiresAt)-now))
+end
 local function resetReadiness()
+  resetPreparation()
   current.readinessEpoch=ARGV[17]
   current.attestations=nil
   current.siblingAttestations=nil
   redis.call("SET",KEYS[8],cjson.encode(current),"PX",math.max(1,tonumber(current.expiresAt)-now))
 end
 if current and current.state=="agreed" and (type(current.readinessEpoch)~="string" or #current.readinessEpoch~=32) then resetReadiness() end
+if current and current.state=="agreed" and (type(current.activationRevision)~="string" or #current.activationRevision~=32) then
+  resetPreparation()
+  saveCurrent()
+end
 -- Read only: KEYS[11..14] contain both legacy aliases and outboxes;
 -- KEYS[15..] are explicit bundle keys. Never construct Redis keys in Lua.
 local function allPublished()
@@ -177,17 +189,40 @@ local function allAttested()
   end
   return side(current.proposedBy,current.proposerRoster,current.peerRoster,current.peerVersion,current.proposerVersion) and side(current.proposedTo,current.peerRoster,current.proposerRoster,current.proposerVersion,current.peerVersion)
 end
-local function view()
-  local result={state="none",generation=generation,activationAllowed=false,encryptionActive=false,plaintextBlocked=redis.call("EXISTS",KEYS[9])==1,
-    readiness={mutualConsent=current~=nil and current.state=="agreed",signedSessionReadiness=allAttested(),publishedDeviceKeys=allPublished(),
+local function readinessSnapshot()
+  return {mutualConsent=current~=nil and current.state=="agreed",signedSessionReadiness=allAttested(),publishedDeviceKeys=allPublished(),
       legacyHistoryEmpty=redis.call("ZCARD",KEYS[11])==0 and redis.call("ZCARD",KEYS[12])==0,
-      legacyOutboxEmpty=redis.call("ZCARD",KEYS[13])==0 and redis.call("ZCARD",KEYS[14])==0,legacyUploadWindowClear=uploadWindowClear()}}
+      legacyOutboxEmpty=redis.call("ZCARD",KEYS[13])==0 and redis.call("ZCARD",KEYS[14])==0,legacyUploadWindowClear=uploadWindowClear()}
+end
+local function eligible(readiness)
+  if redis.call("EXISTS",KEYS[9])==1 then return false end
+  return readiness.mutualConsent and readiness.signedSessionReadiness and readiness.publishedDeviceKeys and readiness.legacyHistoryEmpty and readiness.legacyOutboxEmpty and readiness.legacyUploadWindowClear
+end
+local function approvalCurrent(role)
+  local entry=(current.activationApprovals or {})[role]
+  return type(entry)=="table" and entry.revision==current.activationRevision and
+    type(entry.expiresAt)=="number" and entry.expiresAt>now and entry.expiresAt<=now+120000
+end
+local function view()
+  local readiness=readinessSnapshot()
+  local result={state="none",generation=generation,activationAllowed=false,encryptionActive=false,plaintextBlocked=redis.call("EXISTS",KEYS[9])==1,readiness=readiness}
   if current then
     result.state=current.state
     result.offerId=current.offerId
     result.expiresAt=current.expiresAt
     result.proposedByMe=current.proposedBy==actor
-    if current.state=="agreed" then result.readinessEpoch=current.readinessEpoch end
+    if current.state=="agreed" then
+      result.readinessEpoch=current.readinessEpoch
+      local ready=eligible(readiness)
+      -- A blocker observed by any signed operation invalidates approvals.
+      -- Never turn a passing snapshot into a durable authorization.
+      if not ready and current.activationApprovals then resetPreparation();saveCurrent() end
+      local mine=current.proposedBy==actor and "proposer" or "acceptor"
+      local theirs=mine=="proposer" and "acceptor" or "proposer"
+      local myApproval=ready and approvalCurrent(mine) or false
+      local peerApproval=ready and approvalCurrent(theirs) or false
+      result.activationPreparation={revision=current.activationRevision,eligible=ready,approvedByMe=myApproval,approvedByPeer=peerApproval,bothApproved=myApproval and peerApproval}
+    end
   end
   return {1,cjson.encode(result)}
 end
@@ -205,6 +240,22 @@ if action=="cancel" then
   return view()
 end
 if redis.call("EXISTS",KEYS[9])==1 then return {-4,"{}"} end
+if action=="approve-preparation" then
+  if not current or current.state~="agreed" or current.offerId~=offer or current.activationRevision~=(ARGV[19] or "") then return {-2,"{}"} end
+  if not eligible(readinessSnapshot()) then
+    resetPreparation()
+    saveCurrent()
+    return {-5,"{}"}
+  end
+  local role=current.proposedBy==actor and "proposer" or "acceptor"
+  current.activationApprovals=current.activationApprovals or {}
+  -- Expiry is server time; retries do not renew a still-current approval.
+  if not approvalCurrent(role) then
+    current.activationApprovals[role]={revision=current.activationRevision,deviceId=ARGV[4],expiresAt=math.min(now+120000,tonumber(current.expiresAt))}
+    saveCurrent()
+  end
+  return view()
+end
 if action=="attest" then
   if not current or current.state~="agreed" or current.offerId~=offer then return {-2,"{}"} end
   local own=current.proposedBy==actor and current.proposerRoster or current.peerRoster
@@ -221,6 +272,8 @@ if action=="attest" then
   current.siblingAttestations=current.siblingAttestations or {}
   current.siblingAttestations[actor]=current.siblingAttestations[actor] or {}
   current.siblingAttestations[actor][sender.deviceId]=siblingBatch
+  -- Every new submission changes the exact evidence snapshot.
+  resetPreparation()
   redis.call("SET",KEYS[8],cjson.encode(current),"PX",math.max(1,tonumber(current.expiresAt)-now))
   return view()
 end
@@ -243,6 +296,7 @@ if current.state~="offered" then return {-2,"{}"} end
 current.state="agreed"
 current.acceptedAt=now
 current.readinessEpoch=ARGV[17]
+resetPreparation()
 current.acceptorDevice=ARGV[4]
 redis.call("SET",KEYS[8],cjson.encode(current),"PX",math.max(1,tonumber(current.expiresAt)-now))
 return view()
@@ -265,7 +319,7 @@ export async function processConsent(origin:string,actor:string,version:number,r
     ...bundles.map(d=>"e2ee:initial-keys:"+digest(JSON.stringify([d.accountId,d.deviceId]))),legacyUploadWatermarkKey(canonical)]
   const [status,raw]=await db.eval(consentAtomic,keys,[actor,peer,String(version),own.deviceId,own.ed25519,own.curve25519,request.action,String(request.timestamp),
     "offerId" in request?request.offerId:"","ownRoster" in request?JSON.stringify(request.ownRoster):"[]",
-    "peerRoster" in request?JSON.stringify(request.peerRoster):"[]",String(CONSENT_TTL_MS),JSON.stringify(bundles),request.generation,request.action==="attest"?JSON.stringify(request.confirmations):"[]",experimentalRoomFor(origin,actor,peer,request.generation),randomBytes(16).toString("hex"),request.action==="attest"?JSON.stringify(request.siblingConfirmations||[]):"[]"]) as [number|string,unknown]
+    "peerRoster" in request?JSON.stringify(request.peerRoster):"[]",String(CONSENT_TTL_MS),JSON.stringify(bundles),request.generation,request.action==="attest"?JSON.stringify(request.confirmations):"[]",experimentalRoomFor(origin,actor,peer,request.generation),randomBytes(16).toString("hex"),request.action==="attest"?JSON.stringify(request.siblingConfirmations||[]):"[]",request.action==="approve-preparation"?request.activationRevision:""]) as [number|string,unknown]
   if(Number(status)!==1)return {status:Number(status),body:{}}
   return {status:1,body:consentStatusSchema.parse(typeof raw==="string"?JSON.parse(raw):raw)}
 }

@@ -42,6 +42,7 @@ export async function POST(req:Request){
     if(result.status===-2)return json({message:"Consent proposal changed. Refresh consent status."},409)
     if(result.status===-3)return json({message:"Device roster changed. Compare current devices again."},409)
     if(result.status===-4)return json({message:"Conversation is reserved; activation changes are unavailable."},409)
+    if(result.status===-5)return json({message:"Activation preparation checks no longer pass. Refresh and resolve the blockers."},409)
     if(result.status!==1)return json({message:"Consent request denied."},403)
     return json(result.body)
   }catch{return json({message:"Experimental consent unavailable."},503)}

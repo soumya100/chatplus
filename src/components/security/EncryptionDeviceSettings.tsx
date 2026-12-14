@@ -170,19 +170,20 @@ function SessionEncryptionDeviceSettings({sessionIdentity}:{sessionIdentity:stri
     } finally { setBusy(false) }
   }
 
-  async function consentAction(action:"status"|"propose"|"accept"|"cancel"|"attest"){
+  async function consentAction(action:"status"|"propose"|"accept"|"cancel"|"attest"|"approve-preparation"){
     if(!consentEnabled||busy||!accountId||!localIdentity||!peer)return
     if(action!=="status"&&!consent)return
-    if((action==="propose"||action==="accept")&&!consentConfirmed)return
+    if((action==="propose"||action==="accept"||action==="approve-preparation")&&!consentConfirmed)return
+    if(action==="approve-preparation"&&(consent?.state!=="agreed"||!consent.activationPreparation?.eligible))return
     if((action==="accept"||action==="cancel")&&(!consent||consent.state==="none"))return
     setBusy(true)
     setError("")
     setMessage("")
     try{
-      const next=await experimentalConsent(accountId,peer,action,consent&&consent.state!=="none"?consent.offerId:undefined,consent?.generation)
+      const next=await experimentalConsent(accountId,peer,action,consent&&consent.state!=="none"?consent.offerId:undefined,consent?.generation,consent?.state==="agreed"?consent.activationPreparation?.revision:undefined)
       setConsent(next)
       setConsentConfirmed(false)
-      setMessage(next.state==="agreed"?"Mutual consent recorded. Conversation encryption is not active.":action==="propose"?"Consent proposal recorded. Waiting for the other participant.":action==="cancel"?"Experimental consent withdrawn.":"Consent status refreshed.")
+      setMessage(action==="approve-preparation"&&next.state==="agreed"?(next.activationPreparation?.bothApproved?"Both participants approved the preparation snapshot. Encryption is still inactive.":"Preparation approval recorded for two minutes. Encryption is still inactive."):next.state==="agreed"?"Mutual consent recorded. Conversation encryption is not active.":action==="propose"?"Consent proposal recorded. Waiting for the other participant.":action==="cancel"?"Experimental consent withdrawn.":"Consent status refreshed.")
     }catch(cause){
       setConsent(null)
       setConsentConfirmed(false)
@@ -403,6 +404,13 @@ function SessionEncryptionDeviceSettings({sessionIdentity}:{sessionIdentity:stri
               <label className="flex items-start gap-2 text-sm"><input type="checkbox" checked={consentConfirmed} disabled={busy} onChange={event=>setConsentConfirmed(event.target.checked)}/>I agree to prepare encrypted messaging with the compared devices. I understand this does not activate encryption.</label>
               <button type="button" disabled={busy||!consentConfirmed||!peerDevices.length||peerDevices.some(d=>d.comparison!=="matched")} onClick={()=>void consentAction(consent.state==="none"?"propose":"accept")} className="min-h-[44px] rounded-xl bg-indigo-600 px-3 text-sm font-semibold text-white disabled:opacity-50">{consent.state==="none"?"Propose encryption":"Accept proposal"}</button>
             </>}
+            {consent?.state==="agreed"&&!consent.plaintextBlocked&&consent.activationPreparation&&<div className="space-y-2 rounded-xl border p-3 dark:border-zinc-700">
+              <p className="text-sm font-semibold">Activation preparation rehearsal</p>
+              <p className="text-xs text-slate-500">Both participants must approve the same current readiness snapshot within two minutes. New evidence, rotation or observed legacy blockers invalidate approvals. This does not change the conversation mode.</p>
+              <p className="text-xs">{consent.activationPreparation.eligible?"Server checks passed at last refresh.":"Server checks are incomplete."} Your approval: {consent.activationPreparation.approvedByMe?"recorded":"pending"} · Peer approval: {consent.activationPreparation.approvedByPeer?"recorded":"pending"}</p>
+              <label className="flex items-start gap-2 text-sm"><input type="checkbox" checked={consentConfirmed} disabled={busy||!consent.activationPreparation.eligible} onChange={event=>setConsentConfirmed(event.target.checked)}/>I approve this preparation snapshot only, not activation.</label>
+              <button type="button" disabled={busy||!consentConfirmed||!consent.activationPreparation.eligible||consent.activationPreparation.approvedByMe} onClick={()=>void consentAction("approve-preparation")} className="min-h-[44px] rounded-xl border px-3 text-sm font-medium disabled:opacity-50">Approve preparation snapshot</button>
+            </div>}
             {consent?.state==="agreed"&&!consent.plaintextBlocked&&<div className="space-y-1"><button type="button" disabled={busy} onClick={()=>void consentAction("attest")} className="min-h-[44px] rounded-xl border px-3 text-sm font-medium disabled:opacity-50">Submit signed session readiness</button><p className="text-xs text-slate-500">After mutual consent, finish all test key exchanges on both accounts first. Then challenge every peer and sibling device and submit from each registered device. Any rotation or recovery resets readiness for both accounts. This is preparation only.</p></div>}
             {consent && consent.state!=="none" && <button type="button" disabled={busy} onClick={()=>void consentAction("cancel")} className="min-h-[44px] rounded-xl border px-3 text-sm font-medium disabled:opacity-50">Withdraw consent</button>}
           </section>}

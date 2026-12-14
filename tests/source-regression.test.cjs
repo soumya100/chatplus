@@ -1219,3 +1219,14 @@ test("native Olm claims journal intent and block new encryption until recovery",
   assert.match(browser,/async function assertOlmClaimSettled/);
   assert.match(browser,/await assertOlmClaimSettled\(scope,identity\.deviceId,target\)/);
 });
+
+
+test("activation preparation requires a matching signed revision and leaves the irreversible latch untouched",()=>{
+  const store=read("src/lib/e2ee/consent-store.ts");
+  const contract=read("src/lib/e2ee/consent-contract.ts");
+  assert.match(contract,/chatplus-e2ee-activation-preparation-v1/);
+  assert.match(store,/current\.activationRevision~=\(ARGV\[19\] or ""\)/);
+  assert.match(store,/if not eligible\(readinessSnapshot\(\)\) then/);
+  assert.match(store,/current\.activationApprovals\[role\]=\{revision:|current\.activationApprovals\[role\]=\{revision=/);
+  assert.doesNotMatch(store,/redis\.call\("(?:SET|DEL|EXPIRE|PEXPIRE)",KEYS\[9\]/);
+});
