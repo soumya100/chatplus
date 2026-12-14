@@ -1,0 +1,52 @@
+const test=require("node:test");
+const assert=require("node:assert/strict");
+const fs=require("node:fs");
+const ts=require("typescript");
+const {createHash}=require("node:crypto");
+function load(name,overrides={}){
+  const code=ts.transpileModule(fs.readFileSync("src/lib/e2ee/"+name+".ts","utf8"),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText;
+  const mod={exports:{}};
+  new Function("require","module","exports",code)(n=>Object.hasOwn(overrides,n)?overrides[n]:require(n),mod,mod.exports);
+  return mod.exports;
+}
+const approval=load("legacy-migration-approval"),payload=load("legacy-migration-contract");
+const manifest=load("legacy-migration-manifest",{"./legacy-migration-approval":approval,"./legacy-migration-contract":payload});
+const source=load("legacy-migration-source",{"./legacy-migration-approval":approval,"./legacy-migration-contract":payload,"./legacy-migration-manifest":manifest});
+const inventory=require("../scripts/audit-staging-legacy-history.cjs");
+const now=1700000000000,origin="https://chatplus-git-staging-soumya100s-projects.vercel.app",generation="a".repeat(64),activationId="b".repeat(32),secret="d".repeat(64);
+const roomId="!chatplus-direct-"+createHash("sha256").update(JSON.stringify(["chatplus-e2ee-direct-room-v1",origin,"alice","bob",generation,activationId])).digest("hex")+":chatplus.invalid";
+const participants=["alice","bob"].map((accountId,i)=>({accountId,deviceId:accountId+"-device",ed25519:Buffer.alloc(32,i+1).toString("base64").replace(/=+$/,""),curve25519:Buffer.alloc(32,i+3).toString("base64").replace(/=+$/,""),authVersion:2+i}));
+const scope={origin,participants,generation,activationId,roomId,migrationId:"c".repeat(32)};
+const a={id:"one",senderId:"alice",receiverId:"bob",text:"  exact original  ",timestamp:now-2000};
+const b={id:"two",senderId:"bob",receiverId:"alice",text:"second",timestamp:now-2000};
+const row=m=>[JSON.stringify(m),String(m.timestamp)];
+const snapshot={generation,left:[...row(b),...row(a)],right:row(a),outbox:[0,0],watermark:"",issued:false,now};
+function batchFor(p){return {...scope,checkpoint:p.checkpoint,manifestDigest:p.manifestDigest,messageCount:p.messageCount,challenge:"e".repeat(32),issuedAt:now-1000,expiresAt:now+1000};}
+test("manifest matches exact legacy inventory HMAC and preserves every unique original text",async()=>{
+  const p=await source.prepareLegacySourceManifest(scope,snapshot,secret);
+  const old=inventory.summarize([1,generation,snapshot.left,snapshot.right,0,0,"",String(now)],{origin,pair:["alice","bob"]},secret);
+  assert.equal(p.checkpoint,old.checkpoint);
+  assert.equal(p.messageCount,2);
+  const verified=await source.verifyLegacySourceManifest(batchFor(p),snapshot,secret);
+  assert.deepEqual(verified,[a,b]);
+  assert.deepEqual(await manifest.verifyLegacyManifest(batchFor(p),[b,a],now),[a,b]);
+  assert.equal(verified[0].text,"  exact original  ");
+  assert.equal(await manifest.legacyManifestDigest({...scope,checkpoint:p.checkpoint},[b,a],now),p.manifestDigest);
+});
+test("manifest refuses omissions, tampering, scope substitution, expiry and changed source",async()=>{
+  const p=await source.prepareLegacySourceManifest(scope,snapshot,secret),batch=batchFor(p);
+  for(const rows of [[a],[a,a],[a,{...b,text:"modified"}],[a,{...b,receiverId:"mallory"}],[a,{...b,timestamp:now+1}],[a,{...b,extra:true}]])
+    await assert.rejects(manifest.verifyLegacyManifest(batch,rows,now));
+  await assert.rejects(manifest.verifyLegacyManifest({...batch,messageCount:1},[a,b],now));
+  await assert.rejects(manifest.verifyLegacyManifest(batch,[a,b],batch.expiresAt));
+  await assert.rejects(manifest.verifyLegacyManifest({...batch,checkpoint:"0".repeat(64)},[a,b],now));
+  await assert.rejects(source.verifyLegacySourceManifest(batch,{...snapshot,right:[]},secret));
+  await assert.rejects(source.verifyLegacySourceManifest(batch,snapshot,"0".repeat(64)));
+  await assert.rejects(source.verifyLegacySourceManifest(batch,{...snapshot,generation:"0".repeat(64)},secret));
+});
+test("source blocks unsupported records, ambiguous duplicates and undrained state",async()=>{
+  for(const changed of [{...a,mediaUrl:"https://fixture.invalid"},{...a,replyTo:{id:"two"}},{...a,isEdited:true},{...a,expiresAt:now+1},{...a,text:"x".repeat(501)},{...a,text:" "},{...a,receiverId:"mallory"}])
+    await assert.rejects(source.prepareLegacySourceManifest(scope,{...snapshot,right:row(changed)},secret));
+  for(const changed of [{...snapshot,right:row({...a,text:"conflict"})},{...snapshot,outbox:[0,1]},{...snapshot,issued:true},{...snapshot,watermark:String(now+1)},{...snapshot,watermark:"invalid"},{...snapshot,left:[JSON.stringify(a),"1"]},{...snapshot,left:["not json","1"]},{...snapshot,left:[],right:[]},{...snapshot,left:Array(258).fill("x")}])
+    await assert.rejects(source.prepareLegacySourceManifest(scope,changed,secret));
+});
