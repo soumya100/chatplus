@@ -75,6 +75,7 @@ test("challenge wrapper generates its own nonce, checks signatures before Lua an
     "./direct-message-policy":{directRoomFor:(origin,a,b,g,id)=>"!chatplus-direct-"+createHash("sha256").update(JSON.stringify(["chatplus-e2ee-direct-room-v1",origin,...[a,b].sort(),g,id])).digest("hex")+":chatplus.invalid"},
     "./staging-cutover-policy":{stagingCutoverAllowed:(o,a,b)=>staging.stagingCutoverAllowed(o,a,b,env)},
     "./legacy-migration-approval":contract,
+    "./legacy-migration-source":{verifyLegacySourceManifest:async()=>{throw Error("unexpected source verification");}},
     "./legacy-migration-approval-policy":{verifyLegacyMigrationApprovals:(b,a,c)=>policy.verifyLegacyMigrationApprovals(b,a,c,Date.now(),env)},
   });
   const {challenge,issuedAt,expiresAt,...candidate}=batch;
@@ -108,11 +109,17 @@ test("challenge wrapper generates its own nonce, checks signatures before Lua an
 test("review wrapper only accepts signatures for the current session and server-stored batch",async t=>{
   const flag="E2EE_LEGACY_MIGRATION_APPROVAL_ENABLED",previous=process.env[flag];
   t.after(()=>{if(previous===undefined)delete process.env[flag];else process.env[flag]=previous;});
+  const secretKey="E2EE_LEGACY_INVENTORY_HMAC_KEY",previousSecret=process.env[secretKey];
+  t.after(()=>{if(previousSecret===undefined)delete process.env[secretKey];else process.env[secretKey]=previousSecret;});
+  process.env[secretKey]="d".repeat(64);
   const {batch:fixtureBatch,signBatch}=fixture(),calls=[];
   const batch=contract.legacyMigrationBatchSchema.parse(fixtureBatch);
   const prefix="chatplus-legacy-approval-issued-v1:";
   let stored=prefix+JSON.stringify(batch),status=1;
-  const db={get:async()=>stored,eval:async(script,keys,args)=>{calls.push({keys,args});return status;}};
+  const manifest=[{id:"fixture-one",senderId:"alice",receiverId:"bob",text:"fixture",timestamp:now-2000}];
+  const left=[JSON.stringify(manifest[0]),String(manifest[0].timestamp)],expected=JSON.stringify([left,[],""]);
+  let sourceValid=true;
+  const db={get:async()=>stored,eval:async(script,keys,args)=>{calls.push({keys,args});return args[0]==="source-snapshot"?"chatplus-legacy-source-v1:"+JSON.stringify([left,{},"",String(now)]):status;}};
   const staging=load("staging-cutover-policy");
   const store=load("legacy-migration-challenge-store",{
     "../db":{db},
@@ -122,6 +129,7 @@ test("review wrapper only accepts signatures for the current session and server-
     "./staging-cutover-policy":{stagingCutoverAllowed:(o,a,b)=>staging.stagingCutoverAllowed(o,a,b,env)},
     "./legacy-migration-approval":contract,
     "./legacy-migration-approval-policy":policy,
+    "./legacy-migration-source":{verifyLegacySourceManifest:async(b,s,key)=>{assert.deepEqual(b,batch);assert.deepEqual(s,{generation:batch.generation,left,right:[],watermark:"",outbox:[0,0],issued:false,now});assert.equal(key,"d".repeat(64));if(!sourceValid)throw Error("Source changed");return manifest;}},
   });
   const sig=signBatch(batch);
   const submit=(approval=sig[0],challenge=batch.challenge)=>({challenge,approval});
@@ -136,12 +144,13 @@ test("review wrapper only accepts signatures for the current session and server-
   assert.equal(await review(undefined,2,"mallory"),null);
   assert.equal(calls.length,0);
   const initial=await review();
-  assert.deepEqual(initial,{batch,approvedByMe:false,approvedByPeer:false,executionEnabled:false});
-  assert.equal(calls[0].keys.length,11);
-  assert.deepEqual(calls[0].args,["review",stored,"alice","2",""]);
+  assert.deepEqual(initial,{batch,manifest,approvedByMe:false,approvedByPeer:false,executionEnabled:false});
+  assert.equal(calls[0].keys.length,17);
+  assert.deepEqual(calls[0].args,["source-snapshot",stored,"alice","2","",""]);
+  assert.deepEqual(calls[1].args,["review",stored,"alice","2","",expected]);
   status=2;
-  assert.deepEqual(await review(submit()),{batch,approvedByMe:true,approvedByPeer:false,executionEnabled:false});
-  assert.deepEqual(calls[1].args,["submit",stored,"alice","2",sig[0].signature]);
+  assert.deepEqual(await review(submit()),{batch,manifest,approvedByMe:true,approvedByPeer:false,executionEnabled:false});
+  assert.deepEqual(calls[3].args,["submit",stored,"alice","2",sig[0].signature,expected]);
   status=4;
   const both=await review();
   assert.equal(both.approvedByPeer,true);
@@ -149,7 +158,10 @@ test("review wrapper only accepts signatures for the current session and server-
   assert.equal(JSON.stringify(both).includes(sig[0].signature),false);
   status=0;
   assert.equal(await review(submit()),null);
+  sourceValid=false;
+  assert.equal(await review(submit()),null);
+  assert.equal(calls.at(-1).args[0],"source-snapshot");
   stored=stored.replace("issued","consumed");
   assert.equal(await review(),null);
-  assert.equal(calls.length,4);
+  assert.equal(calls.length,9);
 });
