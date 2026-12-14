@@ -170,7 +170,7 @@ function SessionEncryptionDeviceSettings({sessionIdentity}:{sessionIdentity:stri
     } finally { setBusy(false) }
   }
 
-  async function consentAction(action:"status"|"propose"|"accept"|"cancel"|"attest"|"approve-preparation"){
+  async function consentAction(action:"status"|"propose"|"accept"|"cancel"|"attest"|"approve-preparation",directPreparation=false){
     if(!consentEnabled||busy||!accountId||!localIdentity||!peer)return
     if(action!=="status"&&!consent)return
     if((action==="propose"||action==="accept"||action==="approve-preparation")&&!consentConfirmed)return
@@ -180,7 +180,7 @@ function SessionEncryptionDeviceSettings({sessionIdentity}:{sessionIdentity:stri
     setError("")
     setMessage("")
     try{
-      const next=await experimentalConsent(accountId,peer,action,consent&&consent.state!=="none"?consent.offerId:undefined,consent?.generation,consent?.state==="agreed"?consent.activationPreparation?.revision:undefined)
+      const next=await experimentalConsent(accountId,peer,action,consent&&consent.state!=="none"?consent.offerId:undefined,consent?.generation,consent?.state==="agreed"?consent.activationPreparation?.revision:undefined,directPreparation)
       setConsent(next)
       setConsentConfirmed(false)
       setMessage(action==="approve-preparation"&&next.state==="agreed"?(next.activationPreparation?.bothApproved?"Both participants approved the preparation snapshot. Encryption is still inactive.":"Preparation approval recorded for two minutes. Encryption is still inactive."):next.state==="agreed"?"Mutual consent recorded. Conversation encryption is not active.":action==="propose"?"Consent proposal recorded. Waiting for the other participant.":action==="cancel"?"Experimental consent withdrawn.":"Consent status refreshed.")
@@ -219,12 +219,12 @@ function SessionEncryptionDeviceSettings({sessionIdentity}:{sessionIdentity:stri
     finally { setBusy(false) }
   }
 
-  async function sessionReadiness(deviceId?:string,sibling=false){
+  async function sessionReadiness(deviceId?:string,sibling=false,directPreparation=false){
     if(!deviceEventsEnabled||busy||!accountId||!peer)return
     setBusy(true)
     setError("")
     setMessage("")
-    try{setMessage(await (deviceId?challengeExperimentalSession(accountId,peer,deviceId,sibling):inspectExperimentalSessionReadiness(accountId,peer)))}
+    try{setMessage(await (deviceId?challengeExperimentalSession(accountId,peer,deviceId,sibling,directPreparation):inspectExperimentalSessionReadiness(accountId,peer,directPreparation)))}
     catch(cause){setError(cause instanceof Error?cause.message:"Experimental session readiness check failed.")}
     finally{setBusy(false)}
   }
@@ -365,6 +365,7 @@ function SessionEncryptionDeviceSettings({sessionIdentity}:{sessionIdentity:stri
               <button type="button" disabled={busy} onClick={()=>void deviceDiagnostic(device.deviceId,"recover")} className="min-h-[44px] rounded-xl border px-3 text-xs font-semibold disabled:opacity-50">Discard interrupted test event</button>
               <p className="basis-full text-xs text-slate-500 dark:text-zinc-400">Recovery discards only an interrupted test event without acknowledging it. Exchange a fresh test key afterward.</p>
               <button type="button" disabled={busy||!experimentalMessagesEnabled} onClick={()=>void sessionReadiness(device.deviceId)} className="min-h-[44px] rounded-xl border px-3 text-xs font-semibold disabled:opacity-50">Challenge test session</button>
+              {consent?.state==="agreed"&&consent.directPreparationId&&<button type="button" disabled={busy} onClick={()=>void sessionReadiness(device.deviceId,false,true)} className="min-h-[44px] rounded-xl border px-3 text-xs font-semibold disabled:opacity-50">Challenge direct preparation session</button>}
             </div>}
             {device.comparison === "uncompared" && <button type="button" disabled={busy} onClick={() => { setPeerDevice(device.deviceId); setRemoteCode(""); setRemoteConfirmed(false) }} className="min-h-[44px] text-sm font-semibold text-indigo-600 dark:text-indigo-300">Compare peer identity</button>}
           </li>)}</ul>
@@ -410,6 +411,9 @@ function SessionEncryptionDeviceSettings({sessionIdentity}:{sessionIdentity:stri
               <p className="text-xs text-slate-500">Prepare native room keys independently of the synthetic test room. All current devices must be compared. These keys do not enable live messaging.</p>
               <button type="button" disabled={busy} onClick={()=>void exchangeTestRoomKey(false,true)} className="min-h-[44px] rounded-xl border px-3 text-xs font-semibold disabled:opacity-50">Exchange direct preparation keys</button>
               <button type="button" disabled={busy} onClick={()=>void exchangeTestRoomKey(true,true)} className="min-h-[44px] rounded-xl border px-3 text-xs font-semibold disabled:opacity-50">Recover direct preparation key exchange</button>
+              <p className="text-xs">Direct-room signed readiness: {consent.directSessionReadiness?"Complete at last refresh":"Incomplete"}. Finish all room key exchanges before challenging every peer and sibling device.</p>
+              <button type="button" disabled={busy} onClick={()=>void sessionReadiness(undefined,false,true)} className="min-h-[44px] rounded-xl border px-3 text-xs font-semibold disabled:opacity-50">Check direct preparation confirmations</button>
+              <button type="button" disabled={busy} onClick={()=>void consentAction("attest",true)} className="min-h-[44px] rounded-xl border px-3 text-xs font-semibold disabled:opacity-50">Submit signed direct-room readiness</button>
             </div>}
             {consent?.state==="agreed"&&!consent.plaintextBlocked&&consent.activationPreparation&&<div className="space-y-2 rounded-xl border p-3 dark:border-zinc-700">
               <p className="text-sm font-semibold">Activation preparation rehearsal</p>
@@ -462,7 +466,7 @@ function SessionEncryptionDeviceSettings({sessionIdentity}:{sessionIdentity:stri
             {deviceEventsEnabled&&localIdentity&&localIdentity.deviceId!==device.deviceId&&comparisons[device.deviceId]==="matched"&&<div className="basis-full flex flex-wrap gap-2">
               <button type="button" disabled={busy} onClick={()=>void deviceDiagnostic(device.deviceId,"send",true)} className="min-h-[44px] rounded-xl border px-3 text-xs font-semibold disabled:opacity-50">Send own-device diagnostic</button>
               <button type="button" disabled={busy} onClick={()=>void deviceDiagnostic(device.deviceId,"receive",true)} className="min-h-[44px] rounded-xl border px-3 text-xs font-semibold disabled:opacity-50">Retrieve own-device diagnostics</button>
-              {peer&&experimentalMessagesEnabled&&<><button type="button" disabled={busy} onClick={()=>void deviceDiagnostic(device.deviceId,"receive",true,true)} className="min-h-[44px] rounded-xl border px-3 text-xs font-semibold disabled:opacity-50">Retrieve conversation keys and confirmations</button>{consent?.state==="agreed"&&consent.directPreparationId&&<><button type="button" disabled={busy} onClick={()=>void deviceDiagnostic(device.deviceId,"receive",true,true,true)} className="min-h-[44px] rounded-xl border px-3 text-xs font-semibold disabled:opacity-50">Retrieve sibling direct preparation keys</button><button type="button" disabled={busy} onClick={()=>void deviceDiagnostic(device.deviceId,"recover",true,true,true)} className="min-h-[44px] rounded-xl border px-3 text-xs font-semibold disabled:opacity-50">Recover interrupted sibling direct key</button></>}<button type="button" disabled={busy} onClick={()=>void sessionReadiness(device.deviceId,true)} className="min-h-[44px] rounded-xl border px-3 text-xs font-semibold disabled:opacity-50">Challenge sibling test session</button><button type="button" disabled={busy} onClick={()=>void deviceDiagnostic(device.deviceId,"recover",true,true)} className="min-h-[44px] rounded-xl border px-3 text-xs font-semibold disabled:opacity-50">Discard interrupted conversation key</button></>}
+              {peer&&experimentalMessagesEnabled&&<><button type="button" disabled={busy} onClick={()=>void deviceDiagnostic(device.deviceId,"receive",true,true)} className="min-h-[44px] rounded-xl border px-3 text-xs font-semibold disabled:opacity-50">Retrieve conversation keys and confirmations</button>{consent?.state==="agreed"&&consent.directPreparationId&&<><button type="button" disabled={busy} onClick={()=>void deviceDiagnostic(device.deviceId,"receive",true,true,true)} className="min-h-[44px] rounded-xl border px-3 text-xs font-semibold disabled:opacity-50">Retrieve sibling direct preparation keys</button><button type="button" disabled={busy} onClick={()=>void deviceDiagnostic(device.deviceId,"recover",true,true,true)} className="min-h-[44px] rounded-xl border px-3 text-xs font-semibold disabled:opacity-50">Recover interrupted sibling direct key</button></>}<button type="button" disabled={busy} onClick={()=>void sessionReadiness(device.deviceId,true)} className="min-h-[44px] rounded-xl border px-3 text-xs font-semibold disabled:opacity-50">Challenge sibling test session</button>{consent?.state==="agreed"&&consent.directPreparationId&&<button type="button" disabled={busy} onClick={()=>void sessionReadiness(device.deviceId,true,true)} className="min-h-[44px] rounded-xl border px-3 text-xs font-semibold disabled:opacity-50">Challenge sibling direct preparation</button>}<button type="button" disabled={busy} onClick={()=>void deviceDiagnostic(device.deviceId,"recover",true,true)} className="min-h-[44px] rounded-xl border px-3 text-xs font-semibold disabled:opacity-50">Discard interrupted conversation key</button></>}
               <button type="button" disabled={busy} onClick={()=>void deviceDiagnostic(device.deviceId,"recover",true)} className="min-h-[44px] rounded-xl border px-3 text-xs font-semibold disabled:opacity-50">Discard interrupted diagnostic</button>
             </div>}
             <button type="button" aria-label={"Revoke encryption device " + device.name} disabled={busy || !!pending || !!comparing || !!forgetting} onClick={() => setPending(device)} className="min-h-[44px] rounded-xl border border-rose-200 px-3 text-xs font-semibold text-rose-700 disabled:opacity-50 dark:border-rose-900 dark:text-rose-300">Revoke</button>

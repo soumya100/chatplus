@@ -1706,3 +1706,57 @@ test("direct preparation device events require current consent and never enter t
   assert.equal((await call("send","roster-changed"))[0],0);
   assert.equal(await redis(["EXISTS","nonce:roster-changed"]),"0");
 });
+
+
+test("direct preparation readiness cannot be satisfied by test-room evidence",{skip:!enabled},async()=>{
+  await redis(["FLUSHDB"]);
+  const script=lua("src/lib/e2ee/consent-store.ts","consentAtomic");
+  const a={deviceId:"alice-device",ed25519:"sign-a",curve25519:"curve-a",revokedAt:null},s={deviceId:"alice-sibling",ed25519:"sign-s",curve25519:"curve-s",revokedAt:null},b={deviceId:"bob-device",ed25519:"sign-b",curve25519:"curve-b",revokedAt:null};
+  const pub=({deviceId,ed25519,curve25519})=>({deviceId,ed25519,curve25519});
+  const index=[];
+  for(const [account,version,devices] of [["alice",2,[a,s]],["bob",3,[b]]]){
+    await redis(["SET","user:"+account,JSON.stringify({id:account,auth:{sessionVersion:version}})]);
+    for(const d of devices){
+      await redis(["HSET","registry:"+account,d.deviceId,JSON.stringify(d)]);
+      index.push({accountId:account,deviceId:d.deviceId,matrixUser:"@"+account+":test"});
+      await redis(["SET","bundle:"+d.deviceId,JSON.stringify({device_keys:{user_id:"@"+account+":test",device_id:d.deviceId,keys:{["ed25519:"+d.deviceId]:d.ed25519,["curve25519:"+d.deviceId]:d.curve25519}}})]);
+    }
+  }
+  await redis(["SADD","friends:alice","bob"]);await redis(["SADD","friends:bob","alice"]);
+  const generation="a".repeat(64),offer="offer",room="direct-room",testRoom="test-room";
+  await redis(["SET","generation",generation]);
+  async function call(action,nonce,actor="alice",device=a,batch=[],siblings=[],directId="",revision=""){
+    const peer=actor==="alice"?"bob":"alice",own=actor==="alice"?[a,s]:[b],others=actor==="alice"?[b]:[a,s];
+    const keys=["user:"+actor,"user:"+peer,"registry:"+actor,"registry:"+peer,"friends:"+actor,"friends:"+peer,"nonce:"+nonce,"consent","policy","generation","legacy:a","legacy:b","outbox:a","outbox:b",...index.map(d=>"bundle:"+d.deviceId),"upload"];
+    const args=[actor,peer,actor==="alice"?"2":"3",device.deviceId,device.ed25519,device.curve25519,action,String(Date.now()),offer,JSON.stringify(own.map(pub)),JSON.stringify(others.map(pub)),"86400000",JSON.stringify(index),generation,JSON.stringify(batch),testRoom,require("node:crypto").randomBytes(16).toString("hex"),JSON.stringify(siblings),revision,directId,directId?room:""];
+    const [status,body]=(await evalLua(script,keys,args)).split("\n");return [Number(status),JSON.parse(body)];
+  }
+  assert.equal((await call("propose","p"))[0],1);
+  const accepted=(await call("accept","a","bob",b))[1];
+  const candidate=accepted.directPreparationId,epoch=accepted.readinessEpoch;
+  assert.match(candidate,/^[a-f0-9]{32}$/);
+  assert.equal(accepted.directSessionReadiness,false);
+  const proof=(sender,recipient,version,roomId=testRoom)=>({readinessEpoch:epoch,generation,roomId,sessionId:"session-"+sender.deviceId,senderDeviceId:sender.deviceId,recipientDeviceId:recipient.deviceId,sender:pub(sender),recipient:pub(recipient),recipientAuthVersion:version,signedAt:Date.now(),expiresAt:Date.now()+300000});
+  assert.equal((await call("attest","test-a","alice",a,[proof(a,b,3)],[proof(a,s,2)]))[0],1);
+  assert.equal((await call("attest","test-s","alice",s,[proof(s,b,3)],[proof(s,a,2)]))[0],1);
+  const testComplete=(await call("attest","test-b","bob",b,[proof(b,a,2),proof(b,s,2)]))[1];
+  assert.equal(testComplete.readiness.signedSessionReadiness,true);
+  assert.equal(testComplete.directSessionReadiness,false);
+  assert.equal(testComplete.activationPreparation.eligible,false);
+  assert.equal((await call("attest","wrong-candidate","alice",a,[proof(a,b,3,room)],[proof(a,s,2,room)],"f".repeat(32)))[0],-2);
+  assert.equal((await call("attest","wrong-room","alice",a,[proof(a,b,3)],[proof(a,s,2)],candidate))[0],-3);
+  assert.equal((await call("attest","missing-sibling","alice",a,[proof(a,b,3,room)],[],candidate))[0],-3);
+  assert.equal((await call("attest","direct-a","alice",a,[proof(a,b,3,room)],[proof(a,s,2,room)],candidate))[1].directSessionReadiness,false);
+  assert.equal((await call("attest","direct-s","alice",s,[proof(s,b,3,room)],[proof(s,a,2,room)],candidate))[1].directSessionReadiness,false);
+  const complete=(await call("attest","direct-b","bob",b,[proof(b,a,2,room),proof(b,s,2,room)],[],candidate))[1];
+  assert.equal(complete.directSessionReadiness,true);
+  assert.equal(complete.activationPreparation.eligible,true);
+  assert.equal(complete.activationAllowed,false);
+  const approved=(await call("approve-preparation","approve","alice",a,[],[],"",complete.activationPreparation.revision))[1];
+  assert.equal(approved.activationPreparation.approvedByMe,true);
+  const invalidated=(await call("invalidate","rotate","bob",b))[1];
+  assert.equal(invalidated.directPreparationId,candidate);
+  assert.equal(invalidated.directSessionReadiness,false);
+  assert.equal(invalidated.activationPreparation.approvedByPeer,false);
+  assert.equal(await redis(["EXISTS","policy"]),"0");
+});

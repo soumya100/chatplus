@@ -16,16 +16,17 @@ export const consentRequestSchema=z.discriminatedUnion("action",[
   z.object({...proof,action:z.literal("accept"),offerId,ownRoster:messageRecipientsSchema,peerRoster:messageRecipientsSchema}).strict(),
   z.object({...proof,action:z.literal("cancel"),offerId}).strict(),
   z.object({...proof,action:z.literal("approve-preparation"),offerId,activationRevision:offerId}).strict(),
-  z.object({...proof,action:z.literal("attest"),offerId,confirmations:z.array(sessionConfirmationSchema).min(1).max(10),siblingConfirmations:z.array(sessionConfirmationSchema).max(9).optional()}).strict(),
+  z.object({...proof,action:z.literal("attest"),offerId,confirmations:z.array(sessionConfirmationSchema).min(1).max(10),siblingConfirmations:z.array(sessionConfirmationSchema).max(9).optional(),directPreparationId:offerId.optional()}).strict(),
 ])
 export type ConsentRequest=z.infer<typeof consentRequestSchema>
 type ConsentOffer=Extract<ConsentRequest,{action:"propose"|"accept"}>
-export type ConsentProof=Omit<ConsentRequest,"signature"> & Partial<Pick<ConsentOffer,"offerId"|"ownRoster"|"peerRoster">>&{confirmations?:SessionConfirmation[];siblingConfirmations?:SessionConfirmation[];activationRevision?:string}
+export type ConsentProof=Omit<ConsentRequest,"signature"> & Partial<Pick<ConsentOffer,"offerId"|"ownRoster"|"peerRoster">>&{confirmations?:SessionConfirmation[];siblingConfirmations?:SessionConfirmation[];activationRevision?:string;directPreparationId?:string}
 function roster(rows:ConsentOffer["ownRoster"]){
   return [...rows].sort((a,b)=>a.deviceId<b.deviceId?-1:a.deviceId>b.deviceId?1:0).map(d=>[d.deviceId,d.ed25519,d.curve25519])
 }
 export function consentStatement(origin:string,actor:string,version:number,request:ConsentProof){
   if(request.action==="approve-preparation")return JSON.stringify(["chatplus-e2ee-activation-preparation-v1",origin,actor,version,request.deviceId,request.peerAccountId,request.generation,request.timestamp,request.nonce,request.offerId,request.activationRevision])
+  if(request.action==="attest"&&request.directPreparationId)return JSON.stringify(["chatplus-e2ee-direct-consent-attest-v1",origin,actor,version,request.deviceId,request.peerAccountId,request.generation,request.timestamp,request.nonce,request.offerId,request.directPreparationId,request.confirmations?.map(c=>[sessionConfirmationStatement(origin,actor,request.peerAccountId,c),c.signature]),request.siblingConfirmations?.map(c=>[sessionConfirmationStatement(origin,actor,actor,c),c.signature])])
   if(request.action==="attest")return JSON.stringify([request.siblingConfirmations===undefined?"chatplus-e2ee-consent-attest-v1":"chatplus-e2ee-consent-attest-v2",origin,actor,version,request.deviceId,request.peerAccountId,request.generation,request.timestamp,request.nonce,request.offerId,request.confirmations?.map(c=>[sessionConfirmationStatement(origin,actor,request.peerAccountId,c),c.signature]),...(request.siblingConfirmations===undefined?[]:[request.siblingConfirmations.map(c=>[sessionConfirmationStatement(origin,actor,actor,c),c.signature])])])
   return JSON.stringify(["chatplus-e2ee-consent-v2",origin,actor,version,request.action,request.deviceId,request.peerAccountId,request.generation,request.timestamp,request.nonce,request.offerId||"",request.ownRoster?roster(request.ownRoster):null,request.peerRoster?roster(request.peerRoster):null])
 }
@@ -35,6 +36,6 @@ const common={generation:experimentalGenerationSchema,activationAllowed:z.litera
 export const consentStatusSchema=z.discriminatedUnion("state",[
   z.object({...common,state:z.literal("none")}).strict(),
   z.object({...common,state:z.literal("offered"),offerId,expiresAt:timestamp,proposedByMe:z.boolean()}).strict(),
-  z.object({...common,state:z.literal("agreed"),offerId,expiresAt:timestamp,proposedByMe:z.boolean(),readinessEpoch:offerId,activationPreparation:activationPreparationSchema.optional(),directPreparationId:offerId.optional()}).strict(),
+  z.object({...common,state:z.literal("agreed"),offerId,expiresAt:timestamp,proposedByMe:z.boolean(),readinessEpoch:offerId,activationPreparation:activationPreparationSchema.optional(),directPreparationId:offerId.optional(),directSessionReadiness:z.boolean().optional()}).strict(),
 ])
 export type ConsentStatus=z.infer<typeof consentStatusSchema>

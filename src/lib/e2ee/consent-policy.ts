@@ -2,6 +2,7 @@ import {createPublicKey,verify} from "node:crypto"
 import {consentStatement,type ConsentRequest} from "./consent-contract"
 import {SESSION_CHALLENGE_TTL_MS,sessionConfirmationStatement,type SessionConfirmation} from "./session-readiness"
 import {experimentalRoomFor} from "./message-policy"
+import {directRoomFor} from "./direct-message-policy"
 type Identity={deviceId:string;ed25519:string;curve25519:string;revokedAt:number|null}
 export function verifyConsent(origin:string,actor:string,version:number,request:ConsentRequest,identity:Identity,now=Date.now()){
   try{
@@ -19,7 +20,7 @@ export function verifyReadinessConfirmations(origin:string,actor:string,request:
     const siblings=ownDevices.filter(d=>d.revokedAt===null&&d.deviceId!==own.deviceId)
     const siblingConfirmations=request.siblingConfirmations||[]
     if(!active.length||active.length!==request.confirmations.length||siblings.length!==siblingConfirmations.length)return false
-    const room=experimentalRoomFor(origin,actor,request.peerAccountId,request.generation)
+    const room=request.directPreparationId?directRoomFor(origin,actor,request.peerAccountId,request.generation,request.directPreparationId):experimentalRoomFor(origin,actor,request.peerAccountId,request.generation)
     const ids=new Set<string>(),challenges=new Set<string>()
     const same=(a:SessionConfirmation["sender"],b:Identity)=>a.deviceId===b.deviceId&&a.ed25519===b.ed25519&&a.curve25519===b.curve25519
     const session=request.confirmations[0].sessionId

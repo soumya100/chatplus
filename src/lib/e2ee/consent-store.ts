@@ -6,6 +6,7 @@ import {conversationPolicyKey,legacyUploadWatermarkKey} from "./conversation-pol
 import {CONSENT_TTL_MS,consentStatusSchema,type ConsentRequest} from "./consent-contract"
 import {verifyConsent,verifyReadinessConfirmations} from "./consent-policy"
 import {experimentalRoomFor} from "./message-policy"
+import {directRoomFor} from "./direct-message-policy"
 import {matrixUserForAccount} from "./prekey-policy"
 
 const digest=(value:string)=>createHash("sha256").update(value).digest("hex")
@@ -99,6 +100,9 @@ local function resetReadiness()
   current.readinessEpoch=ARGV[17]
   current.attestations=nil
   current.siblingAttestations=nil
+  current.directAttestations=nil
+  current.directSiblingAttestations=nil
+  current.directAttestedRoom=nil
   redis.call("SET",KEYS[8],cjson.encode(current),"PX",math.max(1,tonumber(current.expiresAt)-now))
 end
 if current and current.state=="agreed" and (type(current.readinessEpoch)~="string" or #current.readinessEpoch~=32) then resetReadiness() end
@@ -150,13 +154,13 @@ local function uploadWindowClear()
 end
 -- Check evidence again at read time; the application verifies signatures
 -- before EVAL, and this transaction binds them to the current consent/roster.
-local function batchCurrent(batch,sender,receivers,receiverVersion,expectedSession)
+local function batchCurrent(batch,sender,receivers,receiverVersion,expectedSession,expectedRoom)
   if type(batch)~="table" or #batch~=#receivers then return false end
   if #batch==0 then return #receivers==0 and expectedSession~=nil end
   local seen={}
   local session=expectedSession or batch[1].sessionId
   for _,c in ipairs(batch) do
-    if c.readinessEpoch~=current.readinessEpoch or c.generation~=generation or c.roomId~=ARGV[16] or c.sessionId~=session or c.senderDeviceId~=sender.deviceId or
+    if c.readinessEpoch~=current.readinessEpoch or c.generation~=generation or c.roomId~=(expectedRoom or ARGV[16]) or c.sessionId~=session or c.senderDeviceId~=sender.deviceId or
        c.sender.deviceId~=sender.deviceId or c.sender.ed25519~=sender.ed25519 or c.sender.curve25519~=sender.curve25519 or
        c.recipientAuthVersion~=receiverVersion or c.expiresAt<=now or c.expiresAt>now+660000 or c.signedAt>=c.expiresAt or
        c.signedAt>now+60000 or c.signedAt<c.expiresAt-660000 or c.signedAt<current.acceptedAt or seen[c.recipientDeviceId] then return false end
@@ -174,16 +178,28 @@ local function siblingsOf(roster,sender)
   for _,d in ipairs(roster) do if d.deviceId~=sender.deviceId then table.insert(siblings,d) end end
   return siblings
 end
-local function allAttested()
-  if not current or current.state~="agreed" or type(current.attestations)~="table" then return false end
+local function allAttested(direct)
+  if not current or current.state~="agreed" then return false end
+  local attestations=direct and current.directAttestations or current.attestations
+  local siblingAttestations=direct and current.directSiblingAttestations or current.siblingAttestations
+  local expectedRoom=ARGV[16]
+  if direct then
+    -- Avoid Lua's and/or fallback to experimental evidence when a direct
+    -- batch is absent. Only the server-verified direct room is eligible.
+    if type(current.directAttestations)~="table" or type(current.directAttestedRoom)~="string" or #generation~=64 or not current.directPreparationId then return false end
+    attestations=current.directAttestations
+    siblingAttestations=current.directSiblingAttestations
+    expectedRoom=current.directAttestedRoom
+  end
+  if type(attestations)~="table" then return false end
   local function side(account,senders,receivers,receiverVersion,senderVersion)
-    local rows=current.attestations[account]
-    local siblingRows=(current.siblingAttestations or {})[account] or {}
+    local rows=attestations[account]
+    local siblingRows=(siblingAttestations or {})[account] or {}
     if type(rows)~="table" then return false end
     for _,d in ipairs(senders) do
       local batch=rows[d.deviceId]
-      if not batchCurrent(batch,d,receivers,receiverVersion) then return false end
-      if not batchCurrent(siblingRows[d.deviceId] or {},d,siblingsOf(senders,d),senderVersion,batch[1].sessionId) then return false end
+      if not batchCurrent(batch,d,receivers,receiverVersion,nil,expectedRoom) then return false end
+      if not batchCurrent(siblingRows[d.deviceId] or {},d,siblingsOf(senders,d),senderVersion,batch[1].sessionId,expectedRoom) then return false end
     end
     return true
   end
@@ -202,7 +218,9 @@ local function readinessSnapshot()
 end
 local function eligible(readiness)
   if redis.call("EXISTS",KEYS[9])==1 then return false end
-  return readiness.mutualConsent and readiness.signedSessionReadiness and readiness.publishedDeviceKeys and readiness.legacyHistoryEmpty and readiness.legacyOutboxEmpty and readiness.legacyUploadWindowClear
+  local sessionReady=readiness.signedSessionReadiness
+  if #generation==64 then sessionReady=allAttested(true) end
+  return readiness.mutualConsent and sessionReady and readiness.publishedDeviceKeys and readiness.legacyHistoryEmpty and readiness.legacyOutboxEmpty and readiness.legacyUploadWindowClear
 end
 local function approvalCurrent(role)
   local entry=(current.activationApprovals or {})[role]
@@ -219,7 +237,10 @@ local function view()
     result.proposedByMe=current.proposedBy==actor
     if current.state=="agreed" then
       result.readinessEpoch=current.readinessEpoch
-      if #generation==64 then result.directPreparationId=current.directPreparationId end
+      if #generation==64 then
+        result.directPreparationId=current.directPreparationId
+        result.directSessionReadiness=allAttested(true)
+      end
       local ready=eligible(readiness)
       -- A blocker observed by any signed operation invalidates approvals.
       -- Never turn a passing snapshot into a durable authorization.
@@ -269,16 +290,27 @@ if action=="attest" then
   local others=current.proposedBy==actor and current.peerRoster or current.proposerRoster
   local sender=nil
   for _,d in ipairs(own) do if d.deviceId==ARGV[4] then sender=d end end
+  local directId=ARGV[20] or ""
+  local direct=directId~=""
+  local expectedRoom=ARGV[16]
+  if direct then
+    if #generation~=64 or current.directPreparationId~=directId or not ARGV[21] or ARGV[21]=="" or
+       (current.directAttestedRoom and current.directAttestedRoom~=ARGV[21]) then return {-2,"{}"} end
+    expectedRoom=ARGV[21]
+  end
   local batch=cjson.decode(ARGV[15])
-  if not sender or not batchCurrent(batch,sender,others,peerVersion) then return {-3,"{}"} end
+  if not sender or not batchCurrent(batch,sender,others,peerVersion,nil,expectedRoom) then return {-3,"{}"} end
   local siblingBatch=cjson.decode(ARGV[18] or "[]")
-  if not batchCurrent(siblingBatch,sender,siblingsOf(own,sender),version,batch[1].sessionId) then return {-3,"{}"} end
-  current.attestations=current.attestations or {}
-  current.attestations[actor]=current.attestations[actor] or {}
-  current.attestations[actor][sender.deviceId]=batch
-  current.siblingAttestations=current.siblingAttestations or {}
-  current.siblingAttestations[actor]=current.siblingAttestations[actor] or {}
-  current.siblingAttestations[actor][sender.deviceId]=siblingBatch
+  if not batchCurrent(siblingBatch,sender,siblingsOf(own,sender),version,batch[1].sessionId,expectedRoom) then return {-3,"{}"} end
+  local field=direct and "directAttestations" or "attestations"
+  local siblingField=direct and "directSiblingAttestations" or "siblingAttestations"
+  current[field]=current[field] or {}
+  current[field][actor]=current[field][actor] or {}
+  current[field][actor][sender.deviceId]=batch
+  current[siblingField]=current[siblingField] or {}
+  current[siblingField][actor]=current[siblingField][actor] or {}
+  current[siblingField][actor][sender.deviceId]=siblingBatch
+  if direct then current.directAttestedRoom=expectedRoom end
   -- Every new submission changes the exact evidence snapshot.
   resetPreparation()
   redis.call("SET",KEYS[8],cjson.encode(current),"PX",math.max(1,tonumber(current.expiresAt)-now))
@@ -327,7 +359,7 @@ export async function processConsent(origin:string,actor:string,version:number,r
     ...bundles.map(d=>"e2ee:initial-keys:"+digest(JSON.stringify([d.accountId,d.deviceId]))),legacyUploadWatermarkKey(canonical)]
   const [status,raw]=await db.eval(consentAtomic,keys,[actor,peer,String(version),own.deviceId,own.ed25519,own.curve25519,request.action,String(request.timestamp),
     "offerId" in request?request.offerId:"","ownRoster" in request?JSON.stringify(request.ownRoster):"[]",
-    "peerRoster" in request?JSON.stringify(request.peerRoster):"[]",String(CONSENT_TTL_MS),JSON.stringify(bundles),request.generation,request.action==="attest"?JSON.stringify(request.confirmations):"[]",experimentalRoomFor(origin,actor,peer,request.generation),randomBytes(16).toString("hex"),request.action==="attest"?JSON.stringify(request.siblingConfirmations||[]):"[]",request.action==="approve-preparation"?request.activationRevision:""]) as [number|string,unknown]
+    "peerRoster" in request?JSON.stringify(request.peerRoster):"[]",String(CONSENT_TTL_MS),JSON.stringify(bundles),request.generation,request.action==="attest"?JSON.stringify(request.confirmations):"[]",experimentalRoomFor(origin,actor,peer,request.generation),randomBytes(16).toString("hex"),request.action==="attest"?JSON.stringify(request.siblingConfirmations||[]):"[]",request.action==="approve-preparation"?request.activationRevision:"",request.action==="attest"?request.directPreparationId||"":"",request.action==="attest"&&request.directPreparationId?directRoomFor(origin,actor,peer,request.generation,request.directPreparationId):""]) as [number|string,unknown]
   if(Number(status)!==1)return {status:Number(status),body:{}}
   return {status:1,body:consentStatusSchema.parse(typeof raw==="string"?JSON.parse(raw):raw)}
 }

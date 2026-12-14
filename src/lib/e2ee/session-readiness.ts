@@ -10,7 +10,7 @@ const secret=z.string().regex(/^[a-f0-9]{64}$/)
 export const readinessEpochSchema=z.union([z.literal(""),id])
 const metadata=z.object({
   readinessEpoch:readinessEpochSchema,
-  challengeId:id,roomId:experimentalRoomSchema,sessionId:megolmCiphertextSchema.shape.session_id,
+  challengeId:id,roomId:z.union([experimentalRoomSchema,z.string().regex(/^!chatplus-direct-[a-f0-9]{64}:chatplus\.invalid$/)]),sessionId:megolmCiphertextSchema.shape.session_id,
   senderDeviceId:device,recipientDeviceId:device,
   expiresAt:z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
 }).strict()
@@ -35,7 +35,7 @@ export const sessionConfirmationSchema=confirmationFields.extend({
 export type SessionConfirmation=z.infer<typeof sessionConfirmationSchema>
 export const signedSessionReceiptSchema=sessionSecretSchema.extend({confirmation:sessionConfirmationSchema}).strict()
 export function sessionConfirmationStatement(origin:string,senderAccount:string,recipientAccount:string,value:Omit<SessionConfirmation,"signature">){
-  return JSON.stringify(["chatplus-e2ee-session-confirmation-v2",origin,senderAccount,recipientAccount,value.generation,value.readinessEpoch,value.challengeId,value.roomId,value.sessionId,value.senderDeviceId,value.recipientDeviceId,value.expiresAt,
+  return JSON.stringify([value.roomId.startsWith("!chatplus-direct-")?"chatplus-e2ee-direct-session-confirmation-v1":"chatplus-e2ee-session-confirmation-v2",origin,senderAccount,recipientAccount,value.generation,value.readinessEpoch,value.challengeId,value.roomId,value.sessionId,value.senderDeviceId,value.recipientDeviceId,value.expiresAt,
     [value.sender.deviceId,value.sender.ed25519,value.sender.curve25519],[value.recipient.deviceId,value.recipient.ed25519,value.recipient.curve25519],value.commitment,value.recipientAuthVersion,value.signedAt])
 }
 export const sessionEvidenceSchema=metadata.extend({
@@ -46,7 +46,7 @@ export const sessionEvidenceSchema=metadata.extend({
 }).strict()
 export type SessionEvidence=z.infer<typeof sessionEvidenceSchema>
 export function sessionCommitmentInput(origin:string,senderAccount:string,recipientAccount:string,value:SessionSecret){
-  return JSON.stringify(["chatplus-e2ee-session-challenge-v2",origin,senderAccount,recipientAccount,value.readinessEpoch,value.challengeId,value.roomId,value.sessionId,value.senderDeviceId,value.recipientDeviceId,value.expiresAt,value.secret])
+  return JSON.stringify([value.roomId.startsWith("!chatplus-direct-")?"chatplus-e2ee-direct-session-challenge-v1":"chatplus-e2ee-session-challenge-v2",origin,senderAccount,recipientAccount,value.readinessEpoch,value.challengeId,value.roomId,value.sessionId,value.senderDeviceId,value.recipientDeviceId,value.expiresAt,value.secret])
 }
 export function sameSession(a:SessionMetadata,b:SessionMetadata){
   return a.readinessEpoch===b.readinessEpoch&&a.challengeId===b.challengeId&&a.roomId===b.roomId&&a.sessionId===b.sessionId&&a.senderDeviceId===b.senderDeviceId&&a.recipientDeviceId===b.recipientDeviceId&&a.expiresAt===b.expiresAt

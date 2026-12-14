@@ -13,7 +13,9 @@ const m=load("src/lib/e2ee/message-contract.ts");
 const sr=load("src/lib/e2ee/session-readiness.ts",{"./message-contract":m});
 const mp=load("src/lib/e2ee/message-policy.ts",{"./message-contract":m});
 const c=load("src/lib/e2ee/consent-contract.ts",{"./message-contract":m,"./session-readiness":sr});
-const p=load("src/lib/e2ee/consent-policy.ts",{"./consent-contract":c,"./session-readiness":sr,"./message-policy":mp});
+const dc=load("src/lib/e2ee/direct-message-contract.ts",{"./message-contract":m});
+const dp=load("src/lib/e2ee/direct-message-policy.ts",{"./message-contract":m,"./direct-message-contract":dc});
+const p=load("src/lib/e2ee/consent-policy.ts",{"./consent-contract":c,"./session-readiness":sr,"./message-policy":mp,"./direct-message-policy":dp});
 test("consent proof binds account, exact offer, action, roster and session",()=>{
   const {publicKey,privateKey}=generateKeyPairSync("ed25519");
   const key=n=>Buffer.alloc(32,n).toString("base64").replace(/=+$/,"");
@@ -105,4 +107,22 @@ test("activation preparation approval is signed over exact offer and evidence re
   assert.equal(c.consentRequestSchema.safeParse(missing).success,false);
   assert.equal(c.consentRequestSchema.safeParse({...signed,activate:true}).success,false);
   assert.equal(c.consentRequestSchema.safeParse({...signed,action:"activate"}).success,false);
+});
+
+
+test("direct readiness binds the candidate and rejects experimental confirmations",()=>{
+  const keys=()=>generateKeyPairSync("ed25519"),a=keys(),b=keys();
+  const pub=k=>Buffer.from(k.publicKey.export({format:"jwk"}).x,"base64url").toString("base64").replace(/=+$/,"");
+  const key=n=>Buffer.alloc(32,n).toString("base64").replace(/=+$/,"");
+  const sender={deviceId:"alice-device",ed25519:pub(a),curve25519:key(1)},recipient={deviceId:"bob-device",ed25519:pub(b),curve25519:key(2)};
+  const own={...sender,revokedAt:null},peer={...recipient,revokedAt:null},origin="https://fixture.example",now=Date.now(),generation="a".repeat(64),directPreparationId="b".repeat(32);
+  const make=roomId=>{const proof={readinessEpoch:"e".repeat(32),challengeId:"c".repeat(32),roomId,sessionId:key(3),senderDeviceId:sender.deviceId,recipientDeviceId:recipient.deviceId,expiresAt:now+300000,generation,sender,recipient,commitment:"d".repeat(64),recipientAuthVersion:3,signedAt:now};return {...proof,signature:sign(null,Buffer.from(sr.sessionConfirmationStatement(origin,"alice","bob",proof)),b.privateKey).toString("base64").replace(/=+$/,"")};};
+  const req={action:"attest",deviceId:sender.deviceId,peerAccountId:"bob",generation,timestamp:now,nonce:"d".repeat(64),offerId:"e".repeat(32),directPreparationId,confirmations:[make(dp.directRoomFor(origin,"alice","bob",generation,directPreparationId))],siblingConfirmations:[]};
+  const signed=c.consentRequestSchema.parse({...req,signature:sign(null,Buffer.from(c.consentStatement(origin,"alice",2,req)),a.privateKey).toString("base64").replace(/=+$/,"")});
+  assert.equal(p.verifyConsent(origin,"alice",2,signed,own,now),true);
+  assert.equal(p.verifyReadinessConfirmations(origin,"alice",signed,own,[peer],now),true);
+  assert.equal(p.verifyReadinessConfirmations(origin,"alice",{...signed,confirmations:[make(mp.experimentalRoomFor(origin,"alice","bob",generation))]},own,[peer],now),false);
+  assert.equal(p.verifyReadinessConfirmations(origin,"alice",{...signed,directPreparationId:"f".repeat(32)},own,[peer],now),false);
+  assert.equal(p.verifyReadinessConfirmations(origin,"alice",{...signed,directPreparationId:undefined},own,[peer],now),false);
+  assert.equal(p.verifyConsent(origin,"alice",2,{...signed,directPreparationId:undefined},own,now),false);
 });
