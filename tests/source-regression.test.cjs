@@ -1343,6 +1343,26 @@ test("direct message actions stay inside authenticated ciphertext and page-local
   assert.match(browser,/makeDirectPlaintext\(accountId,direct.activationId,eventId,text\?\?"",options\?\.directAction\)/);
   assert.match(browser,/parseDirectPlaintext\(payload.content,event.senderAccountId,direct.activationId,event.eventId\)/);
   assert.match(relations,/ref.senderAccountId!==actor/);
-  assert.match(ui,/projectDirectPage\(messages\)/);
+  assert.match(ui,/projectDirectSyncedPage\(messages,sync\?\.rows\?\?\[\],projectionTime\)/);
   assert.match(ui,/removal is not permanent erasure/);
+});
+
+
+test("direct history synchronization is bounded, trust scoped and memory only",()=>{
+  const browser=read("src/lib/e2ee/browser-enrollment.ts");
+  const ui=read("src/components/Chat/ExperimentalConversation.tsx");
+  const relations=read("src/lib/e2ee/direct-message-actions.ts");
+  assert.match(browser,/readCiphertextHistory\(accountId,target,signal,activationId,after,4\)/);
+  assert.match(ui,/window.trustStamp!==next.trustStamp/);
+  assert.match(ui,/advanceDirectSync\(previous,start,window,Date.now\(\)\)/);
+  assert.match(relations,/byId.size>2048/);
+  assert.match(relations,/same\?previous!.cursor:0/);
+});
+
+
+test("forwarding another conversation never dispatches legacy actions or source-room ciphertext",()=>{
+  const ui=read("src/components/Chat/ExperimentalConversation.tsx");
+  assert.match(ui,/requireDirectForwardDestination\(targetStatus,accountId,destination\)/);
+  assert.match(ui,/sendExperimentalMessage\(accountId,destination,draft,\{directActivationId:activationId,eventId,signal,directAction:\{kind:"forward"\}\}\)/);
+  assert.match(ui,/Open destination to reconcile forwarding/);
 });

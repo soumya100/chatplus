@@ -44,9 +44,8 @@ export function makeDirectPlaintext(actor:string,activationId:string,eventId:str
 export type DirectActionView={id:string;sequence:number;body:string|null;status:"decrypted"|"unavailable";reference?:DirectReference;action?:DirectAction}
 const refKey=(r:DirectReference)=>JSON.stringify([r.activationId,r.senderAccountId,r.senderDeviceId,r.eventId,r.fingerprint])
 export function sameDirectReference(a:DirectReference,b:DirectReference){return refKey(a)===refKey(b)}
-// A bounded page projection, not global redaction. Unloaded targets remain
-// unresolved and actions stay visible as append-only records. Do not pretend
-// old pages, recipients' backups or previously delivered plaintext are erased.
+// Project only authenticated rows that have been fetched and decrypted.
+// Unloaded targets remain unresolved. This is not permanent erasure.
 export function projectDirectPage<T extends DirectActionView>(items:readonly T[]):(T&{edited?:boolean;removed?:boolean;actionLabel?:string;replyPreview?:string})[]{
   const rows=items.map(item=>({...item})) as (T&{edited?:boolean;removed?:boolean;actionLabel?:string;replyPreview?:string})[]
   const originals=new Map<string,typeof rows[number]>()
@@ -57,7 +56,7 @@ export function projectDirectPage<T extends DirectActionView>(items:readonly T[]
       if(action?.kind==="forward")row.actionLabel="Forwarded copy"
       if(action?.kind==="reply"){
         const target=originals.get(refKey(action.target))
-        row.actionLabel=target&&!target.removed?"Reply to a verified message on this page":"Reply to an unavailable or earlier-page message"
+        row.actionLabel=target&&!target.removed?"Reply to a verified message in synchronized history":"Reply to an unavailable or unsynchronized message"
       }
       originals.set(refKey(row.reference),row)
       continue
@@ -73,11 +72,11 @@ export function projectDirectPage<T extends DirectActionView>(items:readonly T[]
     if(action.kind==="edit"){
       target.body=row.body
       target.edited=true
-      row.actionLabel="Edit applied to verified message on this page"
+      row.actionLabel="Edit applied to verified message in synchronized history"
     }else{
       target.body=null
       target.removed=true
-      row.actionLabel="Removal applied to verified message on this page"
+      row.actionLabel="Removal applied to verified message in synchronized history"
     }
     row.body=null
   }
@@ -87,7 +86,39 @@ export function projectDirectPage<T extends DirectActionView>(items:readonly T[]
     if(row.status!=="decrypted"||row.action?.kind!=="reply")continue
     const target=originals.get(refKey(row.action.target))
     if(target&&target.sequence<row.sequence&&!target.removed&&target.body!==null)row.replyPreview=target.body.slice(0,120)
-    else row.actionLabel="Reply to an unavailable, removed or earlier-page message"
+    else row.actionLabel="Reply to an unavailable, removed or unsynchronized message"
   }
   return rows
+}
+
+// Bounded, memory-only accumulation. The cursor advances across invisible
+// rows as well as visible rows. Never mix observations from different device
+// trust snapshots, and never silently accept a conflicting event identity.
+export type DirectSyncRow=DirectActionView&{expiresAt:number}
+export type DirectSyncWindow<T extends DirectSyncRow>={rows:T[];after:number;hasMore:boolean;trustStamp:string}
+export type DirectSyncState<T extends DirectSyncRow>={rows:T[];cursor:number;hasMore:boolean;trustStamp:string}
+export function mergeDirectSyncRows<T extends DirectSyncRow>(previous:readonly T[],incoming:readonly T[],now:number):T[]{
+  const byId=new Map<string,T>(),bySequence=new Map<number,string>()
+  for(const row of [...previous,...incoming]){
+    if(row.expiresAt<=now)continue
+    if(!Number.isSafeInteger(row.sequence)||row.sequence<1||!Number.isSafeInteger(row.expiresAt))throw Error("Invalid synchronized history row.")
+    const old=byId.get(row.id),sequenceOwner=bySequence.get(row.sequence)
+    if((sequenceOwner&&sequenceOwner!==row.id)||(old&&(old.sequence!==row.sequence||old.expiresAt!==row.expiresAt||(old.reference&&row.reference&&!sameDirectReference(old.reference,row.reference)))))throw Error("Conflicting encrypted history identity.")
+    byId.set(row.id,row)
+    bySequence.set(row.sequence,row.id)
+  }
+  if(byId.size>2048)throw Error("Synchronized history quota exceeded.")
+  return [...byId.values()].sort((a,b)=>a.sequence-b.sequence)
+}
+export function advanceDirectSync<T extends DirectSyncRow>(previous:DirectSyncState<T>|undefined,startAfter:number,window:DirectSyncWindow<T>,now:number):DirectSyncState<T>{
+  const same=previous?.trustStamp===window.trustStamp
+  if(!window.trustStamp||startAfter!==(same?previous!.cursor:0)||!Number.isSafeInteger(window.after)||window.after<startAfter||(window.hasMore&&window.after===startAfter)||window.rows.some(row=>row.sequence<=startAfter||row.sequence>window.after))throw Error("Invalid synchronized history cursor or trust snapshot.")
+  return {rows:mergeDirectSyncRows(same?previous!.rows:[],window.rows,now),cursor:window.after,hasMore:window.hasMore,trustStamp:window.trustStamp}
+}
+// Keep the visible page's identity/order but apply verified actions from
+// other fetched pages. A refreshed row always supersedes its cached view.
+export function projectDirectSyncedPage<T extends DirectSyncRow>(visible:readonly T[],synced:readonly T[],now:number){
+  const all=projectDirectPage(mergeDirectSyncRows(synced,visible,now))
+  const ids=new Set(visible.filter(row=>row.expiresAt>now).map(row=>row.id))
+  return all.filter(row=>ids.has(row.id))
 }

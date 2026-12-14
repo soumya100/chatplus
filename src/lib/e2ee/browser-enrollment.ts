@@ -984,7 +984,7 @@ export async function reconcileDirectPending(accountId:string,target:string,acti
   },true,signal)
   return result??{state:"none"} as const
 }
-export type TestMessageView={id:string;sequence:number;createdAt:number;outgoing:boolean;body:string|null;status:"decrypted"|"unavailable";reference?:DirectReference;action?:DirectAction}
+export type TestMessageView={id:string;sequence:number;createdAt:number;expiresAt:number;outgoing:boolean;body:string|null;status:"decrypted"|"unavailable";reference?:DirectReference;action?:DirectAction}
 
 async function experimentalMessageRequest(machine:Machine,scope:string,actor:string,version:number,identity:EnrollmentPublicIdentity,target:string,roomId:string,action:"send"|"history",fields:Partial<PendingTestMessage>&{after?:number},signal?:AbortSignal){
   signal?.throwIfAborted()
@@ -1150,7 +1150,15 @@ export async function readDirectMessagePage(accountId:string,target:string,activ
   if(!activationId||!Number.isSafeInteger(after)||after<0)throw Error("Invalid direct history cursor.")
   return readCiphertextHistory(accountId,target,signal,activationId,after)
 }
-async function readCiphertextHistory(accountId:string,target:string,signal?:AbortSignal,directActivationId?:string,startAfter=0):Promise<{messages:TestMessageView[];nextAfter:number;hasMore:boolean}>{
+// At most four signed pages per foreground synchronization window. Reuse
+// one native lock/directory query rather than one SDK initialization per page.
+export async function readDirectMessageWindow(accountId:string,target:string,activationId:string,after:number,signal?:AbortSignal){
+  if(!activationId||!Number.isSafeInteger(after)||after<0)throw Error("Invalid direct history cursor.")
+  const result=await readCiphertextHistory(accountId,target,signal,activationId,after,4)
+  if(!result.trustStamp)throw Error("Missing synchronized device trust scope.")
+  return {rows:result.messages,after:result.nextAfter,hasMore:result.hasMore,trustStamp:result.trustStamp}
+}
+async function readCiphertextHistory(accountId:string,target:string,signal?:AbortSignal,directActivationId?:string,startAfter=0,directPages=1):Promise<{messages:TestMessageView[];nextAfter:number;hasMore:boolean;trustStamp?:string}>{
 
   const result=await withRegisteredBrowser(accountId,async(scope,identity,_devices,machine,version)=>{
     const sdk=await import("@matrix-org/matrix-sdk-crypto-wasm")
@@ -1168,17 +1176,23 @@ async function readCiphertextHistory(accountId:string,target:string,signal?:Abor
       if(!query.id)throw new Error("Missing native sibling directory query.")
       await machine.markRequestAsSent(query.id,query.type,JSON.stringify(ownDirectory))
     }
+    // Current public device identities AND comparison states are included
+    // in the stamp. A changed pin, roster, account session or activation
+    // invalidates previously decrypted in-memory synchronization rows.
+    const trustStamp=direct?await sha256Text(JSON.stringify([direct.activationId,direct.generation,identity.deviceId,identity.ed25519,identity.curve25519,version,
+      directory.devices.map(d=>[d.deviceId,d.ed25519,d.curve25519,d.comparison]).sort((a,b)=>String(a[0]).localeCompare(String(b[0]))),
+      active.map(d=>[d.deviceId,d.ed25519,d.curve25519,d.deviceId===identity.deviceId?"self":comparisonStatus(d,pins.find(p=>p.deviceId===d.deviceId))]).sort((a,b)=>String(a[0]).localeCompare(String(b[0]))) ])):undefined
     const views:TestMessageView[]=[]
     const seen=new Set<string>()
     let after=startAfter
-    for(let i=0;i<(direct?1:4);i++){
+    for(let i=0;i<(direct?directPages:4);i++){
       const raw=direct?await directCiphertextRequest(machine,scope,accountId,version,identity,direct,"history",{after},signal):await experimentalMessageRequest(machine,scope,accountId,version,identity,target,roomId,"history",{after},signal)
       const page=direct?validateDirectHistory(raw,direct,accountId,target,identity,after):validateExperimentalHistory(raw,roomId,accountId,target,identity,after)
       for(const event of page.events){
         signal?.throwIfAborted()
         const outgoing=event.senderAccountId===accountId
         const sender=outgoing?(event.senderDeviceId===identity.deviceId?identity:comparedSiblings.find(d=>d.deviceId===event.senderDeviceId)):directory.devices.find(d=>d.deviceId===event.senderDeviceId&&d.comparison==="matched")
-        const view:TestMessageView={id:JSON.stringify([...(direct?[direct.activationId]:[]),event.senderAccountId,event.senderDeviceId,event.eventId]),sequence:event.sequence,createdAt:event.createdAt,outgoing,body:null,status:"unavailable"}
+        const view:TestMessageView={id:JSON.stringify([...(direct?[direct.activationId]:[]),event.senderAccountId,event.senderDeviceId,event.eventId]),sequence:event.sequence,createdAt:event.createdAt,expiresAt:event.expiresAt,outgoing,body:null,status:"unavailable"}
         if(seen.has(view.id)) throw new Error("Duplicate encrypted history identity.")
         seen.add(view.id)
         try{
@@ -1209,11 +1223,11 @@ async function readCiphertextHistory(accountId:string,target:string,signal?:Abor
         views.push(view)
       }
       after=page.nextAfter
-      if(direct){
+      if(direct&&(i===directPages-1||!page.hasMore)){
         await activeDirectRoomContext(accountId,target,direct.activationId,direct.generation,signal)
-        return {messages:views,nextAfter:after,hasMore:page.hasMore}
+        return {messages:views,nextAfter:after,hasMore:page.hasMore,trustStamp}
       }
-      if(!page.hasMore){
+      if(!direct&&!page.hasMore){
         if(await experimentalRoomId(accountId,target,signal)!==roomId)throw new Error("Experimental room changed. Refresh to retry.")
         return {messages:views,nextAfter:after,hasMore:false}
       }

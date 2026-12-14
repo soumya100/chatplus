@@ -132,3 +132,38 @@ test("reply preview uses only the verified current page and never exposes remove
   assert.equal(rel.projectDirectPage(rows.slice(1))[0].replyPreview,undefined);
   assert.equal(rel.projectDirectPage([...rows,{id:"three",reference:removal,sequence:3,body:"",status:"decrypted",action:{kind:"remove",target:original}}])[1].replyPreview,undefined);
 });
+
+
+test("cross-page synchronization projects verified edits and removals without persisting plaintext",()=>{
+  const rel=load("src/lib/e2ee/direct-message-actions.ts",{"./message-contract":m});
+  const activationId="a".repeat(32),fingerprint="b".repeat(64),now=1000;
+  const reference=(eventId)=>({activationId,senderAccountId:"alice",senderDeviceId:"alice-device",eventId,fingerprint});
+  const original={id:"one",reference:reference("1".repeat(32)),sequence:1,body:"before",status:"decrypted",expiresAt:2000};
+  const edit={id:"two",reference:reference("2".repeat(32)),sequence:21,body:"after",status:"decrypted",expiresAt:3000,action:{kind:"edit",target:original.reference}};
+  const remove={id:"three",reference:reference("3".repeat(32)),sequence:41,body:"",status:"decrypted",expiresAt:4000,action:{kind:"remove",target:original.reference}};
+  let sync=rel.advanceDirectSync(undefined,0,{rows:[original],after:20,hasMore:true,trustStamp:"trust-a"},now);
+  sync=rel.advanceDirectSync(sync,20,{rows:[edit],after:40,hasMore:true,trustStamp:"trust-a"},now);
+  assert.equal(rel.projectDirectSyncedPage([original],sync.rows,now)[0].body,"after");
+  sync=rel.advanceDirectSync(sync,40,{rows:[remove],after:41,hasMore:false,trustStamp:"trust-a"},now);
+  assert.equal(rel.projectDirectSyncedPage([original],sync.rows,now)[0].removed,true);
+  assert.equal(rel.projectDirectSyncedPage([original],sync.rows,2500).length,0);
+  assert.throws(()=>rel.advanceDirectSync(sync,41,{rows:[],after:41,hasMore:true,trustStamp:"trust-a"},now));
+  assert.throws(()=>rel.advanceDirectSync(sync,41,{rows:[],after:41,hasMore:false,trustStamp:"trust-b"},now));
+  const reset=rel.advanceDirectSync(sync,0,{rows:[original],after:1,hasMore:false,trustStamp:"trust-b"},now);
+  assert.equal(reset.rows.length,1);
+  assert.throws(()=>rel.mergeDirectSyncRows([original],[{...original,id:"collision"}],now));
+  assert.throws(()=>rel.mergeDirectSyncRows([original],[{...original,reference:{...original.reference,fingerprint:"f".repeat(64)}}],now));
+  assert.equal(rel.mergeDirectSyncRows([original],[{...original,status:"unavailable",body:null,reference:undefined}],now)[0].body,null);
+  assert.equal(rel.advanceDirectSync(undefined,0,{rows:[],after:80,hasMore:true,trustStamp:"trust-a"},now).cursor,80);
+});
+
+
+test("cross-conversation forwarding requires the exact currently reserved destination",()=>{
+  const st=load("src/lib/e2ee/chat-status-contract.ts");
+  const activationId="a".repeat(32),valid={chatId:"alice--carol",mode:"reserved",encryptionActive:false,experimentAvailable:false,directPilot:{activationId}};
+  assert.equal(st.requireDirectForwardDestination(valid,"alice","carol"),activationId);
+  assert.throws(()=>st.requireDirectForwardDestination({...valid,mode:"legacy",directPilot:undefined},"alice","carol"));
+  assert.throws(()=>st.requireDirectForwardDestination({...valid,directPilot:undefined},"alice","carol"));
+  assert.throws(()=>st.requireDirectForwardDestination(valid,"alice","bob"));
+  assert.throws(()=>st.requireDirectForwardDestination(valid,"alice","alice"));
+});

@@ -19,3 +19,10 @@ export async function fetchChatEncryptionStatus(chatId:string,signal?:AbortSigna
 export function requireLegacyMode(status:ChatEncryptionStatus){
   if(status.mode!=="legacy")throw new Error("Plaintext messaging is disabled for this conversation.")
 }
+
+// No forwarding path may use the legacy transport or a cached activation.
+export function requireDirectForwardDestination(status:ChatEncryptionStatus,accountId:string,peerId:string){
+  const valid=(id:string)=>/^[A-Za-z0-9_-]{1,128}$/.test(id)&&!id.includes("--")
+  if(!valid(accountId)||!valid(peerId)||accountId===peerId||status.chatId!==[accountId,peerId].sort().join("--")||status.mode!=="reserved"||!status.directPilot)throw Error("Destination is not an available direct encrypted pilot.")
+  return status.directPilot.activationId
+}

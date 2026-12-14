@@ -6,8 +6,9 @@ import {pusherClient} from "@/lib/pusher"
 import {e2eeWakeupChannel,e2eeWakeupSchema,E2EE_WAKEUP_EVENT} from "@/lib/e2ee/wakeup-contract"
 import {sasSessionIdentity} from "@/lib/e2ee/sas-contract"
 import Link from "next/link"
-import {inspectExperimentalComposer,readExperimentalMessages,readDirectMessagePage,sendExperimentalMessage,maintainDirectSession,queueOfflineDirectMessage,reconcileDirectPending,clearOfflineDirectGrant,type TestMessageView} from "@/lib/e2ee/browser-enrollment"
-import {projectDirectPage,type DirectAction} from "@/lib/e2ee/direct-message-actions"
+import {inspectExperimentalComposer,readExperimentalMessages,readDirectMessagePage,readDirectMessageWindow,sendExperimentalMessage,maintainDirectSession,queueOfflineDirectMessage,reconcileDirectPending,clearOfflineDirectGrant,type TestMessageView} from "@/lib/e2ee/browser-enrollment"
+import {fetchChatEncryptionStatus,requireDirectForwardDestination} from "@/lib/e2ee/chat-status-contract"
+import {advanceDirectSync,projectDirectSyncedPage,type DirectSyncState,type DirectAction} from "@/lib/e2ee/direct-message-actions"
 import {matchesPendingDraft,type ExperimentalComposerState} from "@/lib/e2ee/experimental-composer-state"
 
 type Props={accountId:string;peerId:string;peerName:string;directActivationId?:string}
@@ -20,8 +21,40 @@ export default function ExperimentalConversation(props:Props){
 }
 function ActiveExperimentalConversation({accountId,peerId,peerName,directActivationId,sessionIdentity}:Props&{sessionIdentity:string}){
   const [messages,setMessages]=useState<TestMessageView[]>([])
+  const syncRef=useRef<DirectSyncState<TestMessageView>|undefined>(undefined)
+  const [sync,setSync]=useState<DirectSyncState<TestMessageView>|undefined>()
+  const [syncNotice,setSyncNotice]=useState("")
+  const lastSync=useRef(0)
+  const [projectionTime,setProjectionTime]=useState(0)
   const [draft,setDraft]=useState("")
   const [messageAction,setMessageAction]=useState<DirectAction|undefined>()
+  const [forwardTarget,setForwardTarget]=useState(peerId)
+  const [forwardFriends,setForwardFriends]=useState<{id:string;name:string}[]>([])
+  const [forwardListNotice,setForwardListNotice]=useState("")
+  const [forwardResult,setForwardResult]=useState<{peerId:string;uncertain:boolean}|null>(null)
+  useEffect(()=>{
+    if(messageAction?.kind!=="forward")return
+    const controller=new AbortController()
+    setForwardFriends([]);setForwardListNotice("Loading destinations…")
+    void (async()=>{
+      try{
+        const response=await fetch("/api/friends/list",{cache:"no-store",credentials:"same-origin",signal:AbortSignal.any([controller.signal,AbortSignal.timeout(10000)])})
+        if(!response.ok)throw Error("Destination list unavailable.")
+        const raw:unknown=await response.json()
+        if(!Array.isArray(raw))throw Error("Invalid destination list.")
+        const seen=new Set<string>()
+        const entries:{id:string;name:string}[]=[]
+        for(const row of raw){
+          if(!row||typeof row.id!=="string"||!/^[A-Za-z0-9_-]{1,128}$/.test(row.id)||row.id.includes("--")||row.id===accountId||row.id===peerId||seen.has(row.id))continue
+          seen.add(row.id)
+          entries.push({id:row.id,name:typeof row.name==="string"&&row.name.trim()?row.name.slice(0,100):row.id})
+          if(entries.length>=200)break
+        }
+        if(!controller.signal.aborted){setForwardFriends(entries);setForwardListNotice("Only destinations with an available encrypted pilot can receive a copy.")}
+      }catch{if(!controller.signal.aborted)setForwardListNotice("Other destinations unavailable.")}
+    })()
+    return ()=>controller.abort()
+  },[accountId,peerId,messageAction?.kind])
   const [offline,setOffline]=useState(false)
   const lastDeliveryCheck=useRef(0)
   const cursor=useRef(0)
@@ -39,10 +72,10 @@ function ActiveExperimentalConversation({accountId,peerId,peerName,directActivat
   const lastMaintenance=useRef(0)
   const maintenanceRound=useRef(0)
   const [maintenanceNotice,setMaintenanceNotice]=useState("")
-  const refresh=useCallback(async(manual=false,requestedCursor?:number,requestedStack?:number[])=>{
+  const refresh=useCallback(async(manual=false,requestedCursor?:number,requestedStack?:number[],restartSync=false)=>{
     const owner=lifecycle.current
     if(!owner||owner.signal.aborted||inFlight.current||(!manual&&document.visibilityState!=="visible"))return
-    if(directActivationId&&!navigator.onLine){setOffline(true);return}
+    if(directActivationId&&!navigator.onLine){setOffline(true);setProjectionTime(Date.now());return}
     setOffline(false)
     if(!manual&&Date.now()-lastRead.current<5000)return
     lastRead.current=Date.now()
@@ -82,11 +115,42 @@ function ActiveExperimentalConversation({accountId,peerId,peerName,directActivat
       if(directActivationId){
         const requested=requestedCursor??cursor.current
         const next=await readDirectMessagePage(accountId,peerId,directActivationId,requested,signal)
+        if(!next.trustStamp)throw Error("Missing direct history trust scope.")
         if(lifecycle.current===owner&&!owner.signal.aborted){
+          // Drop the entire cache when trust changes. Only the fresh page
+          // may render until the new trust snapshot is scanned.
+          if(restartSync||syncRef.current?.trustStamp!==next.trustStamp){
+            syncRef.current=undefined;setSync(undefined);lastSync.current=0
+          }
+          setProjectionTime(Date.now())
           cursor.current=requested
           if(requestedStack)previousCursors.current=requestedStack
           setMessages(next.messages)
           setPage({number:previousCursors.current.length+1,nextAfter:next.nextAfter,hasMore:next.hasMore})
+        }
+        // Scan forward from a contiguous cursor independently of the visible
+        // page. At most one four-page window per 30 seconds unless requested.
+        if(manual||Date.now()-lastSync.current>=30000){
+          lastSync.current=Date.now()
+          const previous=syncRef.current
+          const start=previous?.cursor??0
+          try{
+            const window=await readDirectMessageWindow(accountId,peerId,directActivationId,start,AbortSignal.any([owner.signal,AbortSignal.timeout(20000)]))
+            if(window.trustStamp!==next.trustStamp)throw Error("Device trust changed while synchronizing.")
+            const updated=advanceDirectSync(previous,start,window,Date.now())
+            if(lifecycle.current===owner&&!owner.signal.aborted){
+              syncRef.current=updated;setSync(updated);setSyncNotice("");setProjectionTime(Date.now())
+            }
+          }catch{
+            // No stale plaintext cache after an uncertain authorization or
+            // conflicting scan. Keep only the fresh visible-page result.
+            if(lifecycle.current===owner&&!owner.signal.aborted){
+              syncRef.current=undefined;setSync(undefined)
+              setSyncNotice("History synchronization paused. Refresh to scan again.")
+              setMessages([])
+              throw Error("Encrypted history synchronization failed.")
+            }
+          }
         }
       }else{
         const next=await readExperimentalMessages(accountId,peerId,signal)
@@ -106,6 +170,7 @@ function ActiveExperimentalConversation({accountId,peerId,peerName,directActivat
     }catch{
       if(lifecycle.current===owner&&!owner.signal.aborted){
         setMessages([])
+        syncRef.current=undefined;setSync(undefined);lastSync.current=0
         setPage(p=>({...p,hasMore:false}))
         setComposer({kind:"blocked",reason:"Unable to verify encrypted composer readiness. Refresh or check Security settings."})
         setError("Encrypted test history or readiness unavailable. Retry after checking your device and session.")
@@ -145,16 +210,49 @@ function ActiveExperimentalConversation({accountId,peerId,peerName,directActivat
       window.removeEventListener("online",connection)
       window.removeEventListener("offline",connection)
       if(directActivationId)clearOfflineDirectGrant(accountId,peerId,directActivationId)
+      syncRef.current=undefined
       window.removeEventListener("focus",schedule)
       document.removeEventListener("visibilitychange",schedule)
       try{channel?.unbind(E2EE_WAKEUP_EVENT,wake);channel?.unbind("pusher:subscription_succeeded",schedule);if(channel&&name)pusherClient.unsubscribe(name)}catch{}
     }
   },[accountId,peerId,directActivationId,refresh])
+  async function forwardToOther(destination:string){
+    const owner=lifecycle.current
+    if(!owner||owner.signal.aborted||inFlight.current||!navigator.onLine||!directActivationId||messageAction?.kind!=="forward"||!draft.trim()||uncertain||composer.kind!=="ready"||destination===peerId||forwardResult?.uncertain||!forwardFriends.some(friend=>friend.id===destination))return
+    inFlight.current=true;setBusy(true);setError("");setNotice("");setForwardResult(null)
+    let attempted=false
+    try{
+      const signal=AbortSignal.any([owner.signal,AbortSignal.timeout(20000)])
+      const targetChat=[accountId,destination].sort().join("--")
+      const targetStatus=await fetchChatEncryptionStatus(targetChat,signal)
+      const activationId=requireDirectForwardDestination(targetStatus,accountId,destination)
+      signal.throwIfAborted()
+      // Re-encrypt as a new destination-scoped event; no source reference
+      // or original sender metadata is included. Never retry from here.
+      const eventId=Array.from(crypto.getRandomValues(new Uint8Array(16)),byte=>byte.toString(16).padStart(2,"0")).join("")
+      attempted=true
+      const result=await sendExperimentalMessage(accountId,destination,draft,{directActivationId:activationId,eventId,signal,directAction:{kind:"forward"}})
+      if(lifecycle.current===owner&&!owner.signal.aborted){
+        setNotice(result);setForwardResult({peerId:destination,uncertain:false});setMessageAction(undefined);setDraft("")
+      }
+    }catch{
+      if(lifecycle.current===owner&&!owner.signal.aborted){
+        if(attempted){
+          // The destination may already own a durable pending ciphertext.
+          // Do not offer a second compose or retry of that copy here.
+          setForwardResult({peerId:destination,uncertain:true});setMessageAction(undefined);setDraft("")
+          setError("Forwarding outcome uncertain. Open the destination to reconcile its pending ciphertext or verify history before composing another copy.")
+        }else setError("Destination encrypted pilot unavailable. Nothing was submitted. Choose a different destination.")
+      }
+    }finally{inFlight.current=false;if(lifecycle.current===owner&&!owner.signal.aborted)setBusy(false)}
+  }
   async function act(action:"send"|"retry"|"history"){
     if(action==="history"){await refresh(true);return}
     if(directActivationId&&!navigator.onLine&&action==="retry")return
     const owner=lifecycle.current
     if(!owner||owner.signal.aborted||inFlight.current||action==="send"&&((!draft.trim()&&messageAction?.kind!=="remove")||uncertain||composer.kind!=="ready"||(Boolean(messageAction)&&!navigator.onLine))||action==="retry"&&composer.kind!=="retry")return
+    if(action==="send"&&messageAction&&(!projectionValid||!sync||sync.hasMore))return
+    if(action==="send"&&messageAction?.kind==="forward"&&forwardTarget!==peerId){await forwardToOther(forwardTarget);return}
     const eventId=action==="send"?Array.from(crypto.getRandomValues(new Uint8Array(16)),byte=>byte.toString(16).padStart(2,"0")).join(""):undefined
     if(eventId)attempt.current=eventId
     inFlight.current=true
@@ -179,11 +277,16 @@ function ActiveExperimentalConversation({accountId,peerId,peerName,directActivat
     finally{inFlight.current=false;if(lifecycle.current===owner&&!owner.signal.aborted)setBusy(false)}
     if(lifecycle.current===owner&&!owner.signal.aborted)await refresh(true)
   }
-  const displayed=directActivationId?projectDirectPage(messages):messages.map(item=>({...item,edited:false,removed:false,actionLabel:undefined,replyPreview:undefined}))
-  const actionReady=Boolean(directActivationId)&&!offline&&!busy&&!uncertain&&composer.kind==="ready"&&!messageAction&&!draft.trim()
+  let projectionValid=true
+  let displayed:ReturnType<typeof projectDirectSyncedPage<TestMessageView>>=[]
+  try{
+    displayed=directActivationId?projectDirectSyncedPage(messages,sync?.rows??[],projectionTime):messages.map(item=>({...item,edited:false,removed:false,actionLabel:undefined,replyPreview:undefined}))
+  }catch{projectionValid=false}
+  const actionReady=Boolean(directActivationId)&&projectionValid&&Boolean(sync&&!sync.hasMore)&&!offline&&!busy&&!uncertain&&composer.kind==="ready"&&!messageAction&&!draft.trim()
   function chooseAction(item:TestMessageView,kind:"reply"|"edit"|"remove"|"forward"){
-    if(!actionReady||!item.reference||item.status!=="decrypted"||item.body===null)return
+    if(!actionReady||!item.reference||item.status!=="decrypted"||item.body===null||(kind==="forward"&&forwardResult?.uncertain))return
     if((kind==="edit"||kind==="remove")&&!item.outgoing)return
+    setForwardTarget(peerId)
     setMessageAction(kind==="forward"?{kind}:{kind,target:item.reference})
     setDraft(kind==="edit"||kind==="forward"?item.body:"")
     setNotice("")
@@ -198,16 +301,23 @@ function ActiveExperimentalConversation({accountId,peerId,peerName,directActivat
       <span>Page {page.number}</span>
       <button type="button" disabled={busy||!page.hasMore} onClick={()=>void refresh(true,page.nextAfter,[...previousCursors.current,cursor.current])} className="rounded-lg border px-3 py-2 disabled:opacity-50">Next page</button>
     </nav>}
+    {directActivationId&&<div className="shrink-0 space-y-1 border-b px-4 py-2 text-xs dark:border-zinc-800" role="status">
+      <p>{!projectionValid?"Conflicting history identity. Resynchronize before viewing messages.":syncNotice||(!sync?"History changes not synchronized yet.":sync.hasMore?"Synchronizing encrypted changes across pages. Some changes may not appear yet.":"Caught up with retained ciphertext at the last scan. "+(sync.rows.some(row=>row.status==="unavailable")?"Some events could not be decrypted.":"Verified changes applied across synchronized pages."))}{offline?" · Offline snapshot":""}</p>
+      <div className="flex flex-wrap gap-3">
+        <button type="button" disabled={busy||offline} onClick={()=>void refresh(true)} className="underline disabled:opacity-50">Synchronize next history window</button>
+        <button type="button" disabled={busy||offline} onClick={()=>void refresh(true,undefined,undefined,true)} className="underline disabled:opacity-50">Rescan retained history</button>
+      </div>
+    </div>}
     <div aria-label="Encrypted test history" className="min-h-0 flex-1 space-y-3 overflow-auto px-4 py-4">
       {!messages.length&&<p className="text-center text-xs text-gray-500">{directActivationId&&page.hasMore?"No ciphertext addressed to this device on this page. Continue to the next page.":"No messages available on this page."}</p>}
       {displayed.map(item=><article key={item.id} className={item.outgoing?"ml-auto w-fit max-w-[85%] rounded-2xl bg-indigo-600 px-4 py-3 text-white":"mr-auto w-fit max-w-[85%] rounded-2xl border bg-white px-4 py-3 dark:border-zinc-800 dark:bg-zinc-900"}>
         <p className="text-xs font-medium">{item.outgoing?"You":"Peer"} · {item.status==="decrypted"?"Locally decrypted":"Unavailable"}</p>
         {item.actionLabel&&<p className="mt-1 text-xs opacity-80">{item.actionLabel}</p>}
         {item.replyPreview&&<p className="mt-1 border-l-2 pl-2 text-xs opacity-80 break-words">{item.replyPreview}</p>}
-        <p className="mt-1 whitespace-pre-wrap break-words text-sm">{item.removed?"Message removed on this page":item.body??(item.status==="decrypted"?"":"Encrypted message unavailable: missing key or unverified sender.")}{item.edited&&!item.removed&&<span className="ml-2 text-xs opacity-75">(edited)</span>}</p>
+        <p className="mt-1 whitespace-pre-wrap break-words text-sm">{item.removed?"Message removed in synchronized history":item.body??(item.status==="decrypted"?"":"Encrypted message unavailable: missing key or unverified sender.")}{item.edited&&!item.removed&&<span className="ml-2 text-xs opacity-75">(edited)</span>}</p>
         {actionReady&&item.reference&&item.status==="decrypted"&&!item.removed&&item.body!==null&&(!item.action||item.action.kind==="reply"||item.action.kind==="forward")&&<div className="mt-2 flex flex-wrap gap-3 text-xs font-medium">
           <button type="button" onClick={()=>chooseAction(item,"reply")}>Reply</button>
-          <button type="button" onClick={()=>chooseAction(item,"forward")}>Forward copy</button>
+          <button type="button" disabled={forwardResult?.uncertain===true} onClick={()=>chooseAction(item,"forward")}>Forward copy</button>
           {item.outgoing&&<><button type="button" onClick={()=>chooseAction(item,"edit")}>Edit</button><button type="button" onClick={()=>chooseAction(item,"remove")}>Remove</button></>}
         </div>}
       </article>)}
@@ -221,15 +331,24 @@ function ActiveExperimentalConversation({accountId,peerId,peerName,directActivat
       </div>
       {directActivationId&&offline&&<p role="status" className="text-xs text-amber-700 dark:text-amber-300">Offline. One message may be encrypted using a recent verified session; sending requires reconnect. Unsent text is not stored.</p>}
       {uncertain&&<p role="alert" className="text-xs text-amber-700 dark:text-amber-300">Delivery of this draft is uncertain. Review history and pending status before editing it or starting a new message.</p>}
-      {directActivationId&&<p className="text-xs text-gray-500">Encrypted changes are append-only. Changes apply to verified originals on the current page only; removal is not permanent erasure.</p>}
+      {directActivationId&&<p className="text-xs text-gray-500">Encrypted changes are append-only. Changes apply across synchronized verified history; removal is not permanent erasure. Unreadable or unsynchronized events may contain additional changes.</p>}
+      {forwardResult&&<p role="status" className="text-xs"><Link href={"/dashboard/chats/"+encodeURIComponent([accountId,forwardResult.peerId].sort().join("--"))} className="font-semibold underline">{forwardResult.uncertain?"Open destination to reconcile forwarding":"Open destination conversation"}</Link></p>}
       {messageAction&&<div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs">
-        <span>{messageAction.kind==="remove"?"Confirm removal from the local history view (original ciphertext remains)":messageAction.kind==="forward"?"Forward a copy into this pilot conversation":messageAction.kind==="edit"?"Send an encrypted edit":"Send an encrypted reply"}{offline?" · Reconnect to send":""}</span>
+        <span>{messageAction.kind==="remove"?"Confirm removal from the local history view (original ciphertext remains)":messageAction.kind==="forward"?"Forward a new encrypted copy to the selected conversation":messageAction.kind==="edit"?"Send an encrypted edit":"Send an encrypted reply"}{offline?" · Reconnect to send":""}</span>
         <button type="button" disabled={busy||uncertain} onClick={()=>{setMessageAction(undefined);setDraft("")}}>Cancel action</button>
+        {messageAction.kind==="forward"&&<div className="w-full space-y-1">
+          <label htmlFor="direct-forward-destination">Destination</label>
+          <select id="direct-forward-destination" disabled={busy||uncertain||offline} value={forwardTarget} onChange={event=>setForwardTarget(event.target.value)} className="w-full rounded-lg border bg-transparent p-2">
+            <option value={peerId}>{peerName} (current conversation)</option>
+            {forwardFriends.map(friend=><option key={friend.id} value={friend.id}>{friend.name}</option>)}
+          </select>
+          <p>{forwardListNotice} The destination must be online-authorized and have a prepared native session.</p>
+        </div>}
       </div>}
       <div className="flex items-center justify-between"><label htmlFor="main-chat-test-message" className="block text-xs font-semibold">Synthetic test message</label><span className="text-xs text-gray-500">{draft.length}/500</span></div>
       <textarea id="main-chat-test-message" autoComplete="off" required={messageAction?.kind!=="remove"} maxLength={500} rows={2} value={draft} disabled={busy||composer.kind==="retry"||messageAction?.kind==="remove"||(Boolean(directActivationId)&&uncertain)} onChange={e=>{setDraft(e.target.value);attempt.current=null;setUncertain(false)}} className="w-full rounded-xl border border-gray-300 bg-transparent p-3 text-sm dark:border-zinc-700"/>
       <div className="flex flex-wrap gap-2">
-        <button type="submit" disabled={busy||uncertain||composer.kind!=="ready"||(!draft.trim()&&messageAction?.kind!=="remove")||(Boolean(messageAction)&&offline)} className="min-h-[44px] rounded-xl bg-indigo-600 px-4 text-sm font-semibold text-white disabled:opacity-50">{messageAction?.kind==="remove"?"Confirm encrypted removal":messageAction?.kind==="edit"?"Send encrypted edit":messageAction?.kind==="reply"?"Send encrypted reply":messageAction?.kind==="forward"?"Send forwarded copy":directActivationId?(offline?"Encrypt and queue offline":"Encrypt and send pilot message"):"Encrypt and send test message"}</button>
+        <button type="submit" disabled={busy||uncertain||composer.kind!=="ready"||(!draft.trim()&&messageAction?.kind!=="remove")||(Boolean(messageAction)&&(offline||!projectionValid||!sync||sync.hasMore))} className="min-h-[44px] rounded-xl bg-indigo-600 px-4 text-sm font-semibold text-white disabled:opacity-50">{messageAction?.kind==="remove"?"Confirm encrypted removal":messageAction?.kind==="edit"?"Send encrypted edit":messageAction?.kind==="reply"?"Send encrypted reply":messageAction?.kind==="forward"?"Send forwarded copy":directActivationId?(offline?"Encrypt and queue offline":"Encrypt and send pilot message"):"Encrypt and send test message"}</button>
         <button type="button" disabled={busy||composer.kind!=="retry"||(Boolean(directActivationId)&&offline)} onClick={()=>void act("retry")} className="min-h-[44px] rounded-xl border px-3 text-xs font-semibold disabled:opacity-50">Retry encrypted message</button>
         <button type="button" disabled={busy} onClick={()=>void act("history")} className="min-h-[44px] rounded-xl border px-3 text-xs font-semibold disabled:opacity-50">Retrieve and decrypt history</button>
       </div>
