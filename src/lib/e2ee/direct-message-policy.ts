@@ -2,10 +2,13 @@ import {createHash,createPublicKey,verify} from "node:crypto"
 import {directPolicySchema,directRoomInput,directMessageStatement,type DirectPolicy,type DirectMessageRequest} from "./direct-message-contract"
 import {EXPERIMENTAL_MESSAGE_RETENTION_MS} from "./message-contract"
 
+// v2 is a server-writer fence, not a change to signed message or room identity.
+// Old v1 policy records remain reserved but are deliberately not authorized.
+// Never automatically rewrite an existing irreversible policy.
 // Prefix keeps the policy an opaque string even with Redis automatic JSON
 // deserialization. Unknown/reserved/corrupt policies still deny plaintext,
 // but must never authorize a ciphertext route.
-export const DIRECT_POLICY_PREFIX="chatplus-e2ee-direct-v1:"
+export const DIRECT_POLICY_PREFIX="chatplus-e2ee-direct-v2:"
 export function directRoomFor(origin:string,actor:string,peer:string,generation:string,activationId:string){
   return "!chatplus-direct-"+createHash("sha256").update(directRoomInput(origin,actor,peer,generation,activationId)).digest("hex")+":chatplus.invalid"
 }
