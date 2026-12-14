@@ -79,7 +79,9 @@ async function run(env,redis){
   const action=env.E2EE_LEGACY_CHECKPOINT_ACTION||"verify";
   if(action!=="capture"&&action!=="verify")throw Error("Unsupported checkpoint action.");
   const dir=await privateDirectory(env.E2EE_LEGACY_CHECKPOINT_DIR);
-  const file=path.join(dir,scopeTag(scope,secret)+".json");
+  // Stable scope filename independent of the secret: wrong keys must fail
+  // authentication rather than silently create a second baseline.
+  const file=path.join(dir,scope.policyKey.slice("staging:e2ee:conversation-policy:".length)+".json");
   let receipt=await readReceipt(file,scope,secret);
   if(!receipt&&action==="verify")return {state:"missing"};
   const result=await inventory(env,redis);
