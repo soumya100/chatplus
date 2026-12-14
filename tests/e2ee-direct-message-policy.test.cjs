@@ -19,6 +19,8 @@ test("direct policy is specific to origin, pair, generation and activation",()=>
   const policy={version:1,mode:"encrypted-direct",participants:["alice","bob"],generation,activationId,roomId,activatedAt:now};
   const raw=p.encodeDirectPolicy(policy);
   assert.deepEqual(p.decodeDirectPolicy(raw,origin,"bob","alice",generation,now),policy);
+  assert.ok(raw.startsWith("chatplus-e2ee-direct-v2:"));
+  assert.equal(p.decodeDirectPolicy(raw.replace("chatplus-e2ee-direct-v2:","chatplus-e2ee-direct-v1:"),origin,"alice","bob",generation,now),null);
   assert.notEqual(roomId,ep.experimentalRoomFor(origin,"alice","bob",generation));
   for(const invalid of [null,"reserved",raw+"x",JSON.stringify(policy),p.encodeDirectPolicy({...policy,activationId:"c".repeat(32)})])assert.equal(p.decodeDirectPolicy(invalid,origin,"alice","bob",generation,now),null);
   assert.equal(p.decodeDirectPolicy(raw,origin,"alice","bob","c".repeat(64),now),null);
