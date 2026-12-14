@@ -15,7 +15,7 @@ export const encryptedDeviceEnvelope = z.object({
 }).strict()
 const generationSchema = z.union([z.literal(""),z.string().regex(/^[a-f0-9]{64}$/)])
 const proof = {
-  deviceId, peerAccountId: accountId, peerDeviceId: deviceId, generation: generationSchema, conversationAccountId:accountId.optional(),
+  deviceId, peerAccountId: accountId, peerDeviceId: deviceId, generation: generationSchema, conversationAccountId:accountId.optional(),directPreparationId:eventId.optional(),
   timestamp: ms, nonce: z.string().regex(/^[a-f0-9]{64}$/),
   signature: z.string().regex(/^[A-Za-z0-9+/]{85}[AQgw]$/),
 }
@@ -30,6 +30,7 @@ export type DeviceEnvelope = z.infer<typeof encryptedDeviceEnvelope>
 export type DeviceEventProof = Omit<DeviceEventRequest, "signature"> & { eventId?: string; createdAt?: number; envelope?: DeviceEnvelope; fingerprint?:string }
 export function deviceEventStatement(origin: string, actor: string, authVersion: number, request: DeviceEventProof) {
   const e = request.envelope
+  if(request.directPreparationId)return JSON.stringify(["chatplus-e2ee-direct-preparation-event-v1",origin,actor,authVersion,request.action,request.deviceId,request.peerAccountId,request.peerDeviceId,request.conversationAccountId||"",request.generation,request.directPreparationId,request.timestamp,request.nonce,request.eventId||"",request.createdAt||0,request.fingerprint||"",e?[e.algorithm,e.senderKey,e.recipientKey,e.type,e.body]:null])
   if(request.conversationAccountId)return JSON.stringify(["chatplus-e2ee-scoped-device-event-v1",origin,actor,authVersion,request.action,request.deviceId,request.peerAccountId,request.peerDeviceId,request.conversationAccountId,request.generation,request.timestamp,request.nonce,request.eventId||"",request.createdAt||0,request.fingerprint||"",e?[e.algorithm,e.senderKey,e.recipientKey,e.type,e.body]:null])
   // Preserve the existing send/pull/ack signatures, including queued v2
   // ciphertext. A discard signs the exact fingerprint in a separate domain.
@@ -42,6 +43,7 @@ export function deviceEventStatement(origin: string, actor: string, authVersion:
 // session version and fresh signature are deliberately excluded.
 export function deviceEventIdentity(origin: string, actor: string, request: Extract<DeviceEventRequest, { action: "send" }>) {
   const e = request.envelope
+  if(request.directPreparationId)return JSON.stringify(["chatplus-e2ee-direct-preparation-event-id-v1",origin,actor,request.deviceId,request.peerAccountId,request.peerDeviceId,request.conversationAccountId||"",request.generation,request.directPreparationId,request.eventId,request.createdAt,e.algorithm,e.senderKey,e.recipientKey,e.type,e.body])
   if(request.conversationAccountId)return JSON.stringify(["chatplus-e2ee-scoped-device-event-id-v1",origin,actor,request.deviceId,request.peerAccountId,request.peerDeviceId,request.conversationAccountId,request.generation,request.eventId,request.createdAt,e.algorithm,e.senderKey,e.recipientKey,e.type,e.body])
   return JSON.stringify(["chatplus-e2ee-device-event-id-v2", origin, actor, request.deviceId, request.peerAccountId, request.generation,
     request.peerDeviceId, request.eventId, request.createdAt, e.algorithm, e.senderKey, e.recipientKey, e.type, e.body])
@@ -52,20 +54,21 @@ export const DEVICE_PROBE_TYPE = "io.chatplus.e2ee.probe.v1"
 export const deviceProbeContent = z.object({ eventId, purpose: z.literal("transport-check") }).strict()
 const queuedEvent = z.object({
   eventId, senderAccountId: accountId, senderDeviceId: deviceId, recipientAccountId: accountId, recipientDeviceId: deviceId,
-  state: z.literal("pending"), generation: generationSchema, conversationAccountId:accountId.optional(), queuedAt: ms, expiresAt: ms,
+  state: z.literal("pending"), generation: generationSchema, conversationAccountId:accountId.optional(),directPreparationId:eventId.optional(), queuedAt: ms, expiresAt: ms,
   fingerprint: z.string().regex(/^[a-f0-9]{64}$/),
   envelope: encryptedDeviceEnvelope,
   proof: z.object({ authVersion: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER), timestamp: ms,
     nonce: proof.nonce, signature: proof.signature, createdAt: ms }).strict(),
 }).strict()
 export type QueuedDeviceEvent = z.infer<typeof queuedEvent>
-export function validateDeviceInbox(raw: unknown, actor: string, own: { deviceId: string; curve25519: string }, peerAccount: string, peer: { deviceId: string; curve25519: string }, generation: string, now = Date.now(),conversationAccountId?:string) {
+export function validateDeviceInbox(raw: unknown, actor: string, own: { deviceId: string; curve25519: string }, peerAccount: string, peer: { deviceId: string; curve25519: string }, generation: string, now = Date.now(),conversationAccountId?:string,directPreparationId?:string) {
+  if(directPreparationId&&(!generation||(actor===peerAccount&&!conversationAccountId)))throw new Error("Invalid direct preparation scope.")
   if(conversationAccountId&&(actor!==peerAccount||conversationAccountId===actor))throw new Error("Invalid sibling conversation scope.")
   if(actor===peerAccount&&(own.deviceId===peer.deviceId||(!conversationAccountId&&generation!=="")))throw new Error("Invalid same-account inbox scope.")
   const result = z.object({ events: z.array(queuedEvent).max(20), hasMore: z.boolean() }).strict().parse(raw)
   const ids = new Set<string>()
   for (const event of result.events) {
-    if (event.conversationAccountId!==conversationAccountId || event.generation !== generation || ids.has(event.eventId) || event.senderAccountId !== peerAccount || event.senderDeviceId !== peer.deviceId ||
+    if (event.directPreparationId!==directPreparationId || event.conversationAccountId!==conversationAccountId || event.generation !== generation || ids.has(event.eventId) || event.senderAccountId !== peerAccount || event.senderDeviceId !== peer.deviceId ||
         event.recipientAccountId !== actor || event.recipientDeviceId !== own.deviceId ||
         event.envelope.senderKey !== peer.curve25519 || event.envelope.recipientKey !== own.curve25519 ||
         event.expiresAt !== event.proof.createdAt + DEVICE_EVENT_RETENTION_MS || event.expiresAt <= now ||
@@ -78,7 +81,7 @@ export function validateDeviceInbox(raw: unknown, actor: string, own: { deviceId
 
 export function reconstructSendProof(event: QueuedDeviceEvent): Extract<DeviceEventRequest, { action: "send" }> {
   return { action: "send", deviceId: event.senderDeviceId, peerAccountId: event.recipientAccountId,
-    peerDeviceId: event.recipientDeviceId, generation: event.generation, ...(event.conversationAccountId?{conversationAccountId:event.conversationAccountId}:{}), eventId: event.eventId, createdAt: event.proof.createdAt,
+    peerDeviceId: event.recipientDeviceId, generation: event.generation, ...(event.conversationAccountId?{conversationAccountId:event.conversationAccountId}:{}),...(event.directPreparationId?{directPreparationId:event.directPreparationId}:{}), eventId: event.eventId, createdAt: event.proof.createdAt,
     timestamp: event.proof.timestamp, nonce: event.proof.nonce, signature: event.proof.signature, envelope: event.envelope }
 }
 export function olmEventContent(envelope: DeviceEnvelope) {
@@ -176,4 +179,11 @@ export function validateMultiAccountRoomKeyPackets(requests:{id?:string;event_ty
   }
   if(seen.size!==directory.size)throw new Error("Incomplete multi-account fanout.")
   return result
+}
+
+// Native direct preparation never accepts a test-room key as a valid receipt.
+export function validateDirectPreparationRoomKey(raw:unknown,expectedRoom:string){
+  const value=testRoomKeyContent.extend({room_id:z.string().regex(/^!chatplus-direct-[a-f0-9]{64}:chatplus\.invalid$/)}).parse(raw)
+  if(value.room_id!==expectedRoom)throw new Error("Unexpected direct preparation room key.")
+  return {sessionId:value.session_id}
 }

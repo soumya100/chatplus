@@ -1668,3 +1668,41 @@ test("consent readiness requires every sibling to attest to the same session wit
   await redis(["SET","consent",JSON.stringify(stored),"KEEPTTL"]);
   assert.equal((await call("status","old-format"))[1].readiness.signedSessionReadiness,false);
 });
+
+
+test("direct preparation device events require current consent and never enter the test inbox",{skip:!enabled},async()=>{
+  await redis(["FLUSHDB"]);
+  const script=lua("src/lib/e2ee/device-event-store.ts","deviceEventAtomic");
+  const a={deviceId:"alice-device",ed25519:"a-ed",curve25519:"a-curve",revokedAt:null},b={deviceId:"bob-device",ed25519:"b-ed",curve25519:"b-curve",revokedAt:null},sibling={deviceId:"alice-sibling",ed25519:"s-ed",curve25519:"s-curve",revokedAt:null};
+  const generation="a".repeat(64),preparation="b".repeat(32),now=Date.now();
+  await redis(["SET","user:alice",JSON.stringify({id:"alice",auth:{sessionVersion:2}})]);
+  await redis(["SET","user:bob",JSON.stringify({id:"bob",auth:{sessionVersion:3}})]);
+  await redis(["SADD","friends:alice","bob"]);await redis(["SADD","friends:bob","alice"]);
+  await redis(["SET","generation",generation]);
+  for(const [account,d] of [["alice",a],["alice",sibling],["bob",b]])await redis(["HSET","registry:"+account,d.deviceId,JSON.stringify(d)]);
+  const agreement={protocolVersion:2,state:"agreed",directPreparationId:preparation,friendshipGeneration:generation,proposedBy:"alice",proposedTo:"bob",proposerVersion:2,peerVersion:3,proposerRoster:[a,sibling],peerRoster:[b],expiresAt:now+600000};
+  await redis(["SET","consent",JSON.stringify(agreement)]);
+  async function call(action,nonce,{actor="alice",peer="bob",own=a,other=b,scope="",prep=preparation,recordPrep=prep,key="event:peer"}={}){
+    const keys=["user:"+actor,"user:"+peer,"registry:"+actor,"registry:"+peer,"friends:"+actor,"friends:"+peer,"nonce:"+nonce,"inbox", "generation",...(scope?["user:"+scope,"friends:"+actor,"friends:"+scope]:[]),...(prep?["consent","policy","registry:"+(scope||peer)]:[])];
+    const record={eventId:"event",senderAccountId:actor,senderDeviceId:own.deviceId,recipientAccountId:peer,recipientDeviceId:other.deviceId,state:"pending",generation,...(scope?{conversationAccountId:scope}:{}),...(recordPrep?{directPreparationId:recordPrep}:{}),expiresAt:now+604800000,fingerprint:"fixture",envelope:{senderKey:own.curve25519,recipientKey:other.curve25519,body:"ciphertext"},proof:{createdAt:now,timestamp:now}};
+    const args=[actor,peer,actor==="alice"?"2":"3",own.deviceId,own.ed25519,own.curve25519,other.deviceId,other.ed25519,other.curve25519,action,String(now),key,JSON.stringify(record),generation,"fixture",scope,prep];
+    const [status,body]=(await evalLua(script,keys,args)).split("\n");return [Number(status),JSON.parse(body)];
+  }
+  assert.equal((await call("send","wrong-id",{prep:"c".repeat(32)}))[0],0);
+  assert.equal((await call("send","wrong-record",{recordPrep:"c".repeat(32)}))[0],0);
+  assert.equal((await call("send","peer"))[0],1);
+  assert.deepEqual((await call("pull","test-inbox",{actor:"bob",peer:"alice",own:b,other:a,prep:""}))[1].events,{});
+  assert.equal((await call("pull","direct-inbox",{actor:"bob",peer:"alice",own:b,other:a}))[1].events[0].directPreparationId,preparation);
+  assert.equal((await call("ack","unscoped-ack",{actor:"bob",peer:"alice",own:b,other:a,prep:""}))[0],0);
+  assert.equal((await call("send","sibling",{peer:"alice",other:sibling,scope:"bob",key:"event:sibling"}))[0],1);
+  assert.equal((await call("pull","sibling-pull",{peer:"alice",own:sibling,other:a,scope:"bob",key:"event:sibling"}))[1].events[0].directPreparationId,preparation);
+  await redis(["SET","policy","reserved"]);
+  assert.equal((await call("send","reserved"))[0],0);
+  await redis(["DEL","policy"]);
+  await redis(["SET","consent",JSON.stringify({...agreement,state:"offered"})]);
+  assert.equal((await call("send","unagreed"))[0],0);
+  await redis(["SET","consent",JSON.stringify(agreement)]);
+  await redis(["HSET","registry:alice",sibling.deviceId,JSON.stringify({...sibling,revokedAt:now})]);
+  assert.equal((await call("send","roster-changed"))[0],0);
+  assert.equal(await redis(["EXISTS","nonce:roster-changed"]),"0");
+});

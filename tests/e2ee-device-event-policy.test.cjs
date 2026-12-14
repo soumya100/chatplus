@@ -124,3 +124,20 @@ test("multi-account room-key fanout covers exactly each account-qualified device
   assert.throws(()=>contract.validateMultiAccountRoomKeyPackets([make({"@a:test":messages["@a:test"]})],sender,expected));
   assert.throws(()=>contract.validateMultiAccountRoomKeyPackets([make({...messages,"@outsider:test":messages["@b:test"]})],sender,expected));
 });
+
+
+test("direct preparation scope binds signature and rejects ordinary diagnostics",()=>{
+  const {publicKey,privateKey}=generateKeyPairSync("ed25519");
+  const key=n=>Buffer.alloc(32,n).toString("base64").replace(/=+$/,"");
+  const own={deviceId:"alice-device",ed25519:Buffer.from(publicKey.export({format:"jwk"}).x,"base64url").toString("base64").replace(/=+$/,""),curve25519:key(1),revokedAt:null};
+  const peer={deviceId:"bob-device",ed25519:key(2),curve25519:key(3),revokedAt:null};
+  const origin="https://fixture.example",now=Date.now();
+  const req={action:"pull",deviceId:own.deviceId,peerAccountId:"bob",peerDeviceId:peer.deviceId,generation:"a".repeat(64),directPreparationId:"b".repeat(32),timestamp:now,nonce:"c".repeat(64)};
+  const signed=contract.deviceEventRequestSchema.parse({...req,signature:sign(null,Buffer.from(contract.deviceEventStatement(origin,"alice",2,req)),privateKey).toString("base64").replace(/=+$/,"")});
+  assert.equal(policy.verifyDeviceEventRequest(origin,"alice",2,signed,own,peer,now),true);
+  assert.equal(policy.verifyDeviceEventRequest(origin,"alice",2,{...signed,directPreparationId:undefined},own,peer,now),false);
+  assert.equal(policy.verifyDeviceEventRequest(origin,"alice",2,{...signed,directPreparationId:"d".repeat(32)},own,peer,now),false);
+  const room="!chatplus-direct-"+"a".repeat(64)+":chatplus.invalid",payload={algorithm:"m.megolm.v1.aes-sha2",room_id:room,session_id:"session"};
+  assert.equal(contract.validateDirectPreparationRoomKey(payload,room).sessionId,"session");
+  assert.throws(()=>contract.validateTestRoomKey(payload,room));
+});

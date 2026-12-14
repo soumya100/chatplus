@@ -35,6 +35,6 @@ const common={generation:experimentalGenerationSchema,activationAllowed:z.litera
 export const consentStatusSchema=z.discriminatedUnion("state",[
   z.object({...common,state:z.literal("none")}).strict(),
   z.object({...common,state:z.literal("offered"),offerId,expiresAt:timestamp,proposedByMe:z.boolean()}).strict(),
-  z.object({...common,state:z.literal("agreed"),offerId,expiresAt:timestamp,proposedByMe:z.boolean(),readinessEpoch:offerId,activationPreparation:activationPreparationSchema.optional()}).strict(),
+  z.object({...common,state:z.literal("agreed"),offerId,expiresAt:timestamp,proposedByMe:z.boolean(),readinessEpoch:offerId,activationPreparation:activationPreparationSchema.optional(),directPreparationId:offerId.optional()}).strict(),
 ])
 export type ConsentStatus=z.infer<typeof consentStatusSchema>

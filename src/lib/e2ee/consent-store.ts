@@ -189,6 +189,12 @@ local function allAttested()
   end
   return side(current.proposedBy,current.proposerRoster,current.peerRoster,current.peerVersion,current.proposerVersion) and side(current.proposedTo,current.peerRoster,current.proposerRoster,current.proposerVersion,current.peerVersion)
 end
+-- A candidate is stable across readiness rotations, but not across a new
+-- agreement. Legacy friendships without a generation cannot prepare a room.
+if current and current.state=="agreed" and #generation==64 and (type(current.directPreparationId)~="string" or #current.directPreparationId~=32) then
+  current.directPreparationId=ARGV[17]
+  saveCurrent()
+end
 local function readinessSnapshot()
   return {mutualConsent=current~=nil and current.state=="agreed",signedSessionReadiness=allAttested(),publishedDeviceKeys=allPublished(),
       legacyHistoryEmpty=redis.call("ZCARD",KEYS[11])==0 and redis.call("ZCARD",KEYS[12])==0,
@@ -213,6 +219,7 @@ local function view()
     result.proposedByMe=current.proposedBy==actor
     if current.state=="agreed" then
       result.readinessEpoch=current.readinessEpoch
+      if #generation==64 then result.directPreparationId=current.directPreparationId end
       local ready=eligible(readiness)
       -- A blocker observed by any signed operation invalidates approvals.
       -- Never turn a passing snapshot into a durable authorization.
@@ -297,6 +304,7 @@ current.state="agreed"
 current.acceptedAt=now
 current.readinessEpoch=ARGV[17]
 resetPreparation()
+if #generation==64 then current.directPreparationId=ARGV[17] end
 current.acceptorDevice=ARGV[4]
 redis.call("SET",KEYS[8],cjson.encode(current),"PX",math.max(1,tonumber(current.expiresAt)-now))
 return view()
