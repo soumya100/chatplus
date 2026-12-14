@@ -39,7 +39,7 @@ if mode=="experimental" then
 elseif mode=="direct" then
   local rawPolicy=redis.call("GET",KEYS[11])
   if not rawPolicy or rawPolicy~=ARGV[15] or redis.call("TTL",KEYS[11])~=-1 then return {0,"{}"} end
-  local prefix="chatplus-e2ee-direct-v1:"
+  local prefix="chatplus-e2ee-direct-v2:"
   if string.sub(rawPolicy,1,#prefix)~=prefix then return {0,"{}"} end
   local ok,p=pcall(cjson.decode,string.sub(rawPolicy,#prefix+1))
   if not ok or type(p)~="table" or p.version~=1 or p.mode~="encrypted-direct" or type(p.participants)~="table" or
