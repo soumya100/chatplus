@@ -72,7 +72,7 @@ if activation~="" then
   -- Recheck the identical value, permanent TTL and current pair atomically.
   local raw=redis.call("GET",KEYS[baseKeys+1])
   if not raw or raw~=ARGV[19] or redis.call("TTL",KEYS[baseKeys+1])~=-1 then return {0,"{}"} end
-  local prefix="chatplus-e2ee-direct-v1:"
+  local prefix="chatplus-e2ee-direct-v2:"
   if string.sub(raw,1,#prefix)~=prefix then return {0,"{}"} end
   local ok,p=pcall(cjson.decode,string.sub(raw,#prefix+1))
   local other=conversation=="" and ARGV[2] or conversation
