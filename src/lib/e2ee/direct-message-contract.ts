@@ -1,5 +1,5 @@
 import {z} from "zod"
-import {messageRecipientsSchema,siblingRecipientsSchema,megolmCiphertextSchema} from "./message-contract"
+import {messageRecipientsSchema,siblingRecipientsSchema,megolmCiphertextSchema,experimentalHistoryEvent,messageRecipientSchema,EXPERIMENTAL_MESSAGE_RETENTION_MS} from "./message-contract"
 
 const account=z.string().regex(/^[A-Za-z0-9_-]{1,128}$/).refine(id=>!id.includes("--"))
 const device=z.string().regex(/^[A-Za-z0-9_-]{8,64}$/)
@@ -35,4 +35,30 @@ export function directMessageStatement(origin:string,actor:string,version:number
 }
 export function directMessageIdentity(origin:string,actor:string,request:DirectSend){
   return JSON.stringify(["chatplus-e2ee-direct-message-id-v1",origin,actor,request.deviceId,request.peerAccountId,request.roomId,request.activationId,sendFields(request)])
+}
+
+export const directRoomContextSchema=z.object({peerAccountId:account,generation:directGenerationSchema,roomId:directRoomSchema,activationId:id,activatedAt:timestamp}).strict()
+export type DirectRoomContext=z.infer<typeof directRoomContextSchema>
+export const directHistoryEvent=experimentalHistoryEvent.extend({roomId:directRoomSchema,activationId:id,ownRecipients:siblingRecipientsSchema}).strict()
+export type DirectHistoryEvent=z.infer<typeof directHistoryEvent>
+export function reconstructDirectSend(event:DirectHistoryEvent):DirectSend{
+  return {action:"send",deviceId:event.senderDeviceId,peerAccountId:event.peerAccountId,roomId:event.roomId,activationId:event.activationId,eventId:event.eventId,createdAt:event.createdAt,recipients:event.recipients,ownRecipients:event.ownRecipients,content:event.content,timestamp:event.proof.timestamp,nonce:event.proof.nonce,signature:event.proof.signature}
+}
+export function validateDirectHistory(raw:unknown,context:DirectRoomContext,actor:string,peer:string,own:z.infer<typeof messageRecipientSchema>,after:number,now=Date.now()){
+  if(context.peerAccountId!==peer||actor===peer||context.activatedAt>now)throw Error("Invalid direct room context.")
+  const page=z.object({events:z.array(directHistoryEvent).max(20),nextAfter:z.number().int().nonnegative(),hasMore:z.boolean()}).strict().parse(raw)
+  let cursor=after
+  const ids=new Set<string>()
+  for(const event of page.events){
+    const matches=(d:z.infer<typeof messageRecipientSchema>)=>d.deviceId===own.deviceId&&d.ed25519===own.ed25519&&d.curve25519===own.curve25519
+    const outgoing=event.senderAccountId===actor&&event.peerAccountId===peer&&((event.senderDeviceId===own.deviceId&&event.content.sender_key===own.curve25519)||(event.senderDeviceId!==own.deviceId&&event.ownRecipients.some(matches)))
+    const incoming=event.senderAccountId===peer&&event.peerAccountId===actor&&event.recipients.some(matches)
+    const identity=JSON.stringify([event.senderAccountId,event.senderDeviceId,event.eventId])
+    if(event.roomId!==context.roomId||event.activationId!==context.activationId||(!outgoing&&!incoming)||ids.has(identity)||event.sequence<=cursor||
+       event.content.device_id!==event.senderDeviceId||event.createdAt<context.activatedAt||event.expiresAt!==event.createdAt+EXPERIMENTAL_MESSAGE_RETENTION_MS||
+       event.expiresAt<=now||event.createdAt>event.queuedAt||event.queuedAt>now+60000||Math.abs(event.queuedAt-event.proof.timestamp)>60000)throw Error("Unexpected direct ciphertext event.")
+    ids.add(identity);cursor=event.sequence
+  }
+  if(page.nextAfter!==cursor||(page.hasMore&&!page.events.length))throw Error("Invalid direct history cursor.")
+  return page
 }

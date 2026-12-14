@@ -5,7 +5,8 @@ export const chatEncryptionStatusSchema=z.object({
   mode:z.enum(["legacy","reserved"]),
   encryptionActive:z.literal(false),
   experimentAvailable:z.boolean(),
-}).strict()
+  directPilot:z.object({activationId:z.string().regex(/^[a-f0-9]{32}$/)}).strict().optional(),
+}).strict().refine(s=>!s.directPilot||(s.mode==="reserved"&&!s.experimentAvailable),"Invalid direct pilot mode")
 export type ChatEncryptionStatus=z.infer<typeof chatEncryptionStatusSchema>
 
 export async function fetchChatEncryptionStatus(chatId:string,signal?:AbortSignal):Promise<ChatEncryptionStatus>{

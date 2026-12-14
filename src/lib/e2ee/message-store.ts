@@ -182,7 +182,7 @@ export async function getDirectEncryptedRoomContext(origin:string,actor:string,p
   const key=conversationPolicyKey(chatId)
   const [raw,ttl]=await Promise.all([db.get(key),db.ttl(key)])
   const policy=decodeDirectPolicy(raw,origin,actor,peer,authorization.generation)
-  return policy&&ttl===-1?{peerAccountId:peer,generation:policy.generation,roomId:policy.roomId,activationId:policy.activationId}:null
+  return policy&&ttl===-1?{peerAccountId:peer,generation:policy.generation,roomId:policy.roomId,activationId:policy.activationId,activatedAt:policy.activatedAt}:null
 }
 
 export async function processDirectEncryptedMessage(actor:string,version:number,origin:string,request:DirectMessageRequest){
@@ -222,6 +222,11 @@ async function processCiphertext(actor:string,version:number,origin:string,reque
     const page=body as {events?:unknown;nextAfter?:number;hasMore?:boolean}
     if(page.events && !Array.isArray(page.events) && Object.keys(page.events).length===0) page.events=[]
     if(!Array.isArray(page.events)||!Number.isSafeInteger(page.nextAfter)||typeof page.hasMore!=="boolean") throw new Error("Invalid experimental history response")
+    // Redis cjson serializes a signed empty sibling array as {}. Restore
+    // only that exact empty representation, never missing or nonempty data.
+    for(const event of page.events){
+      if(event&&typeof event==="object"&&event.ownRecipients&&typeof event.ownRecipients==="object"&&!Array.isArray(event.ownRecipients)&&Object.keys(event.ownRecipients).length===0)event.ownRecipients=[]
+    }
   }
   return {status:Number(status),body}
 }

@@ -42,3 +42,18 @@ test("direct signatures and recipient scope cannot be substituted for experiment
   assert.equal(c.directMessageRequestSchema.safeParse(missing).success,false);
   assert.equal(p.verifyDirectMessage(origin,"alice",2,valid,{...own,revokedAt:now},policy,now),false);
 });
+
+
+test("direct history is strictly activation-scoped with explicit sibling audiences",()=>{
+  const now=Date.now(),key=n=>Buffer.alloc(32,n).toString("base64").replace(/=+$/,"");
+  const own={deviceId:"alice-device",ed25519:key(1),curve25519:key(2)},peer={deviceId:"bob-device",ed25519:key(3),curve25519:key(4)};
+  const activationId="a".repeat(32),generation="b".repeat(64),roomId=p.directRoomFor("https://fixture.example","alice","bob",generation,activationId);
+  const context=c.directRoomContextSchema.parse({peerAccountId:"bob",generation,roomId,activationId,activatedAt:now-1000});
+  const event={eventId:"c".repeat(32),roomId,activationId,senderAccountId:"bob",peerAccountId:"alice",senderDeviceId:peer.deviceId,content:{algorithm:"m.megolm.v1.aes-sha2",ciphertext:"YQ",device_id:peer.deviceId,sender_key:peer.curve25519,session_id:key(5)},recipients:[own],ownRecipients:[],createdAt:now,queuedAt:now,expiresAt:now+m.EXPERIMENTAL_MESSAGE_RETENTION_MS,sequence:1,fingerprint:"d".repeat(64),proof:{authVersion:3,timestamp:now,nonce:"e".repeat(64),signature:Buffer.alloc(64).toString("base64").replace(/=+$/,"")}};
+  const check=e=>c.validateDirectHistory({events:[e],nextAfter:1,hasMore:false},context,"alice","bob",own,0,now);
+  assert.equal(check(event).events.length,1);
+  assert.equal(c.reconstructDirectSend(event).activationId,activationId);
+  assert.deepEqual(c.reconstructDirectSend(event).ownRecipients,[]);
+  for(const change of [{activationId:"f".repeat(32)},{ownRecipients:undefined},{ownRecipients:{}},{recipients:[peer]},{createdAt:now-1001,expiresAt:now-1001+m.EXPERIMENTAL_MESSAGE_RETENTION_MS},{roomId:ep.experimentalRoomFor("https://fixture.example","alice","bob",generation)}])assert.throws(()=>check({...event,...change}));
+  assert.throws(()=>m.validateExperimentalHistory({events:[event],nextAfter:1,hasMore:false},roomId,"alice","bob",own,0,now));
+});

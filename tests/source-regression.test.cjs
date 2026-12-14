@@ -1141,7 +1141,7 @@ test("experimental ciphertext delivery uses only an account-scoped wakeup and bo
   assert.match(ui,/window\.setInterval\(schedule,30000\)/);
   assert.match(ui,/owner\.abort\(\)/);
   assert.match(ui,/inFlight\.current/);
-  assert.match(ui,/ActiveExperimentalConversation key=\{JSON\.stringify\(\[identity,props\.peerId\]\)\}/);
+  assert.match(ui,/ActiveExperimentalConversation key=\{JSON\.stringify\(\[identity,props\.peerId,props\.directActivationId\|\|"test"\]\)\}/);
 });
 
 
@@ -1256,4 +1256,17 @@ test("direct ciphertext pilot uses an independent room and atomic persistent pol
   assert.match(store,/redis\.call\("TTL",KEYS\[11\]\)~=-1/);
   assert.match(store,/e2ee:direct-messages:/);
   assert.match(policy,/!chatplus-direct-/);
+});
+
+
+test("reserved direct pilot mounts only activation-scoped ciphertext composer",()=>{
+  const chat=read("src/components/Chat/index.tsx");
+  const browser=read("src/lib/e2ee/browser-enrollment.ts");
+  const route=read("src/app/api/e2ee/conversation-status/route.ts");
+  assert.match(chat,/reserved\.current&&status\?\.mode==="reserved"&&!unavailable&&status\.directPilot/);
+  assert.match(chat,/directActivationId=\{status\.directPilot\.activationId\}/);
+  assert.match(route,/reserved&&origin&&peer&&process\.env\.E2EE_DIRECT_CIPHERTEXT_PILOT_ENABLED==="true"/);
+  assert.match(browser,/direct\?"direct-message-out":"test-message-out"/);
+  assert.match(browser,/direct\?validateDirectHistory/);
+  assert.match(browser,/directMessageStatement\(location\.origin,actor,version,proof\)/);
 });

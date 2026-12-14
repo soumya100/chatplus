@@ -651,6 +651,10 @@ function DirectConversation(props:ChatProps){
     if(!next||reserved.current)throw new Error("Conversation security status blocks plaintext transmission.")
     requireLegacyMode(next)
   },[refresh])
+  // A reserved pilot can mount only the isolated ciphertext composer.
+  // If its flag or validated policy disappears, the existing latch still
+  // blocks every legacy action and queued plaintext message.
+  if(reserved.current&&status?.mode==="reserved"&&!unavailable&&status.directPilot)return <ExperimentalConversation key={JSON.stringify([chatId,status.directPilot.activationId])} accountId={sessionId} peerId={chatPartner.id} peerName={chatPartner.name} directActivationId={status.directPilot.activationId}/>
   if(reserved.current||!status||unavailable)return <section className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 px-6 text-center" aria-label="Conversation security status">
     <p className="text-sm font-semibold">{reserved.current?"Conversation reserved for encryption":unavailable?"Conversation security status unavailable":"Checking conversation security"}</p>
     <p className="max-w-md text-xs text-gray-500 dark:text-gray-400">{reserved.current?"Plaintext messaging and legacy history are disabled here. Encrypted chat activation is not available.":"Messaging is paused until the current security status can be verified. Existing queued messages are retained."}</p>

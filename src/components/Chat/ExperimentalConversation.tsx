@@ -9,15 +9,15 @@ import Link from "next/link"
 import {inspectExperimentalComposer,readExperimentalMessages,sendExperimentalMessage,type TestMessageView} from "@/lib/e2ee/browser-enrollment"
 import {matchesPendingDraft,type ExperimentalComposerState} from "@/lib/e2ee/experimental-composer-state"
 
-type Props={accountId:string;peerId:string;peerName:string}
+type Props={accountId:string;peerId:string;peerName:string;directActivationId?:string}
 export default function ExperimentalConversation(props:Props){
   const {data:session,status}=useSession()
   const user=session?.user
   const identity=status==="authenticated"&&user?.id===props.accountId?sasSessionIdentity(user.id,user.authVersion,user.authenticatedAt,user.mfaPending??false):null
   if(!identity)return <p role="status" className="p-4 text-sm">Encrypted test session unavailable.</p>
-  return <ActiveExperimentalConversation key={JSON.stringify([identity,props.peerId])} {...props}/>
+  return <ActiveExperimentalConversation key={JSON.stringify([identity,props.peerId,props.directActivationId||"test"])} {...props}/>
 }
-function ActiveExperimentalConversation({accountId,peerId,peerName}:Props){
+function ActiveExperimentalConversation({accountId,peerId,peerName,directActivationId}:Props){
   const [messages,setMessages]=useState<TestMessageView[]>([])
   const [draft,setDraft]=useState("")
   const [composer,setComposer]=useState<ExperimentalComposerState>({kind:"blocked",reason:"Checking encrypted composer readiness…"})
@@ -37,9 +37,9 @@ function ActiveExperimentalConversation({accountId,peerId,peerName}:Props){
     inFlight.current=true
     setBusy(true)
     try{
-      const next=await readExperimentalMessages(accountId,peerId,AbortSignal.any([owner.signal,AbortSignal.timeout(15000)]))
+      const next=await readExperimentalMessages(accountId,peerId,AbortSignal.any([owner.signal,AbortSignal.timeout(15000)]),directActivationId)
       if(lifecycle.current===owner&&!owner.signal.aborted)setMessages(next)
-      const readiness=await inspectExperimentalComposer(accountId,peerId,AbortSignal.any([owner.signal,AbortSignal.timeout(15000)]))
+      const readiness=await inspectExperimentalComposer(accountId,peerId,AbortSignal.any([owner.signal,AbortSignal.timeout(15000)]),directActivationId)
       if(lifecycle.current===owner&&!owner.signal.aborted){
         setComposer(readiness)
         if(matchesPendingDraft(readiness,attempt.current)){
@@ -56,7 +56,7 @@ function ActiveExperimentalConversation({accountId,peerId,peerName}:Props){
         setError("Encrypted test history or readiness unavailable. Retry after checking your device and session.")
       }
     }finally{inFlight.current=false;if(lifecycle.current===owner&&!owner.signal.aborted)setBusy(false)}
-  },[accountId,peerId])
+  },[accountId,peerId,directActivationId])
   useEffect(()=>{
     const owner=new AbortController()
     lifecycle.current=owner
@@ -101,7 +101,7 @@ function ActiveExperimentalConversation({accountId,peerId,peerName}:Props){
     setNotice("")
     setError("")
     try{
-      const result=await sendExperimentalMessage(accountId,peerId,action==="send"?draft:undefined,{eventId,signal:AbortSignal.any([owner.signal,AbortSignal.timeout(20000)])})
+      const result=await sendExperimentalMessage(accountId,peerId,action==="send"?draft:undefined,{eventId,directActivationId,signal:AbortSignal.any([owner.signal,AbortSignal.timeout(20000)])})
       if(lifecycle.current===owner&&!owner.signal.aborted){
         setNotice(result)
         if(action==="send"){setDraft("");attempt.current=null;setUncertain(false)}
@@ -116,8 +116,8 @@ function ActiveExperimentalConversation({accountId,peerId,peerName}:Props){
   }
   return <section aria-label="Experimental encrypted conversation" className="flex min-h-0 flex-1 flex-col overflow-hidden bg-slate-50 dark:bg-zinc-950">
     <header className="shrink-0 space-y-1 border-b border-indigo-200 px-4 py-3 dark:border-indigo-900">
-      <p className="text-sm font-semibold">Encrypted test conversation with {peerName}</p>
-      <p className="text-xs text-gray-600 dark:text-gray-300">Synthetic test text only. This isolated history is not the normal conversation. Compare devices and exchange a test room key in <Link href="/dashboard/security" className="font-semibold text-indigo-600 underline dark:text-indigo-300">Security settings</Link> first. Real chat encryption is inactive. Open test history refreshes on content-free realtime hints and every 30 seconds while visible.</p>
+      <p className="text-sm font-semibold">{directActivationId?"Reserved direct ciphertext pilot":"Encrypted test conversation"} with {peerName}</p>
+      <p className="text-xs text-gray-600 dark:text-gray-300">{directActivationId?"Restricted pilot only: synthetic text, seven-day retention and a 64-message limit. No production cutover or supported key rotation yet. ":"Synthetic test text only. This isolated history is not the normal conversation. "} Compare devices and exchange a test room key in <Link href="/dashboard/security" className="font-semibold text-indigo-600 underline dark:text-indigo-300">Security settings</Link> first. {directActivationId?"Plaintext remains blocked. Pilot history refreshes every 30 seconds while visible.":"Real chat encryption is inactive. Open test history refreshes on content-free realtime hints and every 30 seconds while visible."}</p>
     </header>
     <div aria-label="Encrypted test history" className="min-h-0 flex-1 space-y-3 overflow-auto px-4 py-4">
       {!messages.length&&<p className="text-center text-xs text-gray-500">Retrieve test history to decrypt locally.</p>}
@@ -130,13 +130,13 @@ function ActiveExperimentalConversation({accountId,peerId,peerName}:Props){
       {error&&<p role="alert" className="text-xs text-rose-600 dark:text-rose-300">{error}</p>}
       {notice&&<p role="status" className="text-xs text-gray-600 dark:text-gray-300">{notice}</p>}
       <div role="status" className="rounded-lg border px-3 py-2 text-xs dark:border-zinc-700">
-        {composer.kind==="ready"?"Ready for encrypted test text.":composer.kind==="retry"?"An encrypted message is pending. Retry the exact saved ciphertext before composing another.":composer.reason}
+        {composer.kind==="ready"?(directActivationId?"Ready for synthetic direct pilot text.":"Ready for encrypted test text."):composer.kind==="retry"?"An encrypted message is pending. Retry the exact saved ciphertext before composing another.":composer.reason}
       </div>
       {uncertain&&<p role="alert" className="text-xs text-amber-700 dark:text-amber-300">Delivery of this draft is uncertain. Review history and pending status before editing it or starting a new message.</p>}
       <div className="flex items-center justify-between"><label htmlFor="main-chat-test-message" className="block text-xs font-semibold">Synthetic test message</label><span className="text-xs text-gray-500">{draft.length}/500</span></div>
       <textarea id="main-chat-test-message" autoComplete="off" required maxLength={500} rows={2} value={draft} disabled={busy||composer.kind==="retry"} onChange={e=>{setDraft(e.target.value);attempt.current=null;setUncertain(false)}} className="w-full rounded-xl border border-gray-300 bg-transparent p-3 text-sm dark:border-zinc-700"/>
       <div className="flex flex-wrap gap-2">
-        <button type="submit" disabled={busy||uncertain||composer.kind!=="ready"||!draft.trim()} className="min-h-[44px] rounded-xl bg-indigo-600 px-4 text-sm font-semibold text-white disabled:opacity-50">Encrypt and send test message</button>
+        <button type="submit" disabled={busy||uncertain||composer.kind!=="ready"||!draft.trim()} className="min-h-[44px] rounded-xl bg-indigo-600 px-4 text-sm font-semibold text-white disabled:opacity-50">{directActivationId?"Encrypt and send pilot message":"Encrypt and send test message"}</button>
         <button type="button" disabled={busy||composer.kind!=="retry"} onClick={()=>void act("retry")} className="min-h-[44px] rounded-xl border px-3 text-xs font-semibold disabled:opacity-50">Retry encrypted message</button>
         <button type="button" disabled={busy} onClick={()=>void act("history")} className="min-h-[44px] rounded-xl border px-3 text-xs font-semibold disabled:opacity-50">Retrieve and decrypt history</button>
       </div>

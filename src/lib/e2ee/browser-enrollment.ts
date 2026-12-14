@@ -10,7 +10,7 @@ import { SESSION_CHALLENGE_TYPE,SESSION_RECEIPT_TYPE,SESSION_CHALLENGE_TTL_MS,se
 import { roomKeyRecoveryDecision,type RoomKeyPacketProgress,type RoomKeyBatchStage } from "./room-key-recovery"
 import {prepareNativeOlmClaim,type OlmClaimIntent} from "./olm-claim-recovery"
 import {experimentalComposerState,type ExperimentalComposerState} from "./experimental-composer-state"
-import {directRoomInput} from "./direct-message-contract"
+import {directRoomInput,directRoomContextSchema,directMessageRequestSchema,directMessageStatement,directMessageIdentity,reconstructDirectSend,validateDirectHistory,type DirectRoomContext,type DirectMessageProof,type DirectHistoryEvent} from "./direct-message-contract"
 import { DEVICE_PROBE_TYPE, DEVICE_EVENT_RETENTION_MS, deviceProbeContent, deviceEventStatement, deviceEventIdentity, deviceEventRequestSchema, validateDeviceInbox, reconstructSendProof, olmEventContent, extractOlmEnvelope, validateMultiAccountRoomKeyPackets, validateTestRoomKey, validateDirectPreparationRoomKey, type DeviceEventProof, type DeviceEnvelope, type QueuedDeviceEvent } from "./device-event-contract"
 
 type LocalDevice = { scope: string; deviceId: string; storeSecret: string }
@@ -700,6 +700,15 @@ async function directPreparationContext(machine:Machine,scope:string,identity:En
   const roomId="!chatplus-direct-"+await sha256Text(directRoomInput(location.origin,accountId,target,generation,activationId))+":chatplus.invalid"
   return {activationId,roomId,generation,readinessEpoch:consent.readinessEpoch}
 }
+async function activeDirectRoomContext(accountId:string,target:string,activationId:string,generation:string,signal?:AbortSignal):Promise<DirectRoomContext>{
+  const response=await fetch("/api/e2ee/direct-messages?peerAccountId="+encodeURIComponent(target),{credentials:"same-origin",cache:"no-store",signal})
+  if(!response.ok)throw Error("Direct encrypted transport unavailable.")
+  const context=directRoomContextSchema.parse(await response.json())
+  const expected="!chatplus-direct-"+await sha256Text(directRoomInput(location.origin,accountId,target,generation,activationId))+":chatplus.invalid"
+  if(accountId===target||context.peerAccountId!==target||context.generation!==generation||context.activationId!==activationId||context.roomId!==expected||context.activatedAt>Date.now())throw Error("Direct room identity changed.")
+  signal?.throwIfAborted()
+  return context
+}
 type RoomKeyBatch = {
   version: 2
   stage: RoomKeyBatchStage
@@ -854,9 +863,24 @@ async function experimentalMessageRequest(machine:Machine,scope:string,actor:str
   return reply
 }
 
+async function directCiphertextRequest(machine:Machine,scope:string,actor:string,version:number,identity:EnrollmentPublicIdentity,context:DirectRoomContext,action:"send"|"history",fields:Partial<PendingTestMessage>&{after?:number},signal?:AbortSignal){
+  signal?.throwIfAborted()
+  if(!Number.isSafeInteger(version)||version<0)throw Error("Invalid device session.")
+  const sdk=await import("@matrix-org/matrix-sdk-crypto-wasm")
+  const proof:DirectMessageProof={action,deviceId:identity.deviceId,peerAccountId:context.peerAccountId,roomId:context.roomId,activationId:context.activationId,timestamp:Date.now(),nonce:hex(crypto.getRandomValues(new Uint8Array(32))),...fields}
+  const signature=(await machine.sign(directMessageStatement(location.origin,actor,version,proof))).getSignature(new sdk.UserId("@u_"+scope+":chatplus.invalid"),new sdk.DeviceKeyId("ed25519:"+identity.deviceId))
+  if(!signature)throw Error("Unable to sign direct ciphertext.")
+  const signed=directMessageRequestSchema.parse({...proof,signature:signature.toBase64()})
+  const response=await fetch("/api/e2ee/direct-messages",{method:"POST",credentials:"same-origin",cache:"no-store",headers:{"Content-Type":"application/json"},body:JSON.stringify(signed),signal})
+  if(!response.ok)throw Error("Direct encrypted transport request failed.")
+  const result=await response.json()
+  signal?.throwIfAborted()
+  return result
+}
+
 // A new send requires a completed room-key fanout marker. A retry must
 // explicitly reuse the exact journalled ciphertext and event ID, not new text.
-export async function inspectExperimentalComposer(accountId:string,target:string,signal?:AbortSignal):Promise<ExperimentalComposerState>{
+export async function inspectExperimentalComposer(accountId:string,target:string,signal?:AbortSignal,directActivationId?:string):Promise<ExperimentalComposerState>{
   const result=await withRegisteredBrowser(accountId,async(scope,identity,devices,machine,version)=>{
     await assertOlmClaimSettled(scope,identity.deviceId,target)
     await assertOlmClaimSettled(scope,identity.deviceId,accountId)
@@ -864,17 +888,21 @@ export async function inspectExperimentalComposer(accountId:string,target:string
     if(!directory.devices.length||directory.devices.some(d=>d.comparison!=="matched"))return {kind:"blocked",reason:"Compare every active peer device in Security settings."} as const
     const peer=recipientSnapshot(directory.devices)
     const siblings=await comparedSiblingSnapshot(scope,identity,devices)
-    const roomId=directory.context.roomId
-    const pending=await journalRead<PendingTestMessage>(JSON.stringify(["test-message-out",scope,identity.deviceId,target,roomId]))
-    const marker=await journalRead<TestSessionMarker>(JSON.stringify(["test-session",scope,identity.deviceId,target,roomId]))
+    const direct=directActivationId?await activeDirectRoomContext(accountId,target,directActivationId,directory.context.generation,signal):null
+    const roomId=direct?.roomId||directory.context.roomId
+    const pending=await journalRead<PendingTestMessage>(JSON.stringify([direct?"direct-message-out":"test-message-out",scope,identity.deviceId,target,roomId]))
+    const marker=await journalRead<TestSessionMarker>(JSON.stringify([direct?"direct-preparation-session":"test-session",scope,identity.deviceId,target,roomId]))
     signal?.throwIfAborted()
-    if(await experimentalRoomId(accountId,target,signal)!==roomId)throw new Error("Conversation changed.")
+    if(direct){
+      if(pending&&(!pending.ownRecipients||pending.createdAt<direct.activatedAt))return {kind:"blocked",reason:"Pending ciphertext is not valid for this cutover."} as const
+      await activeDirectRoomContext(accountId,target,direct.activationId,direct.generation,signal)
+    }else if(await experimentalRoomId(accountId,target,signal)!==roomId)throw new Error("Conversation changed.")
     return experimentalComposerState({identity,peer,siblings,pending,marker,now:Date.now(),retentionMs:EXPERIMENTAL_MESSAGE_RETENTION_MS})
   },Boolean(signal),signal)
   signal?.throwIfAborted()
   return result??{kind:"blocked",reason:"Register this browser in Security settings."}
 }
-export async function sendExperimentalMessage(accountId:string,target:string,text?:string,options?:{signal?:AbortSignal;eventId?:string}){
+export async function sendExperimentalMessage(accountId:string,target:string,text?:string,options?:{signal?:AbortSignal;eventId?:string;directActivationId?:string}){
   const signal=options?.signal
   signal?.throwIfAborted()
   const result=await withRegisteredBrowser(accountId,async(scope,identity,_devices,machine,version)=>{
@@ -888,12 +916,15 @@ export async function sendExperimentalMessage(accountId:string,target:string,tex
     const siblings:PeerDevice[]=_devices.filter(d=>d.revokedAt===null&&d.deviceId!==identity.deviceId).map(d=>({...d,comparison:comparisonStatus(d,pins.find(p=>p.deviceId===d.deviceId))}))
     if(siblings.some(d=>d.comparison!=="matched"))throw new Error("Compare every active sibling device first.")
     const ownSnapshot=recipientSnapshot(siblings)
-    const roomId=directory.context.roomId
-    const key=JSON.stringify(["test-message-out",scope,identity.deviceId,target,roomId])
+    const direct=options?.directActivationId?await activeDirectRoomContext(accountId,target,options.directActivationId,directory.context.generation,signal):null
+    const roomId=direct?.roomId||directory.context.roomId
+    const key=JSON.stringify([direct?"direct-message-out":"test-message-out",scope,identity.deviceId,target,roomId])
+    const markerKey=JSON.stringify([direct?"direct-preparation-session":"test-session",scope,identity.deviceId,target,roomId])
     let pending=await journalRead<PendingTestMessage>(key)
     if(pending&&text!==undefined) throw new Error("An encrypted message is pending. Use retry before composing another.")
     if(!pending&&text===undefined) return "No pending encrypted message."
-    const marker=await journalRead<TestSessionMarker>(JSON.stringify(["test-session",scope,identity.deviceId,target,roomId]))
+    const marker=await journalRead<TestSessionMarker>(markerKey)
+    if(direct&&pending&&(!pending.ownRecipients||pending.createdAt<direct.activatedAt))throw Error("Pending ciphertext is not valid for this cutover.")
     const readiness=experimentalComposerState({identity,peer:snapshot,siblings:ownSnapshot,pending,marker,now:Date.now(),retentionMs:EXPERIMENTAL_MESSAGE_RETENTION_MS})
     if(readiness.kind==="blocked")throw new Error(readiness.reason)
     signal?.throwIfAborted()
@@ -903,9 +934,9 @@ export async function sendExperimentalMessage(accountId:string,target:string,tex
       const body=testMessageContent.parse({msgtype:"m.text",body:text?.trim(),chatplus_event_id:eventId})
       const content=megolmCiphertextSchema.parse(JSON.parse(await machine.encryptRoomEvent(new sdk.RoomId(roomId),"m.room.message",JSON.stringify(body))))
       if(content.session_id!==marker.sessionId||content.device_id!==identity.deviceId||content.sender_key!==identity.curve25519){
-        await journalUpdate([[JSON.stringify(["test-session",scope,identity.deviceId,target,roomId]),undefined]])
-        await readinessMaintenance(machine,scope,accountId,version,identity,target,directory.context.generation,"invalidate")
-        throw new Error("SDK session changed. Rotate the test room key before sending.")
+        await journalUpdate([[markerKey,undefined]])
+        if(!direct)await readinessMaintenance(machine,scope,accountId,version,identity,target,directory.context.generation,"invalidate")
+        throw new Error(direct?"Direct session changed. Pilot sending is paused pending supported key recovery.":"SDK session changed. Rotate the test room key before sending.")
       }
       pending={eventId,createdAt:Date.now(),recipients:snapshot,ownRecipients:ownSnapshot,content}
       await journalWrite(key,pending)
@@ -915,31 +946,32 @@ export async function sendExperimentalMessage(accountId:string,target:string,tex
     // Once native encryption has advanced, persist its ciphertext even when
     // the UI aborts. Never re-encrypt a possibly committed send on retry.
     signal?.throwIfAborted()
-    const reply=await experimentalMessageRequest(machine,scope,accountId,version,identity,target,roomId,"send",pending,signal)
+    const reply=direct?await directCiphertextRequest(machine,scope,accountId,version,identity,direct,"send",pending,signal):await experimentalMessageRequest(machine,scope,accountId,version,identity,target,roomId,"send",pending,signal)
     if(reply.eventId!==pending.eventId||!Number.isSafeInteger(reply.sequence)||reply.sequence<1||typeof reply.duplicate!=="boolean") throw new Error("Invalid encrypted message receipt.")
     await journalWrite(key,undefined)
-    return "Encrypted test message accepted. Recipient decryption is not confirmed."
+    return direct?"Direct pilot ciphertext accepted. Recipient decryption is not confirmed.":"Encrypted test message accepted. Recipient decryption is not confirmed."
   },Boolean(signal),signal)
   if(result===null) throw new Error("Register this browser first.")
   return result
 }
 
-async function verifyHistorySignature(event:ExperimentalHistoryEvent,signingKey:string){
-  const signed=reconstructExperimentalSend(event)
-  const statement=experimentalMessageStatement(location.origin,event.senderAccountId,event.proof.authVersion,signed)
+async function verifyHistorySignature(event:ExperimentalHistoryEvent|DirectHistoryEvent,signingKey:string){
+  const direct="activationId" in event
+  const statement=direct?directMessageStatement(location.origin,event.senderAccountId,event.proof.authVersion,reconstructDirectSend(event)):experimentalMessageStatement(location.origin,event.senderAccountId,event.proof.authVersion,reconstructExperimentalSend(event))
   const key=await crypto.subtle.importKey("raw",decodeB64(signingKey),{name:"Ed25519"},false,["verify"])
   if(!await crypto.subtle.verify("Ed25519",key,decodeB64(event.proof.signature),new TextEncoder().encode(statement))) throw new Error("Encrypted message signature mismatch.")
-  const hash=hex(new Uint8Array(await crypto.subtle.digest("SHA-256",new TextEncoder().encode(experimentalMessageIdentity(location.origin,event.senderAccountId,signed)))))
+  const hash=hex(new Uint8Array(await crypto.subtle.digest("SHA-256",new TextEncoder().encode(direct?directMessageIdentity(location.origin,event.senderAccountId,reconstructDirectSend(event)):experimentalMessageIdentity(location.origin,event.senderAccountId,reconstructExperimentalSend(event))))))
   if(hash!==event.fingerprint) throw new Error("Encrypted message fingerprint mismatch.")
 }
 
 // Fetch a bounded history afresh. Decrypted text is returned only to the
 // visible React state, never persisted, sent to telemetry or server search.
-export async function readExperimentalMessages(accountId:string,target:string,signal?:AbortSignal):Promise<TestMessageView[]>{
+export async function readExperimentalMessages(accountId:string,target:string,signal?:AbortSignal,directActivationId?:string):Promise<TestMessageView[]>{
   const result=await withRegisteredBrowser(accountId,async(scope,identity,_devices,machine,version)=>{
     const sdk=await import("@matrix-org/matrix-sdk-crypto-wasm")
     const directory=await queryPeer(machine,scope,identity,accountId,version,target,signal)
-    const roomId=directory.context.roomId
+    const direct=directActivationId?await activeDirectRoomContext(accountId,target,directActivationId,directory.context.generation,signal):null
+    const roomId=direct?.roomId||directory.context.roomId
     const ownUser="@u_"+scope+":chatplus.invalid"
     const pins=await readPins(scope,identity.deviceId)
     const active=_devices.filter(d=>d.revokedAt===null)
@@ -955,13 +987,13 @@ export async function readExperimentalMessages(accountId:string,target:string,si
     const seen=new Set<string>()
     let after=0
     for(let i=0;i<4;i++){
-      const raw=await experimentalMessageRequest(machine,scope,accountId,version,identity,target,roomId,"history",{after},signal)
-      const page=validateExperimentalHistory(raw,roomId,accountId,target,identity,after)
+      const raw=direct?await directCiphertextRequest(machine,scope,accountId,version,identity,direct,"history",{after},signal):await experimentalMessageRequest(machine,scope,accountId,version,identity,target,roomId,"history",{after},signal)
+      const page=direct?validateDirectHistory(raw,direct,accountId,target,identity,after):validateExperimentalHistory(raw,roomId,accountId,target,identity,after)
       for(const event of page.events){
         signal?.throwIfAborted()
         const outgoing=event.senderAccountId===accountId
         const sender=outgoing?(event.senderDeviceId===identity.deviceId?identity:comparedSiblings.find(d=>d.deviceId===event.senderDeviceId)):directory.devices.find(d=>d.deviceId===event.senderDeviceId&&d.comparison==="matched")
-        const view:TestMessageView={id:JSON.stringify([event.senderAccountId,event.senderDeviceId,event.eventId]),sequence:event.sequence,createdAt:event.createdAt,outgoing,body:null,status:"unavailable"}
+        const view:TestMessageView={id:JSON.stringify([...(direct?[direct.activationId]:[]),event.senderAccountId,event.senderDeviceId,event.eventId]),sequence:event.sequence,createdAt:event.createdAt,outgoing,body:null,status:"unavailable"}
         if(seen.has(view.id)) throw new Error("Duplicate encrypted history identity.")
         seen.add(view.id)
         try{
@@ -985,7 +1017,8 @@ export async function readExperimentalMessages(accountId:string,target:string,si
       }
       after=page.nextAfter
       if(!page.hasMore){
-        if(await experimentalRoomId(accountId,target,signal)!==roomId)throw new Error("Experimental room changed. Refresh to retry.")
+        if(direct)await activeDirectRoomContext(accountId,target,direct.activationId,direct.generation,signal)
+        else if(await experimentalRoomId(accountId,target,signal)!==roomId)throw new Error("Experimental room changed. Refresh to retry.")
         return views
       }
     }
