@@ -2122,3 +2122,35 @@ test("unindexed v1 ciphertext recovery requires explicit approval and preserves 
   assert.ok(Math.abs(Number(await redis(["PTTL",seq]))-ttlAfter)<1000);
   assert.equal(await call("inspect"),"already-v2");
 });
+
+test("legacy inventory atomically reads both aliases and refuses reserved or oversized histories",{skip:!enabled},async()=>{
+  await redis(["FLUSHDB"]);
+  const script=lua("scripts/audit-staging-legacy-history.cjs","legacyInventoryAtomic");
+  const keys=["staging:policy","staging:generation","staging:friends:a","staging:friends:b","staging:history:a","staging:history:b","staging:outbox:a","staging:outbox:b","staging:watermark"];
+  const [policy,g,a,b,h1,h2,o1,o2,watermark]=keys;
+  const gen="a".repeat(64),now=Date.now(),score=String(now-1000);
+  const first=JSON.stringify({id:"one",senderId:"alice",receiverId:"bob",text:"synthetic",timestamp:Number(score)});
+  const second=JSON.stringify({id:"two",senderId:"bob",receiverId:"alice",text:"synthetic",timestamp:Number(score)});
+  const call=(override=keys)=>evalLua(script,override,["alice","bob"]);
+  await redis(["SET",g,gen]);await redis(["SADD",a,"bob"]);await redis(["SADD",b,"alice"]);
+  await redis(["ZADD",h1,score,first]);await redis(["ZADD",h2,score,second]);
+  await redis(["ZADD",o1,score,"fixture-delivery"]);
+  await redis(["SET",watermark,String(now+60000)]);
+  const response=(await call()).split("\n");
+  assert.deepEqual(response.slice(0,7),["1",gen,first+","+score,second+","+score,"1","0",String(now+60000)]);
+  assert.ok(Number(response[7])>=now);
+  assert.equal(await redis(["ZCARD",h1]),"1");
+  assert.equal(await redis(["ZCARD",h2]),"1");
+  assert.equal(await redis(["ZCARD",o1]),"1");
+  await redis(["SET",policy,"reserved"]);
+  assert.equal(await call(),"0");
+  await redis(["DEL",policy]);
+  await redis(["SREM",b,"alice"]);
+  assert.equal(await call(),"0");
+  await redis(["SADD",b,"alice"]);
+  assert.equal(await call(["production:policy",...keys.slice(1)]),"0");
+  await evalLua("for i=1,127 do redis.call('ZADD',KEYS[1],i,'fixture-'..i) end;return 1",[h1],[]);
+  assert.equal(await call(),"2\n128\n1");
+  assert.equal(await redis(["ZCARD",h1]),"128");
+  assert.equal(await redis(["EXISTS",policy]),"0");
+});
