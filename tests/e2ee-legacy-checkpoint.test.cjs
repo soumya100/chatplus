@@ -45,6 +45,7 @@ test("durable capture is explicit, concurrent, idempotent and never overwrites s
   const file=path.join(dir,files[0]),before=await fs.readFile(file,"utf8");
   assert.equal((await fs.stat(file)).mode&0o077,0);
   assert.equal((await run(e,redis())).state,"matched");
+  await assert.rejects(run({...capture,E2EE_LEGACY_INVENTORY_HMAC_KEY:"c".repeat(64)},redis()));
   assert.equal((await run(capture,redis())).state,"already-captured");
   assert.equal((await run(capture,redis("changed"))).state,"source-changed");
   assert.equal((await run(e,redis(undefined,now+2000))).state,"classification-changed");
