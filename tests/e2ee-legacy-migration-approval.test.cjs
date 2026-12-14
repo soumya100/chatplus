@@ -25,7 +25,7 @@ function fixture(){
   const batch={origin,participants:pairs.map(p=>p.identity),generation,activationId,roomId,migrationId:"c".repeat(32),checkpoint:"d".repeat(64),manifestDigest:"e".repeat(64),messageCount:2,challenge:"f".repeat(32),issuedAt:now-1000,expiresAt:now+60000};
   const current={...batch,participants:pairs.map(({identity:i})=>({accountId:i.accountId,authVersion:i.authVersion,devices:[{deviceId:i.deviceId,ed25519:i.ed25519,curve25519:i.curve25519,revokedAt:null}]}))};
   const approvals=pairs.map(({identity:i,privateKey})=>({accountId:i.accountId,deviceId:i.deviceId,signature:sign(null,Buffer.from(contract.legacyMigrationApprovalStatement(batch,i.accountId)),privateKey).toString("base64").replace(/=+$/,"")}));
-  return {batch,current,approvals};
+  return {batch,current,approvals,signBatch:value=>pairs.map(({identity:i,privateKey})=>({accountId:i.accountId,deviceId:i.deviceId,signature:sign(null,Buffer.from(contract.legacyMigrationApprovalStatement(value,i.accountId)),privateKey).toString("base64").replace(/=+$/,"")}))};
 }
 test("both current participants must independently sign the same scoped migration batch",()=>{
   const {batch,current,approvals}=fixture();
@@ -61,4 +61,46 @@ test("approval verification rejects revoked, changed, extra and duplicate device
   }
   assert.throws(()=>contract.legacyMigrationApprovalStatement(batch,"mallory"));
   assert.throws(()=>contract.legacyMigrationApprovalStatement({...batch,expiresAt:batch.issuedAt+120001},"alice"));
+});
+
+
+test("challenge wrapper generates its own nonce, checks signatures before Lua and reconciles exact consumption",async()=>{
+  const {batch,current,signBatch}=fixture(),calls=[];
+  const db={eval:async(script,keys,args)=>{calls.push({keys,args});return 1;},get:async()=>null};
+  const staging=load("staging-cutover-policy");
+  const store=load("legacy-migration-challenge-store",{
+    "../db":{db},
+    "./conversation-policy":load("conversation-policy"),
+    "./friendship-generation":load("friendship-generation"),
+    "./direct-message-policy":{directRoomFor:(origin,a,b,g,id)=>"!chatplus-direct-"+createHash("sha256").update(JSON.stringify(["chatplus-e2ee-direct-room-v1",origin,...[a,b].sort(),g,id])).digest("hex")+":chatplus.invalid"},
+    "./staging-cutover-policy":{stagingCutoverAllowed:(o,a,b)=>staging.stagingCutoverAllowed(o,a,b,env)},
+    "./legacy-migration-approval":contract,
+    "./legacy-migration-approval-policy":{verifyLegacyMigrationApprovals:(b,a,c)=>policy.verifyLegacyMigrationApprovals(b,a,c,Date.now(),env)},
+  });
+  const {challenge,issuedAt,expiresAt,...candidate}=batch;
+  const issued=await store.issueLegacyMigrationChallenge(candidate);
+  assert.ok(issued);
+  assert.match(issued.challenge,/^[a-f0-9]{32}$/);
+  assert.notEqual(issued.challenge,challenge);
+  assert.equal(issued.expiresAt-issued.issuedAt,120000);
+  assert.equal(calls[0].args[0],"issue");
+  assert.equal(calls[0].keys.length,9);
+  assert.equal(calls[0].keys[1],load("conversation-policy").conversationPolicyKey("alice--bob"));
+  const latest={...current,challenge:issued.challenge};
+  const signatures=signBatch(issued);
+  assert.equal(await store.consumeLegacyMigrationChallenge(issued,[signatures[0]],latest),false);
+  assert.equal(await store.consumeLegacyMigrationChallenge(issued,signatures,{...latest,checkpoint:"0".repeat(64)}),false);
+  assert.equal(calls.length,1);
+  assert.equal(await store.consumeLegacyMigrationChallenge(issued,signatures,latest),true);
+  assert.equal(calls[1].args[0],"consume");
+  assert.deepEqual(calls[1].keys,calls[0].keys);
+  assert.equal(calls[1].args[1],calls[0].args[1]);
+  db.get=async()=>calls[0].args[1];
+  assert.equal(await store.inspectLegacyMigrationChallenge(issued),"issued");
+  db.get=async()=>calls[0].args[1].replace("chatplus-legacy-approval-issued-v1:","chatplus-legacy-approval-consumed-v1:");
+  assert.equal(await store.inspectLegacyMigrationChallenge(issued),"consumed");
+  assert.equal(await store.inspectLegacyMigrationChallenge({...issued,challenge:"0".repeat(32)}),"unavailable");
+  assert.equal(calls.length,2,"inspection never consumes or reissues");
+  assert.equal(await store.issueLegacyMigrationChallenge({...candidate,roomId:"!chatplus-direct-"+"0".repeat(64)+":chatplus.invalid"}),null);
+  assert.equal(calls.length,2);
 });
