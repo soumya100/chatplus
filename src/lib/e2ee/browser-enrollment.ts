@@ -1721,3 +1721,60 @@ export function openExperimentalSas(accountId:string,target:string,targetId:stri
     },true,bounded()).then(result=>{if(!result&&!opened)reject(Error("Register this browser first."))}).catch(cause=>{if(!opened)reject(cause)}).finally(()=>{window.clearTimeout(timer);signal?.removeEventListener("abort",stop)})
   })
 }
+
+
+import {legacyMigrationApprovalStatement,legacyMigrationBatchSchema} from "./legacy-migration-approval"
+import {verifyLegacyReviewResponse} from "./legacy-migration-manifest"
+
+export type LegacyReview=Awaited<ReturnType<typeof verifyLegacyReviewResponse>>
+
+export async function reviewPilotHistory(accountId:string,target:string,activationId:string,signal:AbortSignal,confirmed?:LegacyReview){
+  const result=await withRegisteredBrowser(accountId,async(scope,identity,devices,machine,version)=>{
+    const directory=await queryPeer(machine,scope,identity,accountId,version,target,signal)
+    const direct=await activeDirectRoomContext(accountId,target,activationId,directory.context.generation,signal)
+    const peer=directory.devices[0]
+    if(devices.filter(d=>d.revokedAt===null).length!==1||directory.devices.length!==1||!peer||peer.comparison!=="matched")
+      throw Error("Single verified devices required.")
+    async function post(body:object){
+      signal.throwIfAborted()
+      const response=await fetch("/api/e2ee/legacy-migration-approval",{
+        method:"POST",credentials:"same-origin",cache:"no-store",redirect:"error",signal,
+        headers:{"Content-Type":"application/json"},body:JSON.stringify({...body,peerAccountId:target}),
+      })
+      if(!response.ok)throw Error("Review unavailable.")
+      return response.json()
+    }
+    const raw=await post({action:"review"})
+    // Only the server knows the peer session revision. Bind it across
+    // review and submit while checking both public keys independently.
+    const revision=legacyMigrationBatchSchema.parse(raw.batch).participants.find(p=>p.accountId===target)?.authVersion
+    if(revision===undefined)throw Error("Missing peer revision.")
+    const origin=location.origin
+    if(origin!=="https://chatplus-git-staging-soumya100s-projects.vercel.app")throw Error("Staging only.")
+    const context={origin,generation:direct.generation,activationId,roomId:direct.roomId,
+      self:{accountId,deviceId:identity.deviceId,curve25519:identity.curve25519,ed25519:identity.ed25519,authVersion:version},
+      peer:{accountId:target,deviceId:peer.deviceId,curve25519:peer.curve25519,ed25519:peer.ed25519,authVersion:revision}} as const
+    const current=await verifyLegacyReviewResponse(raw,context)
+    signal.throwIfAborted()
+    if(!confirmed)return current
+    const statement=legacyMigrationApprovalStatement(current.batch,accountId)
+    if(current.approvedByMe||confirmed.approvedByMe||legacyMigrationApprovalStatement(confirmed.batch,accountId)!==statement)
+      throw Error("Review changed.")
+    await verifyLegacyReviewResponse(confirmed,context)
+    const sdk=await import("@matrix-org/matrix-sdk-crypto-wasm")
+    const ensureLive=()=>{
+      signal.throwIfAborted()
+      if(document.hidden||Date.now()>=current.batch.expiresAt)throw Error("Review expired.")
+    }
+    ensureLive()
+    const signature=(await machine.sign(statement)).getSignature(new sdk.UserId("@u_"+scope+":chatplus.invalid"),new sdk.DeviceKeyId("ed25519:"+identity.deviceId))
+    if(!signature)throw Error("Signing unavailable.")
+    ensureLive()
+    const receipt=await verifyLegacyReviewResponse(await post({action:"approve",challenge:current.batch.challenge,
+      approval:{accountId,deviceId:identity.deviceId,signature:signature.toBase64()}}),context)
+    if(!receipt.approvedByMe||legacyMigrationApprovalStatement(receipt.batch,accountId)!==statement)throw Error("Review not confirmed.")
+    return receipt
+  },true,signal)
+  if(!result)throw Error("Registered browser required.")
+  return result
+}
