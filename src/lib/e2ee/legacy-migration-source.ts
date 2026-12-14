@@ -37,7 +37,7 @@ export async function prepareLegacySourceManifest(scope:SourceScope,raw:unknown,
       const source=JSON.parse(rows[i])
       if(!source||typeof source!=="object"||!((source.senderId===a&&source.receiverId===b)||(source.senderId===b&&source.receiverId===a))||
          String(source.timestamp)!==rows[i+1])throw Error("Legacy source row mismatch.")
-      const payload=await prepareLegacyMigrationPayload({...scope,actor:source.senderId,peer:source.receiverId,checkpoint},source,s.now)
+      const payload=await prepareLegacyMigrationPayload({origin:scope.origin,actor:source.senderId,peer:source.receiverId,generation:scope.generation,activationId:scope.activationId,roomId:scope.roomId,migrationId:scope.migrationId,checkpoint},source,s.now)
       const prior=seen.get(payload.original.id)
       if(prior!==undefined){
         if(prior!==rows[i])throw Error("Conflicting legacy source rows.")
