@@ -89,3 +89,46 @@ test("direct receipt proof binds exact event and fingerprint, distinct from a se
   assert.equal(c.directReceiptSchema.safeParse({state:"accepted",eventId:proof.eventId,sequence:1,fingerprint:proof.fingerprint}).success,true);
   assert.equal(c.directReceiptSchema.safeParse({state:"accepted",eventId:proof.eventId,sequence:1}).success,false);
 });
+
+
+test("direct encrypted relations authenticate ownership and room scope, with page-local projection",()=>{
+  const rel=load("src/lib/e2ee/direct-message-actions.ts",{"./message-contract":m});
+  const activationId="a".repeat(32),fingerprint="b".repeat(64);
+  const ref=(actor,eventId,device=actor+"-device")=>({activationId,senderAccountId:actor,senderDeviceId:device,eventId,fingerprint});
+  const original=ref("alice","1".repeat(32)),replyId="2".repeat(32),editId="3".repeat(32),removeId="4".repeat(32);
+  const make=(actor,id,body,action)=>rel.makeDirectPlaintext(actor,activationId,id,body,action);
+  const parse=(actor,id,raw)=>rel.parseDirectPlaintext(raw,actor,activationId,id);
+  assert.equal(parse("bob",replyId,make("bob",replyId,"hello",{kind:"reply",target:original})).action.kind,"reply");
+  assert.throws(()=>make("bob",editId,"forged",{kind:"edit",target:original}));
+  assert.throws(()=>make("bob",removeId,"",{kind:"remove",target:original}));
+  assert.throws(()=>make("alice",editId,"cross-room",{kind:"edit",target:{...original,activationId:"f".repeat(32)}}));
+  assert.throws(()=>make("alice",original.eventId,"self",{kind:"reply",target:original}));
+  assert.throws(()=>make("alice",removeId,"not empty",{kind:"remove",target:original}));
+  assert.throws(()=>make("alice",editId," ",{kind:"edit",target:original}));
+  assert.deepEqual(parse("alice",editId,make("alice",editId,"copy",{kind:"forward"})).action,{kind:"forward"});
+  const row=(r,sequence,body,action)=>({id:r.eventId,reference:r,sequence,body,action,status:"decrypted"});
+  const first=row(original,1,"before");
+  const edit=row(ref("alice",editId),2,"after",{kind:"edit",target:original});
+  const remove=row(ref("alice",removeId),3,"",{kind:"remove",target:original});
+  const [edited]=rel.projectDirectPage([first,edit]);
+  assert.equal(edited.body,"after");assert.equal(edited.edited,true);
+  const [removed]=rel.projectDirectPage([first,edit,remove]);
+  assert.equal(removed.body,null);assert.equal(removed.removed,true);
+  assert.equal(first.body,"before");
+  assert.equal(rel.projectDirectPage([edit])[0].body,null);
+  assert.equal(rel.projectDirectPage([first,{...edit,reference:ref("bob",editId)}])[0].body,"before");
+  assert.equal(rel.projectDirectPage([first,{...edit,action:{kind:"edit",target:{...original,fingerprint:"f".repeat(64)}}}])[0].body,"before");
+  assert.equal(rel.projectDirectPage([first,remove,{...edit,sequence:4}])[0].removed,true);
+});
+
+
+test("reply preview uses only the verified current page and never exposes removed content",()=>{
+  const rel=load("src/lib/e2ee/direct-message-actions.ts",{"./message-contract":m});
+  const activationId="a".repeat(32),fingerprint="b".repeat(64);
+  const ref=(actor,eventId)=>({activationId,senderAccountId:actor,senderDeviceId:actor+"-device",eventId,fingerprint});
+  const original=ref("alice","1".repeat(32)),reply=ref("bob","2".repeat(32)),removal=ref("alice","3".repeat(32));
+  const rows=[{id:"one",reference:original,sequence:1,body:"secret",status:"decrypted"},{id:"two",reference:reply,sequence:2,body:"reply",status:"decrypted",action:{kind:"reply",target:original}}];
+  assert.equal(rel.projectDirectPage(rows)[1].replyPreview,"secret");
+  assert.equal(rel.projectDirectPage(rows.slice(1))[0].replyPreview,undefined);
+  assert.equal(rel.projectDirectPage([...rows,{id:"three",reference:removal,sequence:3,body:"",status:"decrypted",action:{kind:"remove",target:original}}])[1].replyPreview,undefined);
+});

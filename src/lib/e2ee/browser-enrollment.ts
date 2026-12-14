@@ -10,6 +10,7 @@ import { SESSION_CHALLENGE_TYPE,SESSION_RECEIPT_TYPE,SESSION_CHALLENGE_TTL_MS,se
 import { roomKeyRecoveryDecision,type RoomKeyPacketProgress,type RoomKeyBatchStage } from "./room-key-recovery"
 import {prepareNativeOlmClaim,type OlmClaimIntent} from "./olm-claim-recovery"
 import {experimentalComposerState,directRotationNeeded,directMaintenanceDecision,type ExperimentalComposerState} from "./experimental-composer-state"
+import {makeDirectPlaintext,parseDirectPlaintext,type DirectAction,type DirectReference} from "./direct-message-actions"
 import {directRoomInput,directRoomContextSchema,directMessageRequestSchema,directMessageStatement,directMessageIdentity,reconstructDirectSend,validateDirectHistory,directReceiptSchema,type DirectSend,type DirectRoomContext,type DirectMessageProof,type DirectHistoryEvent} from "./direct-message-contract"
 import { DEVICE_PROBE_TYPE, DEVICE_EVENT_RETENTION_MS, deviceProbeContent, deviceEventStatement, deviceEventIdentity, deviceEventRequestSchema, validateDeviceInbox, reconstructSendProof, olmEventContent, extractOlmEnvelope, validateMultiAccountRoomKeyPackets, validateTestRoomKey, validateDirectPreparationRoomKey, type DeviceEventProof, type DeviceEnvelope, type QueuedDeviceEvent } from "./device-event-contract"
 
@@ -983,7 +984,7 @@ export async function reconcileDirectPending(accountId:string,target:string,acti
   },true,signal)
   return result??{state:"none"} as const
 }
-export type TestMessageView={id:string;sequence:number;createdAt:number;outgoing:boolean;body:string|null;status:"decrypted"|"unavailable"}
+export type TestMessageView={id:string;sequence:number;createdAt:number;outgoing:boolean;body:string|null;status:"decrypted"|"unavailable";reference?:DirectReference;action?:DirectAction}
 
 async function experimentalMessageRequest(machine:Machine,scope:string,actor:string,version:number,identity:EnrollmentPublicIdentity,target:string,roomId:string,action:"send"|"history",fields:Partial<PendingTestMessage>&{after?:number},signal?:AbortSignal){
   signal?.throwIfAborted()
@@ -1072,8 +1073,9 @@ export async function inspectExperimentalComposer(accountId:string,target:string
   signal?.throwIfAborted()
   return result??{kind:"blocked",reason:"Register this browser in Security settings."}
 }
-export async function sendExperimentalMessage(accountId:string,target:string,text?:string,options?:{signal?:AbortSignal;eventId?:string;directActivationId?:string;expectedPendingId?:string}){
+export async function sendExperimentalMessage(accountId:string,target:string,text?:string,options?:{signal?:AbortSignal;eventId?:string;directActivationId?:string;expectedPendingId?:string;directAction?:DirectAction}){
   const signal=options?.signal
+  if(options?.directAction&&(!options.directActivationId||text===undefined))throw Error("Message actions require a new direct ciphertext event.")
   signal?.throwIfAborted()
   const result=await withRegisteredBrowser(accountId,async(scope,identity,_devices,machine,version)=>{
     await assertOlmClaimSettled(scope,identity.deviceId,target)
@@ -1103,7 +1105,7 @@ export async function sendExperimentalMessage(accountId:string,target:string,tex
       if(direct&&directRotationNeeded(marker,snapshot,ownSnapshot,Date.now()))throw Error("Direct room requires a fresh session before sending.")
       if(!marker||readiness.kind!=="ready")throw new Error("Rotate and exchange a test room key for all current devices first.")
       const eventId=options?.eventId??hex(crypto.getRandomValues(new Uint8Array(16)))
-      const body=testMessageContent.parse({msgtype:"m.text",body:text?.trim(),chatplus_event_id:eventId})
+      const body=direct?makeDirectPlaintext(accountId,direct.activationId,eventId,text??"",options?.directAction):testMessageContent.parse({msgtype:"m.text",body:text?.trim(),chatplus_event_id:eventId})
       const content=megolmCiphertextSchema.parse(JSON.parse(await machine.encryptRoomEvent(new sdk.RoomId(roomId),"m.room.message",JSON.stringify(body))))
       if(content.session_id!==marker.sessionId||content.device_id!==identity.deviceId||content.sender_key!==identity.curve25519){
         await journalUpdate([[markerKey,undefined]])
@@ -1190,9 +1192,17 @@ async function readCiphertextHistory(accountId:string,target:string,signal?:Abor
           if(decrypted.sender?.toString()!==user||decrypted.senderDevice?.toString()!==sender.deviceId||
             String(decrypted.senderCurve25519Key)!==sender.curve25519||String(decrypted.senderClaimedEd25519Key)!==sender.ed25519) throw new Error("Decrypted sender mismatch.")
           const payload=JSON.parse(decrypted.event)
-          const content=testMessageContent.parse(payload.content)
-          if(payload.type!=="m.room.message"||content.chatplus_event_id!==event.eventId) throw new Error("Encrypted event identity mismatch.")
-          view.body=content.body
+          if(payload.type!=="m.room.message")throw Error("Encrypted event type mismatch.")
+          if(direct){
+            const content=parseDirectPlaintext(payload.content,event.senderAccountId,direct.activationId,event.eventId)
+            view.body=content.body
+            view.action=content.action
+            view.reference={activationId:direct.activationId,senderAccountId:event.senderAccountId,senderDeviceId:event.senderDeviceId,eventId:event.eventId,fingerprint:event.fingerprint}
+          }else{
+            const content=testMessageContent.parse(payload.content)
+            if(content.chatplus_event_id!==event.eventId)throw Error("Encrypted event identity mismatch.")
+            view.body=content.body
+          }
           view.status="decrypted"
         }catch{ /* Never show unauthenticated or undecryptable plaintext. */ }
         signal?.throwIfAborted()

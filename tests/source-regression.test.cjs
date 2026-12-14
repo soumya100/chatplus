@@ -1334,3 +1334,15 @@ test("offline direct composition is memory authorized and reconciliation is fing
   assert.match(store,/item.senderDeviceId~=ARGV\[4\]/);
   assert.match(ui,/reconcileDirectPending/);
 });
+
+
+test("direct message actions stay inside authenticated ciphertext and page-local projection",()=>{
+  const browser=read("src/lib/e2ee/browser-enrollment.ts");
+  const ui=read("src/components/Chat/ExperimentalConversation.tsx");
+  const relations=read("src/lib/e2ee/direct-message-actions.ts");
+  assert.match(browser,/makeDirectPlaintext\(accountId,direct.activationId,eventId,text\?\?"",options\?\.directAction\)/);
+  assert.match(browser,/parseDirectPlaintext\(payload.content,event.senderAccountId,direct.activationId,event.eventId\)/);
+  assert.match(relations,/ref.senderAccountId!==actor/);
+  assert.match(ui,/projectDirectPage\(messages\)/);
+  assert.match(ui,/removal is not permanent erasure/);
+});

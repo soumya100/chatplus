@@ -7,6 +7,7 @@ import {e2eeWakeupChannel,e2eeWakeupSchema,E2EE_WAKEUP_EVENT} from "@/lib/e2ee/w
 import {sasSessionIdentity} from "@/lib/e2ee/sas-contract"
 import Link from "next/link"
 import {inspectExperimentalComposer,readExperimentalMessages,readDirectMessagePage,sendExperimentalMessage,maintainDirectSession,queueOfflineDirectMessage,reconcileDirectPending,clearOfflineDirectGrant,type TestMessageView} from "@/lib/e2ee/browser-enrollment"
+import {projectDirectPage,type DirectAction} from "@/lib/e2ee/direct-message-actions"
 import {matchesPendingDraft,type ExperimentalComposerState} from "@/lib/e2ee/experimental-composer-state"
 
 type Props={accountId:string;peerId:string;peerName:string;directActivationId?:string}
@@ -20,6 +21,7 @@ export default function ExperimentalConversation(props:Props){
 function ActiveExperimentalConversation({accountId,peerId,peerName,directActivationId,sessionIdentity}:Props&{sessionIdentity:string}){
   const [messages,setMessages]=useState<TestMessageView[]>([])
   const [draft,setDraft]=useState("")
+  const [messageAction,setMessageAction]=useState<DirectAction|undefined>()
   const [offline,setOffline]=useState(false)
   const lastDeliveryCheck=useRef(0)
   const cursor=useRef(0)
@@ -60,7 +62,7 @@ function ActiveExperimentalConversation({accountId,peerId,peerName,directActivat
           }
           if(state.state!=="none"&&lifecycle.current===owner&&!owner.signal.aborted){
             setNotice("Queued ciphertext accepted by the server. Recipient decryption is not confirmed.")
-            if(attempt.current===state.eventId){setDraft("");attempt.current=null;setUncertain(false)}
+            if(attempt.current===state.eventId){setDraft("");setMessageAction(undefined);attempt.current=null;setUncertain(false)}
           }
         }catch{
           if(lifecycle.current===owner&&!owner.signal.aborted)setNotice("Queued ciphertext remains local or unconfirmed. Retry after reconnect or review Security settings.")
@@ -95,6 +97,7 @@ function ActiveExperimentalConversation({accountId,peerId,peerName,directActivat
         setComposer(readiness)
         if(matchesPendingDraft(readiness,attempt.current)){
           setDraft("")
+          setMessageAction(undefined)
           attempt.current=null
           setUncertain(false)
           setNotice("Your ciphertext was saved locally. Retry the existing encrypted message; do not compose it again.")
@@ -151,7 +154,7 @@ function ActiveExperimentalConversation({accountId,peerId,peerName,directActivat
     if(action==="history"){await refresh(true);return}
     if(directActivationId&&!navigator.onLine&&action==="retry")return
     const owner=lifecycle.current
-    if(!owner||owner.signal.aborted||inFlight.current||action==="send"&&(!draft.trim()||uncertain||composer.kind!=="ready")||action==="retry"&&composer.kind!=="retry")return
+    if(!owner||owner.signal.aborted||inFlight.current||action==="send"&&((!draft.trim()&&messageAction?.kind!=="remove")||uncertain||composer.kind!=="ready"||(Boolean(messageAction)&&!navigator.onLine))||action==="retry"&&composer.kind!=="retry")return
     const eventId=action==="send"?Array.from(crypto.getRandomValues(new Uint8Array(16)),byte=>byte.toString(16).padStart(2,"0")).join(""):undefined
     if(eventId)attempt.current=eventId
     inFlight.current=true
@@ -161,11 +164,11 @@ function ActiveExperimentalConversation({accountId,peerId,peerName,directActivat
     try{
       const signal=AbortSignal.any([owner.signal,AbortSignal.timeout(20000)])
       const queueOffline=Boolean(directActivationId&&!navigator.onLine)
-      if(queueOffline&&(!eventId||action!=="send"))throw Error("Reconnect to retry queued ciphertext.")
-      const result=queueOffline&&directActivationId&&eventId?await queueOfflineDirectMessage(accountId,peerId,directActivationId,sessionIdentity,draft,eventId,signal):await sendExperimentalMessage(accountId,peerId,action==="send"?draft:undefined,{eventId,directActivationId,signal,expectedPendingId:action==="retry"&&composer.kind==="retry"?composer.eventId:undefined})
+      if(queueOffline&&(!eventId||action!=="send"||messageAction))throw Error("Reconnect before sending message actions or retrying ciphertext.")
+      const result=queueOffline&&directActivationId&&eventId?await queueOfflineDirectMessage(accountId,peerId,directActivationId,sessionIdentity,draft,eventId,signal):await sendExperimentalMessage(accountId,peerId,action==="send"?draft:undefined,{eventId,directActivationId,signal,directAction:action==="send"?messageAction:undefined,expectedPendingId:action==="retry"&&composer.kind==="retry"?composer.eventId:undefined})
       if(lifecycle.current===owner&&!owner.signal.aborted){
         setNotice(result)
-        if(action==="send"){setDraft("");attempt.current=null;setUncertain(false)}
+        if(action==="send"){setDraft("");setMessageAction(undefined);attempt.current=null;setUncertain(false)}
         if(queueOffline&&eventId)setComposer({kind:"retry",eventId})
       }
     }catch{if(lifecycle.current===owner&&!owner.signal.aborted){
@@ -175,6 +178,15 @@ function ActiveExperimentalConversation({accountId,peerId,peerName,directActivat
     }}
     finally{inFlight.current=false;if(lifecycle.current===owner&&!owner.signal.aborted)setBusy(false)}
     if(lifecycle.current===owner&&!owner.signal.aborted)await refresh(true)
+  }
+  const displayed=directActivationId?projectDirectPage(messages):messages.map(item=>({...item,edited:false,removed:false,actionLabel:undefined,replyPreview:undefined}))
+  const actionReady=Boolean(directActivationId)&&!offline&&!busy&&!uncertain&&composer.kind==="ready"&&!messageAction&&!draft.trim()
+  function chooseAction(item:TestMessageView,kind:"reply"|"edit"|"remove"|"forward"){
+    if(!actionReady||!item.reference||item.status!=="decrypted"||item.body===null)return
+    if((kind==="edit"||kind==="remove")&&!item.outgoing)return
+    setMessageAction(kind==="forward"?{kind}:{kind,target:item.reference})
+    setDraft(kind==="edit"||kind==="forward"?item.body:"")
+    setNotice("")
   }
   return <section aria-label="Experimental encrypted conversation" className="flex min-h-0 flex-1 flex-col overflow-hidden bg-slate-50 dark:bg-zinc-950">
     <header className="shrink-0 space-y-1 border-b border-indigo-200 px-4 py-3 dark:border-indigo-900">
@@ -188,9 +200,16 @@ function ActiveExperimentalConversation({accountId,peerId,peerName,directActivat
     </nav>}
     <div aria-label="Encrypted test history" className="min-h-0 flex-1 space-y-3 overflow-auto px-4 py-4">
       {!messages.length&&<p className="text-center text-xs text-gray-500">{directActivationId&&page.hasMore?"No ciphertext addressed to this device on this page. Continue to the next page.":"No messages available on this page."}</p>}
-      {messages.map(item=><article key={item.id} className={item.outgoing?"ml-auto w-fit max-w-[85%] rounded-2xl bg-indigo-600 px-4 py-3 text-white":"mr-auto w-fit max-w-[85%] rounded-2xl border bg-white px-4 py-3 dark:border-zinc-800 dark:bg-zinc-900"}>
+      {displayed.map(item=><article key={item.id} className={item.outgoing?"ml-auto w-fit max-w-[85%] rounded-2xl bg-indigo-600 px-4 py-3 text-white":"mr-auto w-fit max-w-[85%] rounded-2xl border bg-white px-4 py-3 dark:border-zinc-800 dark:bg-zinc-900"}>
         <p className="text-xs font-medium">{item.outgoing?"You":"Peer"} · {item.status==="decrypted"?"Locally decrypted":"Unavailable"}</p>
-        <p className="mt-1 whitespace-pre-wrap break-words text-sm">{item.body??"Encrypted message unavailable: missing key or unverified sender."}</p>
+        {item.actionLabel&&<p className="mt-1 text-xs opacity-80">{item.actionLabel}</p>}
+        {item.replyPreview&&<p className="mt-1 border-l-2 pl-2 text-xs opacity-80 break-words">{item.replyPreview}</p>}
+        <p className="mt-1 whitespace-pre-wrap break-words text-sm">{item.removed?"Message removed on this page":item.body??(item.status==="decrypted"?"":"Encrypted message unavailable: missing key or unverified sender.")}{item.edited&&!item.removed&&<span className="ml-2 text-xs opacity-75">(edited)</span>}</p>
+        {actionReady&&item.reference&&item.status==="decrypted"&&!item.removed&&item.body!==null&&(!item.action||item.action.kind==="reply"||item.action.kind==="forward")&&<div className="mt-2 flex flex-wrap gap-3 text-xs font-medium">
+          <button type="button" onClick={()=>chooseAction(item,"reply")}>Reply</button>
+          <button type="button" onClick={()=>chooseAction(item,"forward")}>Forward copy</button>
+          {item.outgoing&&<><button type="button" onClick={()=>chooseAction(item,"edit")}>Edit</button><button type="button" onClick={()=>chooseAction(item,"remove")}>Remove</button></>}
+        </div>}
       </article>)}
     </div>
     <form aria-busy={busy} className="shrink-0 space-y-2 border-t bg-white px-4 py-3 dark:border-zinc-800 dark:bg-zinc-900" onSubmit={event=>{event.preventDefault();void act("send")}}>
@@ -202,10 +221,15 @@ function ActiveExperimentalConversation({accountId,peerId,peerName,directActivat
       </div>
       {directActivationId&&offline&&<p role="status" className="text-xs text-amber-700 dark:text-amber-300">Offline. One message may be encrypted using a recent verified session; sending requires reconnect. Unsent text is not stored.</p>}
       {uncertain&&<p role="alert" className="text-xs text-amber-700 dark:text-amber-300">Delivery of this draft is uncertain. Review history and pending status before editing it or starting a new message.</p>}
+      {directActivationId&&<p className="text-xs text-gray-500">Encrypted changes are append-only. Changes apply to verified originals on the current page only; removal is not permanent erasure.</p>}
+      {messageAction&&<div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs">
+        <span>{messageAction.kind==="remove"?"Confirm removal from the local history view (original ciphertext remains)":messageAction.kind==="forward"?"Forward a copy into this pilot conversation":messageAction.kind==="edit"?"Send an encrypted edit":"Send an encrypted reply"}{offline?" · Reconnect to send":""}</span>
+        <button type="button" disabled={busy||uncertain} onClick={()=>{setMessageAction(undefined);setDraft("")}}>Cancel action</button>
+      </div>}
       <div className="flex items-center justify-between"><label htmlFor="main-chat-test-message" className="block text-xs font-semibold">Synthetic test message</label><span className="text-xs text-gray-500">{draft.length}/500</span></div>
-      <textarea id="main-chat-test-message" autoComplete="off" required maxLength={500} rows={2} value={draft} disabled={busy||composer.kind==="retry"} onChange={e=>{setDraft(e.target.value);attempt.current=null;setUncertain(false)}} className="w-full rounded-xl border border-gray-300 bg-transparent p-3 text-sm dark:border-zinc-700"/>
+      <textarea id="main-chat-test-message" autoComplete="off" required={messageAction?.kind!=="remove"} maxLength={500} rows={2} value={draft} disabled={busy||composer.kind==="retry"||messageAction?.kind==="remove"||(Boolean(directActivationId)&&uncertain)} onChange={e=>{setDraft(e.target.value);attempt.current=null;setUncertain(false)}} className="w-full rounded-xl border border-gray-300 bg-transparent p-3 text-sm dark:border-zinc-700"/>
       <div className="flex flex-wrap gap-2">
-        <button type="submit" disabled={busy||uncertain||composer.kind!=="ready"||!draft.trim()} className="min-h-[44px] rounded-xl bg-indigo-600 px-4 text-sm font-semibold text-white disabled:opacity-50">{directActivationId?(offline?"Encrypt and queue offline":"Encrypt and send pilot message"):"Encrypt and send test message"}</button>
+        <button type="submit" disabled={busy||uncertain||composer.kind!=="ready"||(!draft.trim()&&messageAction?.kind!=="remove")||(Boolean(messageAction)&&offline)} className="min-h-[44px] rounded-xl bg-indigo-600 px-4 text-sm font-semibold text-white disabled:opacity-50">{messageAction?.kind==="remove"?"Confirm encrypted removal":messageAction?.kind==="edit"?"Send encrypted edit":messageAction?.kind==="reply"?"Send encrypted reply":messageAction?.kind==="forward"?"Send forwarded copy":directActivationId?(offline?"Encrypt and queue offline":"Encrypt and send pilot message"):"Encrypt and send test message"}</button>
         <button type="button" disabled={busy||composer.kind!=="retry"||(Boolean(directActivationId)&&offline)} onClick={()=>void act("retry")} className="min-h-[44px] rounded-xl border px-3 text-xs font-semibold disabled:opacity-50">Retry encrypted message</button>
         <button type="button" disabled={busy} onClick={()=>void act("history")} className="min-h-[44px] rounded-xl border px-3 text-xs font-semibold disabled:opacity-50">Retrieve and decrypt history</button>
       </div>
