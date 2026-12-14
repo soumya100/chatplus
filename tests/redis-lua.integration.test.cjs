@@ -2023,13 +2023,21 @@ test("direct receipt reconciles exact ciphertext after roster changes without re
 
 test("staging direct policy migration is atomic, preserves ciphertext and reconciles lost responses",{skip:!enabled},async()=>{
   await redis(["FLUSHDB"]);
-  const {target,plan,migrateAtomic}=require("../scripts/migrate-staging-e2ee-policy.cjs");
+  // This CI job intentionally runs without application node_modules.
+  // Exercise the exact production utility Lua via the dependency-free extractor.
+  const migrateAtomic=lua("scripts/migrate-staging-e2ee-policy.cjs","migrateAtomic");
   const {createHash}=require("node:crypto");
-  const scope=target({CHATAPP_STAGING_CONFIRMATION:"staging-only",CHATAPP_STAGING_URL:"https://chatplus-git-staging-soumya100s-projects.vercel.app",REDIS_KEY_PREFIX:"staging:",GITHUB_REF_NAME:"staging",VERCEL_ENV:"preview",VERCEL_GIT_COMMIT_REF:"staging",E2EE_STAGING_CUTOVER_PAIR:"alice,bob"});
+  const digest=value=>createHash("sha256").update(JSON.stringify(value)).digest("hex");
+  const origin="https://chatplus-git-staging-soumya100s-projects.vercel.app",pair=["alice","bob"];
   const generation="a".repeat(64),activationId="b".repeat(32),activatedAt=Date.now()-1000;
-  const roomId="!chatplus-direct-"+createHash("sha256").update(JSON.stringify(["chatplus-e2ee-direct-room-v1",scope.origin,"alice","bob",generation,activationId])).digest("hex")+":chatplus.invalid";
-  const raw="chatplus-e2ee-direct-v1:"+JSON.stringify({version:1,mode:"encrypted-direct",participants:["alice","bob"],generation,activationId,roomId,activatedAt});
-  const p=plan(raw,scope),[policy,g,a,b,history,counter,seq,expiry,marker]=p.keys;
+  const roomId="!chatplus-direct-"+digest(["chatplus-e2ee-direct-room-v1",origin,...pair,generation,activationId])+":chatplus.invalid";
+  const raw="chatplus-e2ee-direct-v1:"+JSON.stringify({version:1,mode:"encrypted-direct",participants:pair,generation,activationId,roomId,activatedAt});
+  const room=digest(["direct",origin,roomId,activationId]);
+  const p={before:raw,after:raw.replace("chatplus-e2ee-direct-v1:","chatplus-e2ee-direct-v2:"),generation,pair,activatedAt,
+    keys:["staging:e2ee:conversation-policy:"+digest(["direct",...pair]),"staging:e2ee:friendship-generation:"+digest(pair),
+      ...pair.map(id=>"staging:user:"+id+":friends"),"staging:e2ee:direct-messages:"+room,"staging:e2ee:direct-message-sequence:"+room,
+      "staging:e2ee:direct-sequence-index:"+room,"staging:e2ee:direct-expiry-index:"+room,"staging:e2ee:direct-index-version:"+room]};
+  const [policy,g,a,b,history,counter,seq,expiry,marker]=p.keys;
   const call=(action,keys=p.keys)=>evalLua(migrateAtomic,keys,[p.before,p.after,p.generation,...p.pair,String(p.activatedAt),action]);
   await redis(["SET",policy,raw]);await redis(["SET",g,generation]);
   await redis(["SADD",a,"bob"]);await redis(["SADD",b,"alice"]);
