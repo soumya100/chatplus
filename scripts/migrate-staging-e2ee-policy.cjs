@@ -31,13 +31,13 @@ function plan(raw,scope,now=Date.now()){
     ...scope.pair.map(id=>"staging:user:"+id+":friends"),
     "staging:e2ee:direct-messages:"+room,"staging:e2ee:direct-message-sequence:"+room,
     "staging:e2ee:direct-sequence-index:"+room,"staging:e2ee:direct-expiry-index:"+room,"staging:e2ee:direct-index-version:"+room];
-  return {keys,before:V1+payload,after:V2+payload,generation:p.generation,pair:scope.pair,activatedAt:p.activatedAt,
+  return {keys,before:V1+payload,after:V2+payload,generation:p.generation,pair:scope.pair,activatedAt:p.activatedAt,roomId:p.roomId,activationId:p.activationId,
     confirmation:digest(["chatplus-policy-migration-v1",scope.origin,scope.policyKey,V1+payload])};
 }
 
 // A single Redis transaction verifies the exact policy and current friendship.
-// Only the policy envelope may change. No history/key/index/TTL is rewritten.
-// Indexed or completely empty rooms only; unknown layouts need separate review.
+// Existing indexed rooms change only the envelope. A separately confirmed
+// bounded unindexed room can gain indexes without rewriting ciphertext.
 const migrateAtomic = `
 if #KEYS~=9 then return "blocked" end
 for _,key in ipairs(KEYS) do if string.sub(key,1,8)~="staging:" then return "blocked" end end
@@ -68,10 +68,48 @@ if marker then
   for _,member in ipairs(members) do
     if redis.call("HEXISTS",KEYS[5],member)~=1 or not redis.call("ZSCORE",KEYS[8],member) then return "blocked" end
   end
-elseif rows~=0 or seq~=0 or expiry~=0 or counterRaw then return "blocked" end
+elseif rows~=0 or seq~=0 or expiry~=0 or counterRaw then
+  -- Recover only the original bounded v1 layout, never a partial index
+  -- or an already-v2 room. Do not delete even expired ciphertext here.
+  if current~=before or rows<1 or rows>64 or seq~=0 or expiry~=0 or not counterRaw or counter<1 then return "blocked" end
+  local ttl=redis.call("PTTL",KEYS[5])
+  if ttl<=0 then return "blocked" end
+  local deadline=now+ttl
+  local old=redis.call("HGETALL",KEYS[5])
+  local seen={}
+  local index={}
+  for i=1,#old,2 do
+    local ok,item=pcall(cjson.decode,old[i+1])
+    if not ok or type(item)~="table" or item.roomId~=ARGV[8] or item.activationId~=ARGV[9] or
+       type(item.sequence)~="number" or item.sequence<1 or item.sequence~=math.floor(item.sequence) or item.sequence>counter or seen[item.sequence] or
+       type(item.createdAt)~="number" or item.createdAt~=math.floor(item.createdAt) or item.createdAt<activated or item.createdAt>now or
+       type(item.expiresAt)~="number" or item.expiresAt~=item.createdAt+604800000 or item.expiresAt>deadline or
+       not ((item.senderAccountId==ARGV[4] and item.peerAccountId==ARGV[5]) or (item.senderAccountId==ARGV[5] and item.peerAccountId==ARGV[4])) or
+       type(item.eventId)~="string" or #item.eventId~=32 or not string.match(item.eventId,"^[0-9a-f]+$") or
+       type(item.senderDeviceId)~="string" or type(item.content)~="table" or item.content.device_id~=item.senderDeviceId or
+       type(item.fingerprint)~="string" or #item.fingerprint~=64 or not string.match(item.fingerprint,"^[0-9a-f]+$") then return "blocked" end
+    seen[item.sequence]=true
+    table.insert(index,{key=old[i],sequence=item.sequence,expiresAt=item.expiresAt})
+  end
+  if ARGV[7]=="inspect" then return "eligible-unindexed" end
+  if ARGV[7]~="apply-unindexed" then return "blocked" end
+  -- All checks above precede writes. Retain original history expiration
+  -- and preserve the sequence high-water mark beyond the room's TTL.
+  for _,item in ipairs(index) do
+    redis.call("ZADD",KEYS[7],item.sequence,item.key)
+    redis.call("ZADD",KEYS[8],item.expiresAt,item.key)
+  end
+  redis.call("PEXPIREAT",KEYS[7],deadline)
+  redis.call("PEXPIREAT",KEYS[8],deadline)
+  redis.call("PERSIST",KEYS[6])
+  redis.call("SET",KEYS[9],"v1")
+  -- Publish the new envelope last, keeping older writers fenced thereafter.
+  if not redis.call("SET",KEYS[1],after,"XX","KEEPTTL") then return "blocked" end
+  return "migrated"
+end
 if current==after then return "already-v2" end
 if ARGV[7]=="inspect" then return "eligible" end
-if ARGV[7]~="apply" then return "blocked" end
+if ARGV[7]~="apply" and ARGV[7]~="apply-unindexed" then return "blocked" end
 if not redis.call("SET",KEYS[1],after,"XX","KEEPTTL") then return "blocked" end
 return "migrated"
 `;
@@ -82,8 +120,9 @@ async function run(env,redis){
   const p=plan(raw,scope);
   const apply=env.E2EE_POLICY_MIGRATION_APPLY==="true";
   if(apply&&(env.E2EE_POLICY_MIGRATION_CONFIRM!==p.confirmation||env.E2EE_POLICY_MIGRATION_QUIESCED!=="confirmed-disposable-pair"))throw Error("Explicit matching dry-run confirmation and quiescence attestation required.");
-  const result=await redis.eval(migrateAtomic,p.keys,[p.before,p.after,p.generation,...p.pair,String(p.activatedAt),apply?"apply":"inspect"]);
-  if(!["eligible","already-v2","migrated"].includes(result))throw Error("Migration blocked: policy or storage state changed or is unsupported.");
+  const action=apply?(env.E2EE_POLICY_MIGRATION_RECOVER_UNINDEXED==="true"?"apply-unindexed":"apply"):"inspect";
+  const result=await redis.eval(migrateAtomic,p.keys,[p.before,p.after,p.generation,...p.pair,String(p.activatedAt),action,p.roomId,p.activationId]);
+  if(!["eligible","eligible-unindexed","already-v2","migrated"].includes(result))throw Error("Migration blocked: policy or storage state changed or is unsupported.");
   return {state:result,confirmation:p.confirmation};
 }
 if(require.main===module){
