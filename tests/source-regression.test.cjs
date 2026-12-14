@@ -1244,3 +1244,16 @@ test("encrypted composer has no automatic plaintext fallback and only retries du
   assert.match(chat,/Encrypted test mode unavailable/);
   assert.match(store,/redis\.call\("EXISTS",KEYS\[11\]\)==1/);
 });
+
+
+test("direct ciphertext pilot uses an independent room and atomic persistent policy guard",()=>{
+  const route=read("src/app/api/e2ee/direct-messages/route.ts");
+  const store=read("src/lib/e2ee/message-store.ts");
+  const policy=read("src/lib/e2ee/direct-message-policy.ts");
+  assert.match(route,/E2EE_DIRECT_CIPHERTEXT_PILOT_ENABLED==="true"/);
+  assert.match(route,/directMessageRequestSchema\.parse/);
+  assert.match(store,/rawPolicy~=ARGV\[15\]/);
+  assert.match(store,/redis\.call\("TTL",KEYS\[11\]\)~=-1/);
+  assert.match(store,/e2ee:direct-messages:/);
+  assert.match(policy,/!chatplus-direct-/);
+});

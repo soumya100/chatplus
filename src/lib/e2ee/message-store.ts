@@ -5,6 +5,8 @@ import { experimentalMessageIdentity, EXPERIMENTAL_MESSAGE_RETENTION_MS, type Ex
 import { experimentalRoomFor, verifyExperimentalMessage } from "./message-policy"
 import { friendshipGenerationKey } from "./friendship-generation"
 import {conversationPolicyKey} from "./conversation-policy"
+import {directMessageIdentity,type DirectMessageRequest,type DirectSend} from "./direct-message-contract"
+import {decodeDirectPolicy,verifyDirectMessage} from "./direct-message-policy"
 import { experimentalGenerationSchema } from "./message-contract"
 import { getDirectChatAuthorization } from "../chat-access"
 
@@ -26,8 +28,27 @@ if a.id~=ARGV[1] or b.id~=ARGV[2] or ARGV[1]==ARGV[2] or
    tonumber((a.auth or {}).sessionVersion or 0)~=tonumber(ARGV[3]) then return {0,"{}"} end
 if redis.call("SISMEMBER",KEYS[5],ARGV[2])~=1 or redis.call("SISMEMBER",KEYS[6],ARGV[1])~=1 then return {0,"{}"} end
 -- The experimental transport cannot serve a reserved real conversation.
--- Check the persistent latch in the same transaction as reads and writes.
-if #KEYS~=11 or redis.call("EXISTS",KEYS[11])==1 then return {0,"{}"} end
+-- The direct pilot requires the exact previously validated persistent policy.
+-- No policy mutation or implicit fallback is allowed in this transaction.
+if #KEYS~=11 then return {0,"{}"} end
+local mode=ARGV[14] or "experimental"
+local activationId=""
+local activatedAt=0
+if mode=="experimental" then
+  if redis.call("EXISTS",KEYS[11])==1 then return {0,"{}"} end
+elseif mode=="direct" then
+  local rawPolicy=redis.call("GET",KEYS[11])
+  if not rawPolicy or rawPolicy~=ARGV[15] or redis.call("TTL",KEYS[11])~=-1 then return {0,"{}"} end
+  local prefix="chatplus-e2ee-direct-v1:"
+  if string.sub(rawPolicy,1,#prefix)~=prefix then return {0,"{}"} end
+  local ok,p=pcall(cjson.decode,string.sub(rawPolicy,#prefix+1))
+  if not ok or type(p)~="table" or p.version~=1 or p.mode~="encrypted-direct" or type(p.participants)~="table" or
+     #p.participants~=2 or p.generation~=ARGV[13] or p.roomId~=ARGV[9] or p.activationId~=ARGV[16] or
+     not ((p.participants[1]==ARGV[1] and p.participants[2]==ARGV[2]) or (p.participants[2]==ARGV[1] and p.participants[1]==ARGV[2])) or
+     type(p.activatedAt)~="number" then return {0,"{}"} end
+  activationId=p.activationId
+  activatedAt=p.activatedAt
+else return {0,"{}"} end
 -- The signed room was derived from this exact friendship generation.
 if (redis.call("GET",KEYS[10]) or "")~=ARGV[13] then return {0,"{}"} end
 local raw=redis.call("HGET",KEYS[3],ARGV[4])
@@ -42,6 +63,7 @@ if action~="send" and action~="history" then return {0,"{}"} end
 local clock=redis.call("TIME")
 local now=tonumber(clock[1])*1000+math.floor(tonumber(clock[2])/1000)
 local signedAt=tonumber(ARGV[8])
+if activatedAt>now then return {0,"{}"} end
 if not signedAt or signedAt~=math.floor(signedAt) or math.abs(now-signedAt)>60000 then return {0,"{}"} end
 local room=ARGV[9]
 local record=nil
@@ -49,7 +71,8 @@ if action=="send" then
   record=cjson.decode(ARGV[11])
   local created=tonumber(record.createdAt)
   local expires=tonumber(record.expiresAt)
-  if not created or created~=math.floor(created) or created<=0 or created>now or
+  if not created or created~=math.floor(created) or created<=0 or created>now or created<activatedAt or
+     (record.activationId or "")~=activationId or
      not expires or expires~=created+604800000 or expires<=now or
      type(record.proof)~="table" or record.proof.timestamp~=signedAt or
      record.roomId~=room or record.senderAccountId~=ARGV[1] or record.peerAccountId~=ARGV[2] or record.senderDeviceId~=ARGV[4] or
@@ -65,7 +88,7 @@ for i=1,#items,2 do
   if tonumber(item.expiresAt)<=now then redis.call("HDEL",KEYS[8],items[i])
   else
     count=count+1
-    if action=="history" and item.roomId==room and tonumber(item.sequence)>tonumber(ARGV[12]) then
+    if action=="history" and item.roomId==room and (item.activationId or "")==activationId and tonumber(item.createdAt)>=activatedAt and tonumber(item.sequence)>tonumber(ARGV[12]) then
       local permitted=item.senderAccountId==ARGV[1] and item.peerAccountId==ARGV[2] and item.senderDeviceId==ARGV[4] and item.content.sender_key==ARGV[6]
       local audience=nil
       if item.senderAccountId==ARGV[2] and item.peerAccountId==ARGV[1] then audience=item.recipients
@@ -149,26 +172,51 @@ export async function getExperimentalRoomContext(origin:string,actor:string,peer
 }
 
 export async function processExperimentalMessage(actor:string,version:number,origin:string,request:ExperimentalMessageRequest) {
+  return processCiphertext(actor,version,origin,request,"experimental")
+}
+
+export async function getDirectEncryptedRoomContext(origin:string,actor:string,peer:string){
+  const chatId=[actor,peer].sort().join("--")
+  const authorization=await getDirectChatAuthorization(db,chatId,actor)
+  if(!authorization||authorization.peer!==peer)return null
+  const key=conversationPolicyKey(chatId)
+  const [raw,ttl]=await Promise.all([db.get(key),db.ttl(key)])
+  const policy=decodeDirectPolicy(raw,origin,actor,peer,authorization.generation)
+  return policy&&ttl===-1?{peerAccountId:peer,generation:policy.generation,roomId:policy.roomId,activationId:policy.activationId}:null
+}
+
+export async function processDirectEncryptedMessage(actor:string,version:number,origin:string,request:DirectMessageRequest){
+  return processCiphertext(actor,version,origin,request,"direct")
+}
+
+async function processCiphertext(actor:string,version:number,origin:string,request:ExperimentalMessageRequest|DirectMessageRequest,mode:"experimental"|"direct"){
   const peer=request.peerAccountId
   const generationKey=friendshipGenerationKey(actor,peer)
-  const [devices,storedGeneration]=await Promise.all([listRegisteredDevices(actor),db.get(generationKey)])
+  const policyKey=conversationPolicyKey([actor,peer].sort().join("--"))
+  const [devices,storedGeneration,rawPolicy]=await Promise.all([listRegisteredDevices(actor),db.get(generationKey),mode==="direct"?db.get(policyKey):Promise.resolve(null)])
   const generation=experimentalGenerationSchema.safeParse(storedGeneration??"")
   const own=devices.find(d=>d.deviceId===request.deviceId)
-  if(!generation.success||!own||!verifyExperimentalMessage(origin,actor,version,request,own,Date.now(),generation.data)) return {status:0,body:{}}
-  const roomDigest=digest(JSON.stringify(generation.data?[origin,...[actor,peer].sort(),generation.data]:[origin,...[actor,peer].sort()]))
+  if(!generation.success||!own)return {status:0,body:{}}
+  const policy=mode==="direct"?decodeDirectPolicy(rawPolicy,origin,actor,peer,generation.data):null
+  if(mode==="direct"){
+    if(!policy||!("activationId" in request)||!verifyDirectMessage(origin,actor,version,request,own,policy))return {status:0,body:{}}
+  }else if("activationId" in request||!verifyExperimentalMessage(origin,actor,version,request,own,Date.now(),generation.data))return {status:0,body:{}}
+  const roomDigest=policy?digest(JSON.stringify(["direct",origin,policy.roomId,policy.activationId])):digest(JSON.stringify(generation.data?[origin,...[actor,peer].sort(),generation.data]:[origin,...[actor,peer].sort()]))
+  const namespace=policy?"e2ee:direct":"e2ee:experimental"
+  const activationId=policy?.activationId||""
   const record=request.action==="send"?{
-    eventId:request.eventId,roomId:request.roomId,senderAccountId:actor,peerAccountId:peer,senderDeviceId:own.deviceId,
+    eventId:request.eventId,roomId:request.roomId,senderAccountId:actor,peerAccountId:peer,senderDeviceId:own.deviceId,...(policy?{activationId}:{}),
     content:request.content,recipients:request.recipients,...(request.ownRecipients===undefined?{}:{ownRecipients:request.ownRecipients}),createdAt:request.createdAt,
     expiresAt:request.createdAt+EXPERIMENTAL_MESSAGE_RETENTION_MS,
-    fingerprint:digest(experimentalMessageIdentity(origin,actor,request)),
+    fingerprint:digest(policy?directMessageIdentity(origin,actor,request as DirectSend):experimentalMessageIdentity(origin,actor,request)),
     proof:{authVersion:version,timestamp:request.timestamp,nonce:request.nonce,signature:request.signature},
   }:{}
   const eventKey=request.action==="send"?digest(JSON.stringify([actor,own.deviceId,request.eventId])):""
   const keys=["user:"+actor,"user:"+peer,registry(actor),registry(peer),"user:"+actor+":friends","user:"+peer+":friends",
-    "e2ee:experimental-message-nonce:"+digest(JSON.stringify([actor,own.deviceId,request.nonce])),
-    "e2ee:experimental-messages:"+roomDigest,"e2ee:experimental-message-sequence:"+roomDigest,generationKey,conversationPolicyKey([actor,peer].sort().join("--"))]
+    namespace+"-message-nonce:"+digest(JSON.stringify([actor,own.deviceId,request.nonce])),
+    policy?"e2ee:direct-messages:"+roomDigest:"e2ee:experimental-messages:"+roomDigest,namespace+"-message-sequence:"+roomDigest,generationKey,policyKey]
   const [status,raw]=await db.eval(experimentalMessageAtomic,keys,[actor,peer,String(version),own.deviceId,own.ed25519,own.curve25519,
-    request.action,String(request.timestamp),request.roomId,eventKey,JSON.stringify(record),String(request.action==="history"?request.after:0),generation.data]) as [number|string,unknown]
+    request.action,String(request.timestamp),request.roomId,eventKey,JSON.stringify(record),String(request.action==="history"?request.after:0),generation.data,mode,typeof rawPolicy==="string"?rawPolicy:"",activationId]) as [number|string,unknown]
   const body=typeof raw==="string"?JSON.parse(raw):raw
   if(Number(status)===1 && request.action==="history"){
     const page=body as {events?:unknown;nextAfter?:number;hasMore?:boolean}

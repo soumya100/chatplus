@@ -1066,7 +1066,7 @@ test("experimental ciphertext history is roster-bound, device-scoped, idempotent
   async function call(action,nonce,options={}){
     const actor=options.actor||"alice",peer=actor==="alice"?"bob":"alice",own=options.device||(actor==="alice"?a:b);
     const keys=["user:"+actor,"user:"+peer,"registry:"+actor,"registry:"+peer,"friends:"+actor,"friends:"+peer,"nonce:"+nonce,options.generation?"history:"+options.generation:"history",options.generation?"sequence:"+options.generation:"sequence","friendship:message","policy:message"];
-    const args=[actor,peer,String(options.version??(actor==="alice"?2:3)),own.deviceId,own.ed25519,own.curve25519,action,String(options.now??now),room,options.key||"event:1",JSON.stringify(options.record||record),String(options.after??0),options.generation??""];
+    const args=[actor,peer,String(options.version??(actor==="alice"?2:3)),own.deviceId,own.ed25519,own.curve25519,action,String(options.now??now),room,options.key||"event:1",JSON.stringify(options.record||record),String(options.after??0),options.generation??"",options.mode||"experimental",options.policy||"",options.activationId||""];
     const [status,body]=(await evalLua(script,keys,args)).split("\n");
     return [Number(status),JSON.parse(body)];
   }
@@ -1147,6 +1147,22 @@ test("experimental ciphertext history is roster-bound, device-scoped, idempotent
   const fresh=await call("history","current-epoch",{actor:"bob",device:other,generation:"a".repeat(64)});
   assert.equal(fresh[0],1);
   assert.deepEqual(fresh[1].events,{});
+  const generation="a".repeat(64),activationId="c".repeat(32);
+  const directPolicy="chatplus-e2ee-direct-v1:"+JSON.stringify({version:1,mode:"encrypted-direct",participants:["alice","bob"],generation,activationId,roomId:room,activatedAt:now-2000});
+  const direct={...record,eventId:"direct",fingerprint:"direct-fingerprint",activationId,ownRecipients:[],recipients:[revised.recipients[1]]};
+  const options={generation,mode:"direct",policy:directPolicy,activationId,record:direct,key:"direct-event"};
+  assert.equal((await call("send","direct-no-policy",options))[0],0);
+  await redis(["SET","policy:message",directPolicy,"EX",60]);
+  assert.equal((await call("send","direct-expiring-policy",options))[0],0);
+  await redis(["SET","policy:message",directPolicy]);
+  assert.equal((await call("send","direct-wrong-policy",{...options,policy:directPolicy+" "}))[0],0);
+  assert.equal((await call("send","direct-wrong-id",{...options,activationId:"d".repeat(32)}))[0],0);
+  assert.equal((await call("send","direct-before-cutover",{...options,record:{...direct,createdAt:now-3000,expiresAt:now-3000+604800000}}))[0],0);
+  assert.equal((await call("send","direct-correct",options))[0],1);
+  assert.equal((await call("history","direct-history",{...options,actor:"bob",device:other}))[1].events[0].activationId,activationId);
+  assert.equal((await call("history","experimental-after-cutover",{generation,actor:"bob",device:other}))[0],0);
+  await redis(["SET","policy:message","unknown-reservation"]);
+  assert.equal((await call("history","direct-replaced-policy",{...options,actor:"bob",device:other}))[0],0);
 });
 
 
