@@ -43,3 +43,36 @@ export async function verifyLegacyManifest(rawBatch:unknown,rawManifest:unknown,
   if(rows.length!==b.messageCount||await legacyManifestDigest(b,rows,now)!==b.manifestDigest)throw Error("Migration manifest mismatch.")
   return rows
 }
+
+
+const reviewResponse=z.object({
+  batch:legacyMigrationBatchSchema,manifest:legacyMigrationManifestSchema,
+  approvedByMe:z.boolean(),approvedByPeer:z.boolean(),executionEnabled:z.literal(false),
+}).strict()
+
+// Supply pinned devices and the active room from local trusted state.
+// Only expose the parsed snapshot after verification. Never persist it.
+type ReviewContext=Pick<LegacyMigrationBatch,"origin"|"generation"|"activationId"|"roomId"> & {
+  self:LegacyMigrationBatch["participants"][number]
+  peer:LegacyMigrationBatch["participants"][number]
+}
+export async function verifyLegacyReviewResponse(raw:unknown,context:ReviewContext,clock=Date.now){
+  const result=reviewResponse.safeParse(raw)
+  if(!result.success)throw Error("Invalid migration review.")
+  const {batch,manifest,approvedByMe,approvedByPeer}=result.data
+  if(context.self.accountId===context.peer.accountId||batch.origin!==context.origin||
+    batch.generation!==context.generation||batch.activationId!==context.activationId||batch.roomId!==context.roomId)
+    throw Error("Migration review scope changed.")
+  for(const expected of [context.self,context.peer]){
+    const actual=batch.participants.find(p=>p.accountId===expected.accountId)
+    if(!actual||actual.deviceId!==expected.deviceId||actual.ed25519!==expected.ed25519||
+      actual.curve25519!==expected.curve25519||actual.authVersion!==expected.authVersion)
+      throw Error("Migration review identity changed.")
+  }
+  const start=clock()
+  if(!Number.isSafeInteger(start))throw Error("Invalid review clock.")
+  const rows=await verifyLegacyManifest(batch,manifest,start)
+  const end=clock()
+  if(!Number.isSafeInteger(end)||end<start||end>=batch.expiresAt)throw Error("Migration review expired.")
+  return {batch,manifest:rows,approvedByMe,approvedByPeer,executionEnabled:false as const}
+}
