@@ -2163,7 +2163,7 @@ test("legacy approval challenge consumes once and rechecks friendship and device
   const now=Date.now(),generation="a".repeat(64);
   const a={accountId:"alice",deviceId:"alice-device",ed25519:"alice-key",curve25519:"alice-curve",authVersion:2};
   const b={accountId:"bob",deviceId:"bob-device",ed25519:"bob-key",curve25519:"bob-curve",authVersion:3};
-  const batch={origin:"https://chatplus-git-staging-soumya100s-projects.vercel.app",participants:[a,b],generation,issuedAt:now-1000,expiresAt:now+60000,challenge:"b".repeat(32)};
+  const batch={origin:"https://chatplus-git-staging-soumya100s-projects.vercel.app",participants:[a,b],generation,activationId:"a".repeat(32),roomId:"!chatplus-direct-"+"a".repeat(64)+":chatplus.invalid",issuedAt:now-1000,expiresAt:now+60000,challenge:"b".repeat(32)};
   const prefix="chatplus-legacy-approval-issued-v1:",raw=prefix+JSON.stringify(batch);
   const call=(action,value=raw,ks=keys)=>evalLua(script,ks,[action,value]);
   const user=p=>JSON.stringify({id:p.accountId,auth:{sessionVersion:p.authVersion}});
@@ -2180,6 +2180,16 @@ test("legacy approval challenge consumes once and rechecks friendship and device
   await redis(["ZADD",approvalKeys[11],legacyScore,legacyRow]);
   const collect=(action,actor,version,signature="",value=raw,source=expected)=>evalLua(script,approvalKeys,[action,value,actor,String(version),signature,source]);
   assert.equal(await call("issue"),"0","unverified issuance disabled");
+  const direct={version:1,mode:"encrypted-direct",participants:["alice","bob"],generation,activationId:batch.activationId,roomId:batch.roomId,activatedAt:now-2000};
+  const encode=record=>"chatplus-e2ee-direct-v2:"+JSON.stringify(record);
+  assert.equal(await collect("issue-snapshot","alice",2),"0","missing direct room");
+  for(const patch of [{participants:["bob","alice"]},{activationId:"c".repeat(32)},{roomId:"wrong"},{activatedAt:now},{unexpected:true}]){
+    await redis(["SET",policy,encode({...direct,...patch})]);
+    assert.equal(await collect("issue-snapshot","alice",2),"0");
+  }
+  await redis(["SET",policy,encode(direct),"PX","60000"]);
+  assert.equal(await collect("issue-snapshot","alice",2),"0");
+  await redis(["SET",policy,encode(direct)]);
   assert.ok((await collect("issue-snapshot","alice",2)).startsWith("chatplus-legacy-source-v1:"));
   await redis(["ZADD",approvalKeys[12],legacyScore,"changed"]);
   assert.equal(await collect("issue","alice",2),"0");
@@ -2241,7 +2251,7 @@ test("legacy approval challenge consumes once and rechecks friendship and device
   await redis(["HSET",db,"extra-device",device({...b,deviceId:"extra-device"})]);
   assert.equal(await consume(),"0");await redis(["HDEL",db,"extra-device"]);
   await redis(["SET",policy,"reserved"]);
-  assert.equal(await consume(),"0");await redis(["DEL",policy]);
+  assert.equal(await consume(),"0");await redis(["SET",policy,encode(direct)]);
   await redis(["SREM",fb,a.accountId]);
   assert.equal(await consume(),"0");await redis(["SADD",fb,a.accountId]);
   assert.deepEqual((await Promise.all([consume(),consume()])).sort(),["0","1"]);
@@ -2251,5 +2261,5 @@ test("legacy approval challenge consumes once and rechecks friendship and device
   assert.equal(await collect("submit","alice",2,aliceSignature),"0");
   assert.equal(await call("consume"),"0");
   assert.equal(await call("issue",prefix+JSON.stringify({...batch,challenge:"e".repeat(32)})),"0");
-  assert.equal(await redis(["EXISTS",policy]),"0");
+  assert.equal(await redis(["GET",policy]),encode(direct));
 });
