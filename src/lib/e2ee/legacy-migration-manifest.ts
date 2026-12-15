@@ -47,7 +47,7 @@ export async function verifyLegacyManifest(rawBatch:unknown,rawManifest:unknown,
 
 const reviewResponse=z.object({
   batch:legacyMigrationBatchSchema,manifest:legacyMigrationManifestSchema,
-  approvedByMe:z.boolean(),approvedByPeer:z.boolean(),executionEnabled:z.literal(false),
+  approvedByMe:z.boolean(),approvedByPeer:z.boolean(),executionEnabled:z.literal(false),deliveryReady:z.literal(true).optional(),
 }).strict()
 
 // Supply pinned devices and the active room from local trusted state.
@@ -59,7 +59,8 @@ type ReviewContext=Pick<LegacyMigrationBatch,"origin"|"generation"|"activationId
 export async function verifyLegacyReviewResponse(raw:unknown,context:ReviewContext,clock=Date.now){
   const result=reviewResponse.safeParse(raw)
   if(!result.success)throw Error("Invalid migration review.")
-  const {batch,manifest,approvedByMe,approvedByPeer}=result.data
+  const {batch,manifest,approvedByMe,approvedByPeer,deliveryReady}=result.data
+  if(deliveryReady&&(!approvedByMe||!approvedByPeer))throw Error("Invalid migration review.")
   if(context.self.accountId===context.peer.accountId||batch.origin!==context.origin||
     batch.generation!==context.generation||batch.activationId!==context.activationId||batch.roomId!==context.roomId)
     throw Error("Migration review scope changed.")
@@ -74,5 +75,5 @@ export async function verifyLegacyReviewResponse(raw:unknown,context:ReviewConte
   const rows=await verifyLegacyManifest(batch,manifest,start)
   const end=clock()
   if(!Number.isSafeInteger(end)||end<start||end>=batch.expiresAt)throw Error("Migration review expired.")
-  return {batch,manifest:rows,approvedByMe,approvedByPeer,executionEnabled:false as const}
+  return {batch,manifest:rows,approvedByMe,approvedByPeer,executionEnabled:false as const,deliveryReady}
 }
