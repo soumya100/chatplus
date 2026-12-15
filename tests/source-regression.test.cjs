@@ -1378,3 +1378,20 @@ test("direct offline queue keeps exact FIFO ciphertext and durable retry schedul
   assert.match(outbox,/DIRECT_OUTBOX_LIMIT=10/);
   assert.match(outbox,/Math.min\(300000,15000\*/);
 });
+
+test("unavailable AI media keeps recovery explicit and scoped to one image", () => {
+  const ui = read("src/components/ai/AIChat.tsx");
+  assert.match(ui, /<GeneratedImageCard\s+key=\{message\.imageData\}/);
+  assert.match(ui, /onError=\{\(\) => setFailed\(true\)\}/);
+  assert.match(ui, /role="status"[^>]*>\s*This saved image is unavailable/);
+  assert.match(ui, /setFailed\(false\)[^>]+>Retry loading<\/button>\s*\) : \([\s\S]+?Open full size/);
+  assert.match(ui, /onRegenerate && <button type="button" onClick=\{onRegenerate\} disabled=\{busy\}/);
+  assert.match(ui, /if \(appendUserMessage\) setInput\(""\)/);
+});
+
+test("create group dialog has named controls and keyboard-operable member toggles", () => {
+  const ui = read("src/components/dashboardLayout/CreateGroupModal.tsx");
+  assert.match(ui, /aria-label="Close create group dialog"/);
+  assert.match(ui, /htmlFor=\{groupNameId\}[\s\S]*?<input\s+id=\{groupNameId\}/);
+  assert.match(ui, /<button\s+type="button"\s+aria-pressed=\{isSelected\}/);
+});

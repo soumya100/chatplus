@@ -325,6 +325,7 @@ async function exerciseBrowser(name, browserType) {
 
     assert.deepEqual(pageErrors, [], `${name}: no uncaught browser errors should occur during authentication journeys`);
     assert.deepEqual(failedRequests, [], `${name}: no network requests should fail during authentication journeys; failed requests: ${JSON.stringify(failedRequests)}`);
+    await require("./generated-image-smoke.cjs")(page.context());
     console.log(`${name}: login, password toggle, signup validation, responsive viewports passed`);
   } finally {
     await close();
