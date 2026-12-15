@@ -2257,6 +2257,13 @@ test("legacy approval challenge consumes once and rechecks friendship and device
   assert.deepEqual((await Promise.all([consume(),consume()])).sort(),["0","1"]);
   assert.equal(await redis(["GET",challenge]),"chatplus-legacy-approval-consumed-v1:"+JSON.stringify(batch));
   assert.equal(await redis(["TTL",challenge]),"-1");
+  const consumed=await redis(["GET",challenge]);
+  assert.ok((await collect("delivery-snapshot","alice",2,"",consumed)).startsWith("chatplus-legacy-source-v1:"));
+  assert.equal(await collect("delivery-review","bob",3,"",consumed),"4");
+  assert.equal(await collect("delivery-review","bob",3,"",raw),"0");
+  await redis(["ZADD",approvalKeys[12],legacyScore,"changed"]);
+  assert.equal(await collect("delivery-review","alice",2,"",consumed),"0");
+  await redis(["DEL",approvalKeys[12]]);
   assert.equal(await collect("review","alice",2),"0");
   assert.equal(await collect("submit","alice",2,aliceSignature),"0");
   assert.equal(await call("consume"),"0");
