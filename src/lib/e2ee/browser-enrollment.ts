@@ -1016,7 +1016,7 @@ export async function reconcileDirectPending(accountId:string,target:string,acti
   },true,signal)
   return result??{state:"none"} as const
 }
-export type TestMessageView={id:string;sequence:number;createdAt:number;expiresAt:number;outgoing:boolean;body:string|null;status:"decrypted"|"unavailable";reference?:DirectReference;action?:DirectAction}
+export type TestMessageView={importedAt?:number;id:string;sequence:number;createdAt:number;expiresAt:number;outgoing:boolean;body:string|null;status:"decrypted"|"unavailable";reference?:DirectReference;action?:DirectAction}
 
 async function experimentalMessageRequest(machine:Machine,scope:string,actor:string,version:number,identity:EnrollmentPublicIdentity,target:string,roomId:string,action:"send"|"history",fields:Partial<PendingTestMessage>&{after?:number},signal?:AbortSignal){
   signal?.throwIfAborted()
@@ -1205,6 +1205,14 @@ async function readCiphertextHistory(accountId:string,target:string,signal?:Abor
     const directory=await queryPeer(machine,scope,identity,accountId,version,target,signal)
     const direct=directActivationId?await activeDirectRoomContext(accountId,target,directActivationId,directory.context.generation,signal):null
     const roomId=direct?.roomId||directory.context.roomId
+    let historyBatch:Promise<ReturnType<typeof legacyMigrationBatchSchema.parse>>|undefined
+    async function consumedBatch(){
+      const response=await fetch("/api/e2ee/legacy-migration-approval",{method:"POST",credentials:"same-origin",
+        cache:"no-store",redirect:"error",signal,headers:{"Content-Type":"application/json"},
+        body:JSON.stringify({action:"metadata",peerAccountId:target})})
+      if(!response.ok)throw Error("History batch unavailable.")
+      return legacyMigrationBatchSchema.parse((await response.json()).batch)
+    }
     const ownUser="@u_"+scope+":chatplus.invalid"
     const pins=await readPins(scope,identity.deviceId)
     const active=_devices.filter(d=>d.revokedAt===null)
@@ -1246,8 +1254,20 @@ async function readCiphertextHistory(accountId:string,target:string,signal?:Abor
           if(decrypted.sender?.toString()!==user||decrypted.senderDevice?.toString()!==sender.deviceId||
             String(decrypted.senderCurve25519Key)!==sender.curve25519||String(decrypted.senderClaimedEd25519Key)!==sender.ed25519) throw new Error("Decrypted sender mismatch.")
           const payload=JSON.parse(decrypted.event)
-          if(payload.type!=="m.room.message")throw Error("Encrypted event type mismatch.")
-          if(direct){
+          if(direct&&payload.type===LEGACY_MIGRATION_EVENT_TYPE){
+            const batch=await (historyBatch??=consumedBatch())
+            const author=batch.participants.find(p=>p.accountId===event.senderAccountId)
+            if(!author||author.deviceId!==sender.deviceId||author.ed25519!==sender.ed25519||author.curve25519!==sender.curve25519||
+              batch.origin!==location.origin||batch.roomId!==roomId||batch.generation!==direct.generation||
+              batch.activationId!==direct.activationId||event.createdAt<batch.issuedAt||event.createdAt>=batch.expiresAt)
+              throw Error("Unexpected historical sender or room.")
+            const copy=await validateLegacyMigrationPayload({origin:batch.origin,actor:event.senderAccountId,peer:outgoing?target:accountId,
+              generation:direct.generation,activationId:direct.activationId,roomId,migrationId:batch.migrationId,checkpoint:batch.checkpoint},
+              payload.content,event.senderAccountId,event.eventId)
+            view.body=copy.body
+            view.importedAt=copy.original.timestamp
+          }else if(payload.type!=="m.room.message")throw Error("Encrypted event type mismatch.")
+          else if(direct){
             const content=parseDirectPlaintext(payload.content,event.senderAccountId,direct.activationId,event.eventId)
             view.body=content.body
             view.action=content.action
@@ -1779,7 +1799,7 @@ export async function reviewPilotHistory(accountId:string,target:string,activati
   return result
 }
 
-import {prepareLegacyMigrationPayload,migrationTransition,type MigrationJournalAction,type MigrationJournalBinding,type MigrationJournalEntry} from "./legacy-migration-contract"
+import {LEGACY_MIGRATION_EVENT_TYPE,validateLegacyMigrationPayload,prepareLegacyMigrationPayload,migrationTransition,type MigrationJournalAction,type MigrationJournalBinding,type MigrationJournalEntry} from "./legacy-migration-contract"
 
 // Internal staging storage only. This operation grants no send authority.
 // A single strict transaction serializes competing tabs for the same event.
@@ -1805,8 +1825,19 @@ export async function updateMigrationJournal(binding:MigrationJournalBinding,act
   }finally{db.close()}
 }
 
-// Receipt-only recovery. This can neither reserve an event nor send one.
-export async function reconcilePilotHistory(accountId:string,target:string,activationId:string,review:LegacyReview,sourceId:string,signal:AbortSignal){
+export function reconcilePilotHistory(accountId:string,target:string,activationId:string,review:LegacyReview,sourceId:string,signal:AbortSignal){
+  return pilotHistoryEvent(accountId,target,activationId,review,sourceId,signal,false)
+}
+
+export async function deliverPilotHistory(accountId:string,target:string,activationId:string,review:LegacyReview,sourceId:string,signal:AbortSignal){
+  if(!review.deliveryReady||!review.approvedByMe||!review.approvedByPeer||document.hidden)throw Error("Delivery unavailable.")
+  const expected=legacyMigrationApprovalStatement(review.batch,accountId)
+  const current=await reviewPilotHistory(accountId,target,activationId,signal)
+  if(!current.deliveryReady||legacyMigrationApprovalStatement(current.batch,accountId)!==expected)throw Error("Approved history changed.")
+  return pilotHistoryEvent(accountId,target,activationId,current,sourceId,signal,true)
+}
+
+async function pilotHistoryEvent(accountId:string,target:string,activationId:string,review:LegacyReview,sourceId:string,signal:AbortSignal,deliver:boolean){
   const origin=location.origin
   if(origin!=="https://chatplus-git-staging-soumya100s-projects.vercel.app")throw Error("Staging required.")
   const snapshot=structuredClone(review)
@@ -1824,11 +1855,51 @@ export async function reconcilePilotHistory(accountId:string,target:string,activ
     })
     const row=manifest.find(r=>r.id===sourceId&&r.senderId===accountId)
     if(!row)throw Error("Reviewed author message required.")
-    const {eventId}=await prepareLegacyMigrationPayload({origin,actor:accountId,peer:target,generation:direct.generation,
+    const payload=await prepareLegacyMigrationPayload({origin,actor:accountId,peer:target,generation:direct.generation,
       activationId,roomId:direct.roomId,migrationId:batch.migrationId,checkpoint:batch.checkpoint},row)
+    const {eventId}=payload
     const binding={eventId,checkpoint:batch.checkpoint,manifestDigest:batch.manifestDigest,deviceId:identity.deviceId,senderKey:identity.curve25519}
     signal.throwIfAborted()
-    const entry=await updateMigrationJournal(binding,{kind:"read"})
+    let entry=await updateMigrationJournal(binding,{kind:"read"})
+    if(!entry&&deliver){
+      const live=()=>{
+        signal.throwIfAborted()
+        if(document.hidden||Date.now()>=batch.expiresAt||!snapshot.deliveryReady)throw Error("Delivery window closed.")
+      }
+      live()
+      await assertOlmClaimSettled(scope,identity.deviceId,target)
+      await assertOlmClaimSettled(scope,identity.deviceId,accountId)
+      const sdk=await import("@matrix-org/matrix-sdk-crypto-wasm")
+      const roomId=direct.roomId,recipients=recipientSnapshot(directory.devices)
+      const markerKey=JSON.stringify(["direct-preparation-session",scope,identity.deviceId,target,roomId])
+      const marker=await journalRead<TestSessionMarker>(markerKey)
+      const pending=await directPending(JSON.stringify(["direct-message-out",scope,identity.deviceId,target,roomId]))
+      const readiness=experimentalComposerState({identity,peer:recipients,siblings:[],pending,marker,now:Date.now(),retentionMs:EXPERIMENTAL_MESSAGE_RETENTION_MS})
+      if(pending||!marker||readiness.kind!=="ready"||directRotationNeeded(marker,recipients,[],Date.now()))
+        throw Error("Prepare the current direct session before importing.")
+      const token=hex(crypto.getRandomValues(new Uint8Array(16)))
+      live()
+      await updateMigrationJournal(binding,{kind:"reserve",token})
+      // Count this use before the SDK ratchet advances. A crash can overcount
+      // one rotation slot, but cannot grant an extra use or allow re-encryption.
+      await journalWrite(markerKey,{...marker,sentCount:(marker.sentCount??0)+1})
+      live()
+      const content=megolmCiphertextSchema.parse(JSON.parse(await machine.encryptRoomEvent(
+        new sdk.RoomId(roomId),LEGACY_MIGRATION_EVENT_TYPE,JSON.stringify(payload))))
+      if(content.session_id!==marker.sessionId||content.device_id!==identity.deviceId||content.sender_key!==identity.curve25519){
+        await journalUpdate([[markerKey,undefined]])
+        throw Error("Direct session changed.")
+      }
+      const message:PendingTestMessage={eventId,createdAt:Date.now(),recipients,ownRecipients:[],content}
+      const fingerprint=await sha256Text(directMessageIdentity(origin,accountId,{...message,action:"send",
+        deviceId:identity.deviceId,peerAccountId:target,roomId,activationId} as DirectSend))
+      entry=await updateMigrationJournal(binding,{kind:"stage",token,content,fingerprint})
+      if(entry?.state!=="pending"||entry.fingerprint!==fingerprint)throw Error("Ciphertext not committed.")
+      live()
+      const reply=await directCiphertextRequest(machine,scope,accountId,version,identity,direct,"send",message,signal)
+      if(reply.eventId!==eventId||!Number.isSafeInteger(reply.sequence)||reply.sequence<1||typeof reply.duplicate!=="boolean")
+        throw Error("Unexpected encrypted delivery response.")
+    }
     if(!entry)return "missing" as const
     if(entry.state!=="pending")return entry.state
     if(document.hidden||Date.now()>=batch.expiresAt)throw Error("Review expired.")
