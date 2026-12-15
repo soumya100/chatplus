@@ -136,7 +136,7 @@ test("review wrapper only accepts signatures for the current session and server-
   const manifest=[{id:"fixture-one",senderId:"alice",receiverId:"bob",text:"fixture",timestamp:now-2000}];
   const left=[JSON.stringify(manifest[0]),String(manifest[0].timestamp)],expected=JSON.stringify([left,[],""]);
   let sourceValid=true;
-  const db={get:async()=>stored,eval:async(script,keys,args)=>{calls.push({keys,args});return args[0]==="source-snapshot"?"chatplus-legacy-source-v1:"+JSON.stringify([left,{},"",String(now)]):status;}};
+  const db={get:async()=>stored,eval:async(script,keys,args)=>{calls.push({keys,args});return ["source-snapshot","delivery-snapshot"].includes(args[0])?"chatplus-legacy-source-v1:"+JSON.stringify([left,{},"",String(now)]):status;}};
   const staging=load("staging-cutover-policy");
   const store=load("legacy-migration-challenge-store",{
     "../db":{db},
@@ -181,4 +181,14 @@ test("review wrapper only accepts signatures for the current session and server-
   stored=stored.replace("issued","consumed");
   assert.equal(await review(),null);
   assert.equal(calls.length,9);
+  const delivery="E2EE_LEGACY_MIGRATION_DELIVERY_ENABLED",prior=process.env[delivery];
+  t.after(()=>{if(prior===undefined)delete process.env[delivery];else process.env[delivery]=prior;});
+  process.env[delivery]="true";
+  sourceValid=true;
+  status=4;
+  assert.equal(await review(submit()),null);
+  assert.equal((await review()).deliveryReady,true);
+  assert.deepEqual(calls.slice(-2).map(c=>c.args[0]),["delivery-snapshot","delivery-review"]);
+  assert.deepEqual(await store.consumedHistoryMetadata(origin,"alice","bob",2),{batch});
+  assert.equal(await store.consumedHistoryMetadata(origin,"alice","bob",3),null);
 });
