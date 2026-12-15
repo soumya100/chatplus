@@ -1779,7 +1779,7 @@ export async function reviewPilotHistory(accountId:string,target:string,activati
   return result
 }
 
-import {migrationTransition,type MigrationJournalAction,type MigrationJournalBinding,type MigrationJournalEntry} from "./legacy-migration-contract"
+import {prepareLegacyMigrationPayload,migrationTransition,type MigrationJournalAction,type MigrationJournalBinding,type MigrationJournalEntry} from "./legacy-migration-contract"
 
 // Internal staging storage only. This operation grants no send authority.
 // A single strict transaction serializes competing tabs for the same event.
@@ -1803,4 +1803,43 @@ export async function updateMigrationJournal(binding:MigrationJournalBinding,act
       tx.onabort=tx.onerror=()=>reject(Error("Migration journal unavailable or transition blocked."))
     })
   }finally{db.close()}
+}
+
+// Receipt-only recovery. This can neither reserve an event nor send one.
+export async function reconcilePilotHistory(accountId:string,target:string,activationId:string,review:LegacyReview,sourceId:string,signal:AbortSignal){
+  const origin=location.origin
+  if(origin!=="https://chatplus-git-staging-soumya100s-projects.vercel.app")throw Error("Staging required.")
+  const snapshot=structuredClone(review)
+  const result=await withRegisteredBrowser(accountId,async(scope,identity,devices,machine,version)=>{
+    const directory=await queryPeer(machine,scope,identity,accountId,version,target,signal)
+    const direct=await activeDirectRoomContext(accountId,target,activationId,directory.context.generation,signal)
+    const peer=directory.devices[0]
+    const revision=snapshot.batch.participants.find(p=>p.accountId===target)?.authVersion
+    if(revision===undefined||devices.filter(d=>d.revokedAt===null).length!==1||
+      directory.devices.length!==1||!peer||peer.comparison!=="matched")throw Error("Verified devices required.")
+    const {batch,manifest}=await verifyLegacyReviewResponse(snapshot,{
+      origin,generation:direct.generation,activationId,roomId:direct.roomId,
+      self:{accountId,deviceId:identity.deviceId,ed25519:identity.ed25519,curve25519:identity.curve25519,authVersion:version},
+      peer:{accountId:target,deviceId:peer.deviceId,ed25519:peer.ed25519,curve25519:peer.curve25519,authVersion:revision},
+    })
+    const row=manifest.find(r=>r.id===sourceId&&r.senderId===accountId)
+    if(!row)throw Error("Reviewed author message required.")
+    const {eventId}=await prepareLegacyMigrationPayload({origin,actor:accountId,peer:target,generation:direct.generation,
+      activationId,roomId:direct.roomId,migrationId:batch.migrationId,checkpoint:batch.checkpoint},row)
+    const binding={eventId,checkpoint:batch.checkpoint,manifestDigest:batch.manifestDigest,deviceId:identity.deviceId,senderKey:identity.curve25519}
+    signal.throwIfAborted()
+    const entry=await updateMigrationJournal(binding,{kind:"read"})
+    if(!entry)return "missing" as const
+    if(entry.state!=="pending")return entry.state
+    if(document.hidden||Date.now()>=batch.expiresAt)throw Error("Review expired.")
+    const receipt=directReceiptSchema.parse(await directCiphertextRequest(machine,scope,accountId,version,identity,direct,
+      "receipt",{eventId,fingerprint:entry.fingerprint},signal))
+    signal.throwIfAborted()
+    if(document.hidden||Date.now()>=batch.expiresAt)throw Error("Review expired.")
+    const updated=await updateMigrationJournal(binding,{kind:"receipt",receipt})
+    if(!updated||updated.state==="reserved")throw Error("Unexpected journal state.")
+    return updated.state
+  },true,signal)
+  if(!result)throw Error("Registered browser required.")
+  return result
 }
