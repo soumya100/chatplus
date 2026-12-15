@@ -473,7 +473,7 @@ async function pruneJournal() {
         // an uncertain send into a fresh encryption or replay.
         let kind:unknown
         try{kind=JSON.parse(String(item.key))[0]}catch{}
-        const protectedKind=["test-message-out","direct-message-out","test-room-out","direct-preparation-room-out","active-direct-room-out","in-processing"].includes(String(kind))
+        const protectedKind=["legacy-import-out","test-message-out","direct-message-out","test-room-out","direct-preparation-room-out","active-direct-room-out","in-processing"].includes(String(kind))
         const expiry = item.value?.expiresAt ?? Number(item.value?.createdAt) + DEVICE_EVENT_RETENTION_MS
         if (!protectedKind && Number.isFinite(expiry) && expiry <= Date.now()) item.delete()
         item.continue()
@@ -1777,4 +1777,30 @@ export async function reviewPilotHistory(accountId:string,target:string,activati
   },true,signal)
   if(!result)throw Error("Registered browser required.")
   return result
+}
+
+import {migrationTransition,type MigrationJournalAction,type MigrationJournalBinding,type MigrationJournalEntry} from "./legacy-migration-contract"
+
+// Internal staging storage only. This operation grants no send authority.
+// A single strict transaction serializes competing tabs for the same event.
+export async function updateMigrationJournal(binding:MigrationJournalBinding,action:MigrationJournalAction){
+  if(location.origin!=="https://chatplus-git-staging-soumya100s-projects.vercel.app")throw Error("Staging required.")
+  const pinned=structuredClone(binding),operation=structuredClone(action)
+  const key=JSON.stringify(["legacy-import-out",pinned.eventId])
+  const db=await openDatabase()
+  try{
+    return await new Promise<MigrationJournalEntry|undefined>((resolve,reject)=>{
+      const tx=db.transaction(EVENT_JOURNAL,"readwrite",{durability:"strict"})
+      const store=tx.objectStore(EVENT_JOURNAL),request=store.get(key)
+      let result:MigrationJournalEntry|undefined
+      request.onsuccess=()=>{
+        try{
+          result=migrationTransition(pinned,request.result,operation)
+          if(operation.kind!=="read"&&result)store.put(result,key)
+        }catch{tx.abort()}
+      }
+      tx.oncomplete=()=>resolve(result?.state==="reserved"&&operation.kind==="read"?{...result,token:""}:result)
+      tx.onabort=tx.onerror=()=>reject(Error("Migration journal unavailable or transition blocked."))
+    })
+  }finally{db.close()}
 }
