@@ -6,7 +6,7 @@ import {pusherClient} from "@/lib/pusher"
 import {e2eeWakeupChannel,e2eeWakeupSchema,E2EE_WAKEUP_EVENT} from "@/lib/e2ee/wakeup-contract"
 import {sasSessionIdentity} from "@/lib/e2ee/sas-contract"
 import Link from "next/link"
-import {deliverPilotHistory,reconcilePilotHistory,reviewPilotHistory,type LegacyReview,inspectExperimentalComposer,readExperimentalMessages,readDirectMessagePage,readDirectMessageWindow,sendExperimentalMessage,maintainDirectSession,queueOfflineDirectMessage,reconcileDirectPending,clearOfflineDirectGrant,type TestMessageView} from "@/lib/e2ee/browser-enrollment"
+import {recoverPilotReceipts,deliverPilotHistory,reconcilePilotHistory,reviewPilotHistory,type LegacyReview,inspectExperimentalComposer,readExperimentalMessages,readDirectMessagePage,readDirectMessageWindow,sendExperimentalMessage,maintainDirectSession,queueOfflineDirectMessage,reconcileDirectPending,clearOfflineDirectGrant,type TestMessageView} from "@/lib/e2ee/browser-enrollment"
 import {fetchChatEncryptionStatus,requireDirectForwardDestination} from "@/lib/e2ee/chat-status-contract"
 import {advanceDirectSync,projectDirectSyncedPage,type DirectSyncState,type DirectAction} from "@/lib/e2ee/direct-message-actions"
 import {DIRECT_OUTBOX_LIMIT} from "@/lib/e2ee/direct-outbox"
@@ -404,6 +404,27 @@ function PilotHistoryReview({accountId,peerId,activationId}:{accountId:string;pe
     },Math.max(0,review.batch.expiresAt-Date.now()))
     return ()=>window.clearTimeout(timer)
   },[review,reset])
+  const recoveryCursor=useRef("")
+  async function recover(){
+    if(request.current||review||document.hidden)return
+    const controller=new AbortController()
+    request.current=controller
+    setBusy(true)
+    setNotice("Checking encrypted copies on this browser…")
+    try{
+      const counts=await recoverPilotReceipts(accountId,peerId,activationId,controller.signal,recoveryCursor.current)
+      if(controller.signal.aborted)return
+      recoveryCursor.current=counts.next
+      const {accepted,pending,reserved,unchecked}=counts
+      setNotice(accepted+pending+reserved+unchecked===0?"No migration records on this browser.":
+        accepted+" accepted, "+pending+" uncertain, "+reserved+" interrupted before sending."+
+        (unchecked?" "+unchecked+" still unchecked. Check again to continue.":""))
+    }catch{
+      if(!controller.signal.aborted)setNotice("Could not finish checking receipts. No copies were sent.")
+    }finally{
+      if(request.current===controller){request.current=null;setBusy(false)}
+    }
+  }
   async function checkDelivery(id:string,send=false){
     if(!review||request.current||document.hidden)return
     const controller=new AbortController()
@@ -448,7 +469,8 @@ function PilotHistoryReview({accountId,peerId,activationId}:{accountId:string;pe
   }
   if(!enabled)return null
   return <div className="text-xs">
-    <button type="button" className="font-semibold underline" disabled={busy} onClick={()=>void run(false)}>{busy&&!review?"Checking history…":"Review staging history"}</button>
+    <button type="button" className="font-semibold underline" disabled={busy} onClick={()=>void run(false)}>Review staging history</button>
+    <button type="button" className="ml-3 font-semibold underline" disabled={busy} onClick={()=>void recover()}>Check interrupted deliveries</button>
     <span role="status" className="ml-2">{notice}</span>
     <dialog ref={dialog} onCancel={reset} aria-labelledby="pilot-review-title" className="m-auto w-[94vw] max-w-lg rounded-xl bg-white p-5 text-sm text-zinc-900 shadow-xl backdrop:bg-black/50 dark:bg-zinc-900 dark:text-white">
       {review&&<>
