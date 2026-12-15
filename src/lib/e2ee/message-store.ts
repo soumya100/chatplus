@@ -198,7 +198,11 @@ if mode=="direct" then
       if item.expiresAt>now and permitted(item) then table.insert(page,item) end
       if #page==20 then break end
     end
-    return {1,cjson.encode({events=page,nextAfter=nextAfter,hasMore=(#scan/2)>scanned})}
+    -- The next request uses an exclusive sequence cursor. A tie across
+    -- either the visible page or scan limit would silently skip a row.
+    local hasMore=(#scan/2)>scanned
+    if hasMore and tonumber(scan[scanned*2+2])==nextAfter then return {-6,"{}"} end
+    return {1,cjson.encode({events=page,nextAfter=nextAfter,hasMore=hasMore})}
   end
 else
   local items=redis.call("HGETALL",KEYS[8])

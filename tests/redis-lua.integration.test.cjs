@@ -1952,6 +1952,11 @@ test("indexed direct history migrates bounded pilot rows, scales beyond 64 and n
   assert.equal(retry[1].duplicate,true);
   assert.equal(retry[1].sequence,84);
   assert.equal(await redis(["HLEN","history"]),"83");
+  // An exclusive cursor would skip event-22 if its score tied the last
+  // visible message. The 81st scanned row also protects a filtered page.
+  await redis(["ZADD","seq-index","21","event-22"]);
+  assert.equal((await call("history","page-tie",{actor:"bob"}))[0],-6);
+  await redis(["ZADD","seq-index","22","event-22"]);
   const page=(await call("history","first-page",{actor:"bob"}))[1];
   assert.equal(page.events.length,20);
   assert.equal(page.nextAfter,21);
@@ -1961,6 +1966,9 @@ test("indexed direct history migrates bounded pilot rows, scales beyond 64 and n
   await redis(["HSET","registry:bob",c.deviceId,JSON.stringify(c)]);
   const newRecord=make(85,now-1000,30*day,[b,c]);
   assert.equal((await call("send","new-roster",{record:newRecord}))[0],1);
+  await redis(["ZADD","seq-index","81","event-82"]);
+  assert.equal((await call("history","scan-tie",{actor:"bob",device:c}))[0],-6);
+  await redis(["ZADD","seq-index","82","event-82"]);
   const invisible=(await call("history","new-device-first",{actor:"bob",device:c}))[1];
   assert.deepEqual(invisible.events,{});
   assert.equal(invisible.nextAfter,81);
