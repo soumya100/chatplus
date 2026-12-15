@@ -130,7 +130,8 @@ test("pilot review signs only the confirmed challenge and validates the returned
     stored=payload.migrationTransition(binding,stored,operation);
     return stored;
   };
-  new Function(...Object.keys(env),code+"\nupdateMigrationJournal=journal;")(...Object.values(env));
+  env.bindings=async()=>[binding];
+  new Function(...Object.keys(env),code+"\nupdateMigrationJournal=journal; migrationBindings=bindings;")(...Object.values(env));
   const run=confirmed=>env.exports.reviewPilotHistory("alice","bob",activationId,new AbortController().signal,confirmed);
   const reviewed=await run();
   assert.deepEqual(requests,[{action:"review",peerAccountId:"bob"}]);
@@ -191,4 +192,29 @@ test("pilot review signs only the confirmed challenge and validates the returned
   assert.equal(await deliver(approved),"accepted");
   assert.equal(encrypted,1);
   assert.equal(lookups.filter(([action])=>action==="send").length,1);
+
+  // The approval window has closed. Only the consumed batch metadata
+  // and signed receipt endpoint may be used, including after a reload.
+  env.Date.now=()=>batch.expiresAt+60000;
+  receipt={batch};
+  requests.length=0;
+  lookups.length=0;
+  const recover=()=>env.exports.recoverPilotReceipts("alice","bob",activationId,new AbortController().signal);
+  stored=payload.migrationTransition(binding,undefined,{kind:"reserve",token});
+  assert.equal((await recover()).reserved,1);
+  assert.equal(lookups.length,0);
+  stored=payload.migrationTransition(binding,stored,{kind:"stage",token,content,fingerprint});
+  answer={state:"unknown",eventId};
+  assert.equal((await recover()).pending,1);
+  assert.deepEqual(stored.content,content);
+  receipt={batch:{...batch,activationId:"0".repeat(32)}};
+  await assert.rejects(recover(),/context changed/);
+  receipt={batch};
+  answer={state:"accepted",eventId,sequence:7,fingerprint};
+  assert.equal((await recover()).accepted,1);
+  assert.equal((await recover()).accepted,1);
+  assert.equal("content" in stored,false);
+  assert.deepEqual(lookups,Array(2).fill(["receipt",{eventId,fingerprint}]));
+  assert.ok(requests.every(body=>body.action==="metadata"&&body.peerAccountId==="bob"));
+  assert.equal(encrypted,1);
 });
