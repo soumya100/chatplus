@@ -94,9 +94,14 @@ test("pilot review signs only the confirmed challenge and validates the returned
     "./legacy-migration-approval":approval,
     "./legacy-migration-contract":payload,
     "./legacy-migration-manifest":{verifyLegacyReviewResponse:(r,c)=>manifest.verifyLegacyReviewResponse(r,c,()=>now)},
-    "@matrix-org/matrix-sdk-crypto-wasm":{UserId:class {},DeviceKeyId:class {}},
+    "@matrix-org/matrix-sdk-crypto-wasm":{UserId:class {},DeviceKeyId:class {},RoomId:class {}},
   };
   const env={
+    assertOlmClaimSettled:async()=>{},recipientSnapshot:rows=>rows,
+    journalRead:async()=>({sessionId:participants[0].curve25519}),directPending:async()=>undefined,
+    experimentalComposerState:()=>({kind:"ready"}),directRotationNeeded:()=>false,journalWrite:async()=>{},
+    EXPERIMENTAL_MESSAGE_RETENTION_MS:60000,hex:bytes=>Buffer.from(bytes).toString("hex"),
+    megolmCiphertextSchema:{parse:v=>v},sha256Text:async()=>"2".repeat(64),directMessageIdentity:()=>"",
     require:name=>modules[name],exports:{},location:{origin},document:{hidden:false},Date:{now:()=>now},
     withRegisteredBrowser:(_,fn)=>fn("scope",participants[0],[{revokedAt:null}],machine,2),
     queryPeer:async()=>({devices:[{...participants[1],comparison:"matched"}],context:{generation}}),
@@ -112,6 +117,12 @@ test("pilot review signs only the confirmed challenge and validates the returned
   env.directReceiptSchema={parse:value=>value};
   env.directCiphertextRequest=async(...args)=>{
     lookups.push([args[6],args[7]]);
+    if(args[6]==="send"){
+      assert.equal(stored.state,"pending");
+      assert.deepEqual(args[7].content,stored.content);
+      assert.equal(JSON.stringify(args[7]).includes(a.text),false);
+      return {eventId:args[7].eventId,sequence:7,duplicate:false};
+    }
     return answer;
   };
   env.journal=async(binding,operation)=>{
@@ -158,4 +169,26 @@ test("pilot review signs only the confirmed challenge and validates the returned
   assert.equal("content" in stored,false);
   assert.equal(await check(),"accepted");
   assert.deepEqual(lookups,Array(3).fill(["receipt",{eventId,fingerprint}]));
+
+  const deliver=value=>env.exports.deliverPilotHistory("alice","bob",activationId,value,a.id,new AbortController().signal);
+  await assert.rejects(deliver(reviewed),/unavailable/);
+  const approved={...raw,approvedByMe:true,approvedByPeer:true,deliveryReady:true};
+  await assert.rejects(deliver(approved),/changed/);
+  fresh=approved;
+  stored=undefined;
+  let encrypted=0;
+  machine.encryptRoomEvent=async(_,type,body)=>{
+    assert.equal(stored.state,"reserved");
+    assert.equal(type,payload.LEGACY_MIGRATION_EVENT_TYPE);
+    assert.equal(JSON.parse(body).body,a.text);
+    encrypted++;
+    return JSON.stringify(content);
+  };
+  answer={state:"unknown",eventId};
+  assert.equal(await deliver(approved),"pending");
+  answer={state:"accepted",eventId,sequence:7,fingerprint};
+  assert.equal(await deliver(approved),"accepted");
+  assert.equal(await deliver(approved),"accepted");
+  assert.equal(encrypted,1);
+  assert.equal(lookups.filter(([action])=>action==="send").length,1);
 });
