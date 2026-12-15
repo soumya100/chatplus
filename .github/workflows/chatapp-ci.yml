@@ -649,6 +649,15 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
+      # The SHA checkout above is detached. Vercel uses the local branch
+      # for preview overrides and aliases. Keep PR previews on their own ref.
+      - name: Preserve staging branch identity for Vercel
+        if: github.event_name == 'push' && github.ref == 'refs/heads/staging'
+        run: |
+          git switch --create staging "$GITHUB_SHA"
+          test "$(git branch --show-current)" = staging
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+
       - name: Set up Node.js
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
         with:
