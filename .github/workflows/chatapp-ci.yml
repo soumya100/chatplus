@@ -88,6 +88,7 @@ jobs:
           node --check scripts/staging-validation.cjs
           node --check scripts/staging-accessibility.cjs
           node --check scripts/staging-community-e2e.cjs
+          node --check scripts/staging-e2ee-messages.cjs
 
   redis-lua-integration:
     name: Real Redis Lua integration tests

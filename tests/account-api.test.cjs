@@ -216,8 +216,11 @@ test("pusher auth: group chat channels require membership", async () => {
   assert.equal((await status(await pusherCall({ socket_id: "s1", channel_name: "private-chat__group--does-not-exist" }))).status, 403);
 });
 
-test("pusher auth: direct chat channels require participation and well-formed ids", async () => {
+test("pusher auth: direct chat channels require current friendship, participation and well-formed ids", async () => {
   h.reset();
+  assert.equal((await status(await pusherCall({ socket_id: "s1", channel_name: "private-chat__owner--member" }))).status, 403, "no current friendship");
+  h.seedSet("user:owner:friends", ["member"]);
+  h.seedSet("user:member:friends", ["owner"]);
   assert.equal((await status(await pusherCall({ socket_id: "s1", channel_name: "private-chat__owner--member" }))).status, 200);
   assert.equal((await status(await pusherCall({ socket_id: "s1", channel_name: "private-chat__member--admin" }))).status, 403, "not a participant");
   assert.equal((await status(await pusherCall({ socket_id: "s1", channel_name: "private-chat__owner--admin--extra" }))).status, 403, "malformed chat id");
@@ -227,6 +230,8 @@ test("pusher auth: presence channels carry safe user metadata", async () => {
   h.reset();
   h.setSession("owner", "Owner", { image: "/owner.png" });
   h.seedSet("group:g1:members", ["owner", "member"]);
+  h.seedSet("user:owner:friends", ["member"]);
+  h.seedSet("user:member:friends", ["owner"]);
   assert.equal((await status(await pusherCall({ socket_id: "s1", channel_name: "presence-chat__group--g1" }))).status, 200);
   const groupPresence = h.pusherAuthCalls[h.pusherAuthCalls.length - 1];
   assert.equal(groupPresence.presenceData.user_id, "owner");
@@ -235,6 +240,39 @@ test("pusher auth: presence channels carry safe user metadata", async () => {
   const directPresence = h.pusherAuthCalls[h.pusherAuthCalls.length - 1];
   assert.equal(directPresence.presenceData.user_info.image, "/owner.png");
   assert.equal((await status(await pusherCall({ socket_id: "s1", channel_name: "presence-online-users" }))).status, 200, "global presence is open to authenticated users");
+});
+
+test("pusher auth: reserved direct chats reject both channel types and both chat aliases", async () => {
+  h.reset();
+  h.seedSet("user:owner:friends", ["member"]);
+  h.seedSet("user:member:friends", ["owner"]);
+  const { conversationPolicyKey } = h.loadRoute("src/lib/e2ee/conversation-policy.ts");
+  const channel = name => pusherCall({ socket_id: "s1", channel_name: name });
+  assert.equal((await status(await channel("private-chat__owner--member"))).status, 200);
+  assert.equal((await status(await channel("presence-chat__member--owner"))).status, 200);
+  const before = h.pusherAuthCalls.length;
+  h.seedKv(conversationPolicyKey("owner--member"), "reserved");
+  for (const prefix of ["private-chat__", "presence-chat__"]) {
+    for (const chatId of ["owner--member", "member--owner"]) {
+      assert.equal((await status(await channel(prefix + chatId))).status, 403);
+    }
+  }
+  assert.equal(h.pusherAuthCalls.length, before, "denied requests must not reach Pusher authorization");
+});
+
+test("pusher auth: removed friends and incomplete MFA sessions cannot subscribe", async () => {
+  h.reset();
+  h.seedSet("user:owner:friends", ["member"]);
+  h.seedSet("user:member:friends", ["owner"]);
+  const channel = name => pusherCall({ socket_id: "s1", channel_name: name });
+  assert.equal((await status(await channel("private-chat__owner--member"))).status, 200);
+  h.seedSet("user:owner:friends", []);
+  assert.equal((await status(await channel("private-chat__owner--member"))).status, 403);
+  assert.equal((await status(await channel("presence-chat__owner--member"))).status, 403);
+  h.seedSet("user:owner:friends", ["member"]);
+  h.setSession("owner", "Owner", { mfaPending: true });
+  assert.equal((await status(await channel("private-chat__owner--member"))).status, 401);
+  assert.equal((await status(await channel("private-user__owner"))).status, 401);
 });
 
 test("pusher auth: form-encoded client requests are supported", async () => {
@@ -266,7 +304,8 @@ test("avatar: validates payload, updates only the caller's record", async () => 
 
 // -------------------------------------------------------------------- upload
 test("upload: issues client tokens only for authenticated sessions with a bounded allow-list", async () => {
-  const validPayload = { type: "blob.generate-client-token", payload: { pathname: "a.png", callbackUrl: "http://localhost/api/upload" } };
+  const clientPayload=JSON.stringify({version:1,chatId:"owner--member"});
+  const validPayload = { type: "blob.generate-client-token", payload: { pathname: "a.png", callbackUrl: "http://localhost/api/upload",clientPayload } };
   h.reset({ session: null });
   const unauth = await status(await upload.POST(h.request(validPayload)));
   assert.equal(unauth.status, 401);
@@ -274,6 +313,8 @@ test("upload: issues client tokens only for authenticated sessions with a bounde
   const invalid = await status(await upload.POST(h.request({ nope: true })));
   assert.equal(invalid.status, 400, "payload without a type is rejected");
   h.reset();
+  h.seedSet("user:owner:friends",["member"]);
+  h.seedSet("user:member:friends",["owner"]);
   const ok = await status(await upload.POST(h.request(validPayload)));
   assert.equal(ok.status, 200);
   const config = h.uploadConfigs[0];
@@ -300,7 +341,7 @@ test("upload: issues client tokens only for authenticated sessions with a bounde
   }
   const uploadProbe = (extension, contentType) => ({
     type: "blob.generate-client-token",
-    payload: { pathname: `a.${extension}`, callbackUrl: "http://localhost/api/upload", contentType },
+    payload: { pathname: `a.${extension}`, callbackUrl: "http://localhost/api/upload", contentType,clientPayload },
   });
   const rejectionProbes = [
     { label: "SVG", extension: "sv" + "g", contentType: browserActiveTypes[0] },
@@ -331,7 +372,7 @@ test("uploadMedia classifies media by MIME type first and only falls back to the
   ];
   for (const { name, type, expected, uploadType } of classificationCases) {
     h.reset();
-    const blob = await uploadMedia(new File(["media-bytes"], name, { type }));
+    const blob = await uploadMedia(new File(["media-bytes"], name, { type }),"owner--member");
     assert.equal(blob.mediaType, expected, `${name} (${type}) must classify as ${expected}`);
     assert.equal(h.uploadCalls.length, 1, `${name} must reach blob storage exactly once`);
     assert.equal(h.uploadCalls[0].body.type, uploadType, `the original content type must reach blob storage for ${name}`);
@@ -340,12 +381,12 @@ test("uploadMedia classifies media by MIME type first and only falls back to the
   // Documents keep the "file" classification; a missing generic content type
   // is replaced by the canonical document type reaching storage.
   h.reset();
-  const pdf = await uploadMedia(new File(["pdf-bytes"], "spec.pdf", { type: "application/pdf" }));
+  const pdf = await uploadMedia(new File(["pdf-bytes"], "spec.pdf", { type: "application/pdf" }),"owner--member");
   assert.equal(pdf.mediaType, "file");
   assert.equal(h.uploadCalls[0].body.type, "application/pdf");
 
   h.reset();
-  const unlabeled = await uploadMedia(new File(["pdf-bytes"], "spec.pdf"));
+  const unlabeled = await uploadMedia(new File(["pdf-bytes"], "spec.pdf"),"owner--member");
   assert.equal(unlabeled.mediaType, "file", "no MIME and a document extension stays a file");
   assert.equal(h.uploadCalls[0].body.type, "application/pdf", "the canonical document type is substituted");
 });
@@ -359,7 +400,7 @@ test("uploadMedia keeps the allow-list and the 30 MB ceiling intact", async () =
   for (const [name, type] of [["evil.html", "text/html"], ["evil.svg", "image/svg+xml"]]) {
     h.reset();
     await assert.rejects(
-      () => uploadMedia(new File(["<script/>"], name, { type })),
+      () => uploadMedia(new File(["<script/>"], name, { type }),"owner--member"),
       /not supported/,
       `${name} (${type}) must remain rejected`
     );
@@ -368,7 +409,7 @@ test("uploadMedia keeps the allow-list and the 30 MB ceiling intact", async () =
 
   h.reset();
   await assert.rejects(
-    () => uploadMedia(new File(["x"], "voice.webm")),
+    () => uploadMedia(new File(["x"], "voice.webm"),"owner--member"),
     /not supported/,
     "an extension without a usable MIME type must not admit a media upload"
   );
@@ -376,7 +417,7 @@ test("uploadMedia keeps the allow-list and the 30 MB ceiling intact", async () =
 
   h.reset();
   await assert.rejects(
-    () => uploadMedia(new File([new ArrayBuffer(30 * 1024 * 1024 + 1)], "huge.mp4", { type: "video/mp4" })),
+    () => uploadMedia(new File([new ArrayBuffer(30 * 1024 * 1024 + 1)], "huge.mp4", { type: "video/mp4" }),"owner--member"),
     /30MB/,
     "the 30 MB ceiling must hold"
   );
@@ -414,4 +455,134 @@ test("users search: exact email bypasses oversized directory and stale or suspen
   const ranked=await h.body(await search.GET(h.request(undefined,"GET","http://localhost/api/users/search?q=target")));
   assert.equal(ranked[0].id,"target");
   assert.ok(!ranked.some(user=>user.id==="suspended"));
+});
+
+
+test("experimental ciphertext wakeup channel is exact-account scoped, flag gated and MFA protected",async()=>{
+  const flags={E2EE_DEVICE_REGISTRY_ENABLED:"true",E2EE_KEY_DISTRIBUTION_ENABLED:"true",E2EE_DEVICE_EVENTS_ENABLED:"true",E2EE_EXPERIMENTAL_MESSAGES_ENABLED:"true",NEXTAUTH_URL:"https://fixture.example"};
+  const old=Object.fromEntries(Object.keys(flags).map(k=>[k,process.env[k]]));
+  try{
+    Object.assign(process.env,flags);
+    h.reset();
+    const channel=channel_name=>pusherCall({socket_id:"s1",channel_name});
+    assert.equal((await channel("private-e2ee-wakeup__owner")).status,200);
+    for(const name of ["private-e2ee-wakeup__member","private-e2ee-wakeup__owner__extra","private-e2ee-wakeup__owner-other"])assert.equal((await channel(name)).status,403);
+    h.setSession("owner","Owner",{mfaPending:true});
+    assert.equal((await channel("private-e2ee-wakeup__owner")).status,401);
+    h.setSession("owner");
+    process.env.E2EE_EXPERIMENTAL_MESSAGES_ENABLED="false";
+    assert.equal((await channel("private-e2ee-wakeup__owner")).status,403);
+  }finally{for(const [k,v] of Object.entries(old)){if(v===undefined)delete process.env[k];else process.env[k]=v;}}
+});
+
+
+test("chat upload tokens require a valid legacy destination and reject reserved aliases independently of flags",async()=>{
+  h.reset();
+  h.seedSet("user:owner:friends",["member"]);
+  h.seedSet("user:member:friends",["owner"]);
+  const {conversationPolicyKey}=h.loadRoute("src/lib/e2ee/conversation-policy.ts");
+  const token=(clientPayload)=>upload.POST(h.request({type:"blob.generate-client-token",payload:{pathname:"attachment.png",clientPayload}}));
+  const scope=chatId=>JSON.stringify({version:1,chatId});
+  for(const payload of [undefined,"{}",scope("owner--owner"),scope("owner--member--other"),JSON.stringify({version:1,chatId:"owner--member",extra:true})])assert.equal((await token(payload)).status,400);
+  assert.equal((await token(scope("owner--other"))).status,403);
+  assert.equal((await token(scope("member--other"))).status,403);
+  assert.equal((await token(scope("group--g1"))).status,403);
+  h.setSession("owner","Owner",{mfaPending:true});
+  assert.equal((await token(scope("owner--member"))).status,401);
+  h.setSession("owner");
+  h.seedKv(conversationPolicyKey("owner--member"),"reserved");
+  assert.equal((await token(scope("owner--member"))).status,409);
+  assert.equal((await token(scope("member--owner"))).status,409);
+  assert.equal(h.uploadConfigs.length,0);
+  h.seedSet("group:g1:members",["owner"]);
+  assert.equal((await token(scope("group--g1"))).status,200);
+  const metadata=JSON.parse(h.uploadConfigs[0].tokenPayload);
+  assert.deepEqual(metadata,{userId:"owner",chatId:"group--g1",purpose:"legacy-chat-attachment-v1"});
+});
+
+test("chat media client forwards explicit destination and rejects missing scope before upload",async()=>{
+  h.reset();
+  const {uploadMedia}=h.loadRoute("src/lib/mediaUpload.ts");
+  const file=new File(["fixture"],"test.png",{type:"image/png"});
+  await assert.rejects(()=>uploadMedia(file));
+  assert.equal(h.uploadCalls.length,0);
+  await uploadMedia(file,"owner--member");
+  assert.deepEqual(JSON.parse(h.uploadCalls[0].options.clientPayload),{version:1,chatId:"owner--member"});
+});
+
+
+test("scoped legacy uploads preserve the ten-per-hour per-user quota across conversations",async()=>{
+  h.reset();
+  h.seedSet("user:owner:friends",["member"]);
+  h.seedSet("user:member:friends",["owner"]);
+  h.seedSet("group:g1:members",["owner","member"]);
+  const token=chatId=>upload.POST(h.request({type:"blob.generate-client-token",payload:{pathname:"fixture.png",clientPayload:JSON.stringify({version:1,chatId})}}));
+  for(let i=0;i<10;i++)assert.equal((await token(i%2?"group--g1":"owner--member")).status,200);
+  assert.equal((await token("member--owner")).status,429);
+  assert.equal((await token("group--g1")).status,429);
+  assert.equal(h.uploadConfigs.length,10,"Rate-limited attempts must not issue tokens");
+  h.setSession("member");
+  assert.equal((await token("owner--member")).status,200,"Quota must be per user");
+  assert.equal(h.uploadConfigs.length,11);
+});
+
+test("legacy upload rechecks the reservation and current access after quota evaluation",async()=>{
+  const {conversationPolicyKey}=h.loadRoute("src/lib/e2ee/conversation-policy.ts");
+  const token=()=>upload.POST(h.request({type:"blob.generate-client-token",payload:{pathname:"fixture.png",clientPayload:JSON.stringify({version:1,chatId:"owner--member"})}}));
+  for(const [change,expected] of [
+    [()=>h.seedKv(conversationPolicyKey("owner--member"),"reserved"),409],
+    [()=>h.seedSet("user:owner:friends",[]),403]
+  ]){
+    h.reset();
+    h.seedSet("user:owner:friends",["member"]);
+    h.seedSet("user:member:friends",["owner"]);
+    h.setScriptRaceHook((script,keys)=>{
+      if(script.includes("sliding-window-rate-limit-v1")&&keys[0]==="ratelimit:owner:blob_upload")change();
+    });
+    assert.equal((await token()).status,expected);
+    assert.equal(h.uploadConfigs.length,0);
+  }
+});
+
+
+test("pusher denies reciprocal revocation and reserved group subscriptions",async()=>{
+  h.reset();h.seedSet("user:owner:friends",["member"]);
+  h.seedSet("group:g1:members",["owner","member"]);
+  assert.equal((await pusherCall({socket_id:"s1",channel_name:"private-chat__owner--member"})).status,403);
+  h.seedSet("user:member:friends",["owner"]);
+  h.setUser("member",{suspendedAt:123});
+  assert.equal((await pusherCall({socket_id:"s1",channel_name:"presence-chat__owner--member"})).status,403);
+  const {conversationPolicyKey}=h.loadRoute("src/lib/e2ee/conversation-policy.ts");
+  h.seedKv(conversationPolicyKey("group--g1"),"reserved");
+  for(const prefix of ["private-chat__","presence-chat__"])assert.equal((await pusherCall({socket_id:"s1",channel_name:prefix+"group--g1"})).status,403);
+  assert.equal(h.pusherAuthCalls.length,0);
+});
+
+
+test("legacy upload reservation atomically checks policy and membership and tracks both direct aliases",async()=>{
+  const {conversationPolicyKey,legacyUploadWatermarkKey}=h.loadRoute("src/lib/e2ee/conversation-policy.ts");
+  const token=chatId=>upload.POST(h.request({type:"blob.generate-client-token",payload:{pathname:"fixture.png",clientPayload:JSON.stringify({version:1,chatId})}}));
+  const key=legacyUploadWatermarkKey("owner--member");
+  assert.equal(key,legacyUploadWatermarkKey("member--owner"));
+  for(const scenario of ["policy","revoked","malformed","allowed"]){
+    h.reset();h.seedSet("user:owner:friends",["member"]);h.seedSet("user:member:friends",["owner"]);
+    if(scenario==="malformed")h.seedKv(key,"bad");
+    h.setScriptRaceHook(script=>{
+      if(!script.includes("chatplus-legacy-upload-window-v1"))return;
+      if(scenario==="policy")h.seedKv(conversationPolicyKey("owner--member"),"reserved");
+      if(scenario==="revoked")h.seedSet("user:member:friends",[]);
+    });
+    const response=await token("member--owner");
+    assert.equal(response.status,{policy:409,revoked:403,malformed:503,allowed:200}[scenario]);
+    if(scenario==="allowed"){
+      assert.equal(Number(h.getKv(key)),h.uploadConfigs[0].validUntil);
+      assert.ok(h.uploadConfigs[0].validUntil>Date.now());
+      const future=Date.now()+7200000;h.seedKv(key,String(future));
+      assert.equal((await token("owner--member")).status,200);
+      assert.equal(Number(h.getKv(key)),future);
+    }else{
+      assert.equal(h.uploadConfigs.length,0);
+      assert.equal(h.getKv(key),scenario==="malformed"?"bad":null);
+    }
+  }
 });

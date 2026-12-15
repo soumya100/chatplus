@@ -380,11 +380,56 @@ const db = {
   async zcard(key) { return zcard(key); },
   async zscore(key, member) { return zscore(key, member); },
   async zrange(key, start, end, options) { return zrange(key, start, end, options); },
+  async exists(key) { const value = readRaw(key); return value === undefined || value === null ? 0 : 1; },
   async eval(script, keys, args) {
     if (scriptRaceHook) scriptRaceHook(script, keys, args);
+    if(script.includes("chatplus-direct-mutation-access-v1")){
+      const read=script.includes("chatplus-legacy-read-v1"),remove=script.includes("This message was deleted");
+      const base=remove?4:2,argBase=read?1:remove?6:3,policyIndex=remove?2:1;
+      if(readRaw(keys[policyIndex])==null&&keys.length===base+3&&script.includes("chatplus-group-mutation-access-v1")){
+        const [actor,groupId,mode,email,expectedGeneration="0"]=args.slice(argBase);
+        const group=parse(readRaw(keys[base])),account=parse(readRaw(keys[base+2]));
+        const generation=group?.membershipGeneration===undefined?0:group.membershipGeneration;
+        if(!actor||!groupId||!group||group.id!==groupId||!Number.isSafeInteger(generation)||generation<0||generation!==Number(expectedGeneration)||!account||account.id!==actor||account.suspendedAt!=null||
+          (mode==="member"?!sismember(keys[base+1],actor):mode==="moderator"?(!email||account.email!==email):true)){
+          return read?-1:JSON.stringify({error:"Forbidden"});
+        }
+      }else if(readRaw(keys[policyIndex])==null&&keys.length>base){
+        const [actor,peer,generation]=args.slice(argBase);
+        const a=parse(readRaw(keys[base+3])),b=parse(readRaw(keys[base+4]));
+        if(keys.length!==base+5||!actor||!peer||actor===peer||generation===undefined||
+          !sismember(keys[base],peer)||!sismember(keys[base+1],actor)||(readRaw(keys[base+2])||"")!==generation||
+          !a||!b||a.id!==actor||b.id!==peer||a.suspendedAt!=null||b.suspendedAt!=null){
+          return read?-1:JSON.stringify({error:"Forbidden"});
+        }
+      }
+    }
+    if (script.includes("chatplus-legacy-read-v1")) {
+      if (readRaw(keys[1]) != null) return 0;
+      await db.hdel(keys[0],args[0]);
+      return 1;
+    }
+    if (script.includes("chatplus-friendship-accept-v2")) {
+      const [actor,peer,generation]=args;
+      const a=parse(readRaw(keys[4])),b=parse(readRaw(keys[5]));
+      if(actor===peer||sismember(keys[0],peer)||!sismember(keys[2],peer)||!a||!b||a.id!==actor||b.id!==peer||a.suspendedAt||b.suspendedAt)return 0;
+      sadd(keys[0],peer);
+      sadd(keys[1],actor);
+      srem(keys[2],peer);
+      writeRaw(keys[3],generation);
+      return 1;
+    }
     if (script.includes("community-attachment-lease-release-v1")) {
       if (readRaw(keys[0]) !== args[0]) return 0;
       deleteRaw(keys[0]);
+      return 1;
+    }
+    if(script.includes("chatplus-create-group-v1")){
+      const members=JSON.parse(args[1]);
+      if(keys.length!==9+members.length||[...keys.slice(0,2),...keys.slice(3,9)].some(keyExists))return 0;
+      if([keys[2],...keys.slice(9)].some(key=>readRaw(key)!=null||zsets.has(key)||hashes.has(key)||sismember(key,args[2])))return 0;
+      writeRaw(keys[0],args[0]);sadd(keys[2],args[2]);
+      for(const [i,id] of members.entries()){sadd(keys[1],id);sadd(keys[9+i],args[2]);}
       return 1;
     }
     if (script.includes("create-community-group-cas-v1")) {
@@ -392,6 +437,10 @@ const db = {
       const current = readRaw(keys[0]);
       if (!current || current !== args[0]) return 0;
       const members = JSON.parse(args[3]);
+      const count=Number(args[6]);
+      if(!count||keys.length!==10+members.length+count||keys.slice(-count).some(key=>keyExists(key)))return -1;
+      if(keyExists(keys[1])||keyExists(keys[3])||keys.slice(5+members.length,10+members.length).some(keyExists))return 0;
+      if([keys[2],...keys.slice(4,4+members.length)].some(key=>readRaw(key)!=null||zsets.has(key)||hashes.has(key)||sismember(key,args[4]))||readRaw(keys[4+members.length])!=null)return 0;
       writeRaw(keys[0], args[1]);
       writeRaw(keys[1], args[2]);
       sadd(keys[2], args[4]);
@@ -399,7 +448,7 @@ const db = {
         sadd(keys[3], members[index]);
         sadd(keys[4 + index], args[4]);
       }
-      sadd(keys[keys.length - 1], args[5]);
+      sadd(keys[4+members.length], args[5]);
       return 1;
     }
     if (script.includes("create-community-cas-v1")) {
@@ -407,6 +456,9 @@ const db = {
       const expectedGroups = JSON.parse(args[1]);
       const updatedGroups = JSON.parse(args[2]);
       const memberIds = JSON.parse(args[3]);
+      if(keys.length!==2+expectedGroups.length*2+memberIds.length)return -1;
+      if(expectedGroups.length&&keys.slice(-expectedGroups.length).some(key=>keyExists(key)))return -1;
+      if(keyExists(keys[0]))return 0;
       for (let index = 0; index < expectedGroups.length; index += 1) {
         if (readRaw(keys[2 + index]) !== expectedGroups[index]) return 0;
       }
@@ -424,6 +476,8 @@ const db = {
     if (script.includes("community-announcement-cas-v1")) {
       const current = readRaw(keys[0]);
       if (!current || current !== args[0]) return 0;
+      const count=new Set(parse(current).groupIds||[]).size;
+      if(count&&keys.slice(-count).some(key=>keyExists(key)))return -2;
       writeRaw(keys[0], args[1]);
       return 1;
     }
@@ -472,18 +526,150 @@ if (script.includes("issue-password-reset-token-v1")) {
       applyExpire(keys[0], Math.max(1, Math.ceil((windowMs * 2) / 1000)));
       return [count, count <= limit ? 1 : 0];
     }
+    if (script.includes("chatplus-legacy-expiry-v1")) {
+      const [index,now,retry,mode,raw,id,job]=args;
+      const due=zscore(keys[1],index);
+      if(due==null||Number(due)>Number(now))return 0;
+      if(readRaw(keys[2])!=null){zadd(keys[1],{score:Number(retry),member:index});return -1;}
+      if(mode==="probe")return 1;
+      if(zscore(keys[0],raw)==null){zadd(keys[1],{score:Number(retry),member:index});return -2;}
+      const message=parse(raw);
+      if(!message||message.id!==id||typeof message.expiresAt!=="number"||message.expiresAt>Number(now))return -2;
+      if(job){if(keys[4])srem(keys[4]+":refs",keys[0]+"|"+message.id);zadd(keys[3],{score:Number(now),member:job});}
+      zrem(keys[0],raw);zrem(keys[1],index);return 1;
+    }
+    if(script.includes("chatplus-legacy-upload-window-v1")){
+      if(keyExists(keys[0]))return -1;
+      const [actor,mode,peer,epoch,email]=args;
+      const account=(key,id)=>{const a=parse(readRaw(key));return a&&a.id===id&&a.suspendedAt==null?a:null;};
+      if(mode==="direct"){
+        if(keys.length!==7||actor===peer||!sismember(keys[2],peer)||!sismember(keys[3],actor)||(readRaw(keys[4])||"")!==epoch||!account(keys[5],actor)||!account(keys[6],peer))return -3;
+      }else if(mode==="member"||mode==="moderator"){
+        const g=parse(readRaw(keys[2])),a=account(keys[4],actor),generation=g?.membershipGeneration===undefined?0:g.membershipGeneration;
+        if(keys.length!==5||g?.id!==peer||!a||!Number.isSafeInteger(generation)||generation<0||generation!==Number(epoch)||(mode==="member"?!sismember(keys[3],actor):(!email||a.email!==email)))return -3;
+      }else return -3;
+      const raw=readRaw(keys[1]),prior=Number(raw||0);
+      if(raw!=null&&(!/^\d+$/.test(String(raw))||!Number.isSafeInteger(prior)))return -2;
+      const deadline=Date.now()+3600000;
+      if(deadline>prior)writeRaw(keys[1],String(deadline));
+      return deadline;
+    }
+    if (script.includes("chatplus-legacy-orphan-register-v1")) {
+      const state=readRaw(keys[1]),owner=readRaw(keys[1]+":owner");
+      if(args[2]&&owner&&owner!==args[2])return -1;
+      if(state&&state!=="attached")return 0;
+      if(args[2]&&!owner)writeRaw(keys[1]+":owner",args[2]);
+      if(state)return 0;
+      if(zscore(keys[0],args[0])==null)zadd(keys[0],{score:Number(args[1]),member:args[0]});
+      return 1;
+    }
+    if(script.includes("chatplus-retired-group-row-v1")){
+      const [id,now,retry,raw,messageId,job]=args;
+      if(zscore(keys[0],id)==null)return 0;
+      if(readRaw(keys[2])!=null||readRaw(keys[3])!=null){zadd(keys[0],{score:Number(retry),member:id});return -1;}
+      if(raw){
+        if(zscore(keys[1],raw)==null)return 0;
+        if(job){srem(keys[6]+":refs",keys[4]+"|"+messageId);zadd(keys[5],{score:Number(now),member:job});}
+        zrem(keys[1],raw);
+      }
+      if(!zcard(keys[1])){zsets.delete(keys[1]);zrem(keys[0],id);}
+      else zadd(keys[0],{score:Number(retry),member:id});
+      return 1;
+    }
+    if(script.includes("chatplus-legacy-cleanup-claim-v1")){
+      const [job,now,scoped,retry]=args,score=zscore(keys[0],job);
+      if(score==null||Number(score)>Number(now))return 0;
+      if(readRaw(keys[3])!=="verified-v1"||(scoped==="1"&&readRaw(keys[2])!=null)||smembers(keys[1]+":refs").length){zadd(keys[0],{score:Number(retry),member:job});return -1;}
+      const state=readRaw(keys[1]);
+      if(state==="deleted"){zrem(keys[0],job);return 0;}
+      if(state&&state!=="attached"&&state!=="deleting")return -1;
+      writeRaw(keys[1],"deleting");return 1;
+    }
+    if(script.includes("chatplus-legacy-cleanup-finish-v1")){
+      if(readRaw(keys[1])!=="deleting")return 0;
+      writeRaw(keys[1],"deleted");zrem(keys[0],args[0]);return 1;
+    }
+    if (script.includes("chatplus-legacy-orphan-claim-v1")) {
+      const score=zscore(keys[0],args[0]);
+      if(score==null||Number(score)>Number(args[1]))return 0;
+      if(readRaw(keys[2])!=="verified-v1")return -1;
+      const state=readRaw(keys[1]);
+      if(state==="attached"||state==="deleted"||smembers(keys[1]+":refs").length){zrem(keys[0],args[0]);return 0;}
+      if(state&&state!=="deleting")return 0;
+      writeRaw(keys[1],"deleting");return 1;
+    }
+    if (script.includes("chatplus-legacy-orphan-finish-v1")) {
+      if(readRaw(keys[1])!=="deleting")return 0;
+      writeRaw(keys[1],"deleted");zrem(keys[0],args[0]);return 1;
+    }
     if (script.includes("chat-message-idempotency-v1")) {
+      if (readRaw(keys.at(-1)) !== null && readRaw(keys.at(-1)) !== undefined) return [-2, ""];
+      const sourceExtra=args[9]==="forward"?(args[18]==="direct"?7:args[18]==="group"?5:-1):0;
+      if(sourceExtra<0)return [-4,""];
+      let directExtra=0;
+      if(args[13]==="direct"){
+        const base=keys.length-7-sourceExtra;
+        if(!sismember(keys[base],args[15])||!sismember(keys[base+1],args[14])||(readRaw(keys[base+2])||"")!==args[16])return [-7,""];
+        const a=parse(readRaw(keys[base+3])),b=parse(readRaw(keys[base+4]));
+        if(!a||!b||a.id!==args[14]||b.id!==args[15]||a.suspendedAt!=null||b.suspendedAt!=null)return [-7,""];
+        directExtra=5;
+      }
+      let groupExtra=0;
+      if(args[13]==="member"||args[13]==="admin"){
+        groupExtra=3;
+        const base=keys.length-5-sourceExtra,actor=args[14];
+        if(readRaw(keys[base])!==args[21])return [-6,""];
+        const account=parse(readRaw(keys[base+2]));
+        if(!account||account.id!==actor||account.suspendedAt!=null)return [-6,""];
+        const isMember=Number(Boolean(sismember(keys[base+1],actor)));
+        if(args[13]==="member"?!isMember:(!args[23]||account.email!==args[23]))return [-6,""];
+        const roster=parse(args[22]);
+        if(!Array.isArray(roster)||new Set(roster).size!==roster.length||smembers(keys[base+1]).length!==roster.length||roster.some(id=>typeof id!=="string"||!sismember(keys[base+1],id)))return [-6,""];
+        if(args[17]!=="probe"&&base-6!==roster.length-isMember)return [-6,""];
+      }
       const existing = readRaw(keys[0]);
       if (existing) {
         const previousFingerprint = readRaw(keys[1]);
         if (previousFingerprint && previousFingerprint !== args[5]) return [-1, existing];
         return [0, existing];
       }
+      if(args[17]==="probe")return [-8,""];
+      let extra=0;
+      if(args[9]==="reject")return [-4,""];
+      if(args[9]==="owner"){
+        const owner=readRaw(keys.at(-2)+":owner");
+        if(!owner)return [-5,""];
+        if(owner!==args[10])return [-4,""];
+      }else if(args[9]==="forward"){
+        extra=sourceExtra;
+        const base=keys.length-2-sourceExtra,actor=args[14],peer=args[11];
+        if(!actor||readRaw(keys[base+1])!=null)return [-4,""];
+        const active=(key,id)=>{const account=parse(readRaw(key));return account&&account.id===id&&account.suspendedAt==null;};
+        if(args[18]==="direct"){
+          if(actor===peer||!sismember(keys[base+2],peer)||!sismember(keys[base+3],actor)||(readRaw(keys[base+4])||"")!==args[19]||!active(keys[base+5],actor)||!active(keys[base+6],peer))return [-4,""];
+        }else{
+          const group=parse(readRaw(keys[base+3]));
+          const generation=group?.membershipGeneration===undefined?0:group.membershipGeneration;
+          if(!sismember(keys[base+2],actor)||!group||"group--"+group.id!==args[20]||!Number.isSafeInteger(generation)||generation<0||generation!==Number(args[19]||"0")||!active(keys[base+4],actor))return [-4,""];
+        }
+        if(zscore(keys[base],args[10])==null)return [-4,""];
+        const source=parse(args[10]);
+        if(!source||source.isDeleted||source.senderId==="system"||source.id!==args[12]||source.mediaUrl!==args[7]||(source.expiresAt!=null&&(typeof source.expiresAt!=="number"||source.expiresAt<=Date.now())))return [-4,""];
+        if(args[18]==="direct"){
+          if(!((source.senderId===actor&&source.receiverId===peer)||(source.senderId===peer&&source.receiverId===actor)))return [-4,""];
+        }else if(source.receiverId!==args[20])return [-4,""];
+      }
+      if(args[8]==="1"){
+        const state=readRaw(keys.at(-2));
+        if(state&&state!=="attached")return [-3,""];
+        sadd(keys.at(-2)+":refs",keys[2]+"|"+parse(args[1]).id);
+        writeRaw(keys.at(-2),"attached");
+      }
       zadd(keys[2], { score: Number(args[0]), member: args[1] });
       if (args[2]) zadd(keys[3], { score: Number(args[3]), member: args[2] });
       zadd(keys[4], { score: Number(args[0]), member: args[6] });
       if (args[7]) zrem(keys[5], args[7]);
-      for (let index = 6; index < keys.length; index += 1) {
+      for (let index = 6; index < keys.length - 2 - extra - directExtra - groupExtra; index += 1) {
         const fields = hashFields(keys[index]);
         fields[args[4]] = Number(fields[args[4]] || 0) + 1;
         hashes.set(keys[index], fields);
@@ -494,7 +680,13 @@ if (script.includes("issue-password-reset-token-v1")) {
       applyExpire(keys[1], 86400);
       return [1, args[1]];
     }
+    if(script.includes("local dedupeIndex")&&script.includes("PLAINTEXT_POLICY_BLOCKED")){
+      const count=new Set(parse(args[4]).groupIds||[]).size;
+      if(count&&keys.slice(-count).some(key=>keyExists(key)))return JSON.stringify({error:"PLAINTEXT_POLICY_BLOCKED"});
+    }
     if (script.includes(LUA_FEATURES_SCRIPT_MARKER)) {
+      if(readRaw(keys[3])!=null)return JSON.stringify({error:"PLAINTEXT_POLICY_BLOCKED"});
+      if(readRaw(keys[4])!==args[4])return JSON.stringify({error:"GROUP_CHANGED"});
       const groupId = keys[0].slice("group:".length, -":features".length);
       const userId = args[0];
       const action = args[1];
@@ -571,6 +763,8 @@ if (script.includes("issue-password-reset-token-v1")) {
     if (script.includes('"casSet"')) {
       if (forcedConflicts > 0) { forcedConflicts -= 1; return 0; }
       const [expectedRaw, nextValue, operationsJson] = args;
+      const count=Number(args[3]);
+      if(count&&keys.slice(-count).some(key=>keyExists(key)))return -1;
       const operations = JSON.parse(operationsJson);
       if (readRaw(keys[0]) !== expectedRaw) return 0;
       for (const operation of operations) {
@@ -587,6 +781,7 @@ if (script.includes("issue-password-reset-token-v1")) {
     }
 
     if (script.includes("Message text cannot be empty")) {
+      if (readRaw(keys[1]) !== null && readRaw(keys[1]) !== undefined) return JSON.stringify({error:"PLAINTEXT_POLICY_BLOCKED"});
       const rows = zsets.get(keys[0]) || [];
       const index = findMessageRowIndex(rows, args[0]);
       if (index < 0) return JSON.stringify({ error: "Message not found" });
@@ -602,15 +797,18 @@ if (script.includes("issue-password-reset-token-v1")) {
     }
 
     if (script.includes("This message was deleted")) {
+      if (readRaw(keys[2]) != null) return JSON.stringify({error:"PLAINTEXT_POLICY_BLOCKED"});
       const rows = zsets.get(keys[0]) || [];
       const index = findMessageRowIndex(rows, args[0]);
       if (index < 0) return JSON.stringify({ error: "Message not found" });
       const message = parse(rows[index].member);
       if (message.senderId === "system" || message.isDeleted) return JSON.stringify({ error: "Message cannot be deleted" });
       if (message.senderId !== args[1] && args[3] !== "true") return JSON.stringify({ error: "Forbidden" });
+      if((message.mediaUrl||"")!==(args[4]||""))return JSON.stringify({error:"MEDIA_CHANGED"});
       let cleanupRecord = null;
       if (message.mediaUrl && /https:\/\/[^/]+\.public\.blob\.vercel-storage\.com\//.test(message.mediaUrl)) {
-        cleanupRecord = JSON.stringify({ url: message.mediaUrl, queuedAt: Number(args[2]) });
+        if(keys[3]&&args[4])srem(keys[3]+":refs",keys[0]+"|"+message.id);
+        cleanupRecord = JSON.stringify({url:message.mediaUrl,chatKey:args[5]||keys[0],queuedAt:Number(args[2])});
         zadd(keys[1], { score: Number(args[2]), member: cleanupRecord });
       }
       message.text = "This message was deleted";
@@ -627,6 +825,7 @@ if (script.includes("issue-password-reset-token-v1")) {
     }
 
     if (script.includes("Message cannot be reacted to")) {
+      if (readRaw(keys[1]) != null) return JSON.stringify({error:"PLAINTEXT_POLICY_BLOCKED"});
       const rows = zsets.get(keys[0]) || [];
       const index = findMessageRowIndex(rows, args[0]);
       if (index < 0) return JSON.stringify({ error: "Message not found" });
@@ -644,6 +843,8 @@ if (script.includes("issue-password-reset-token-v1")) {
     }
 
     if (script.includes("Message cannot be pinned")) {
+      if(readRaw(keys[1])!=null)return JSON.stringify({error:"PLAINTEXT_POLICY_BLOCKED"});
+      if(readRaw(keys[2])!==args[4])return JSON.stringify({error:"GROUP_CHANGED"});
       const rows = zsets.get(keys[0]) || [];
       const index = findMessageRowIndex(rows, args[0]);
       if (index < 0) return null;
@@ -672,16 +873,17 @@ if (script.includes("issue-password-reset-token-v1")) {
       if (current !== args[0]) return 0;
       const action = args[1];
       if (action === "addMembers") {
+        if(readRaw(keys[3])!=null)return -1;
         // The community document is compare-and-set checked inside the same
         // script (ARGV[12] carries the raw value the route read). A concurrent
         // community update makes the script return 2 so the route retries on
         // freshly read documents instead of dropping the concurrent change.
-        if (args[8] && readRaw(args[8]) !== args[11]) return 2;
+        if (args[8] && readRaw(keys[4]) !== args[11]) return 2;
         groups.set(groupId, args[2]);
         const addedIds = JSON.parse(args[5]);
-        for (const memberId of addedIds) {
-          sadd(`group:${groupId}:members`, memberId);
-          sadd(`user:${memberId}:groups`, groupId);
+        for (const [index,memberId] of addedIds.entries()) {
+          sadd(keys[1],memberId);
+          sadd(keys[5+index],groupId);
         }
         if (args[6]) {
           const message = parse(args[6]);
@@ -689,22 +891,30 @@ if (script.includes("issue-password-reset-token-v1")) {
           rows.push({ score: message.timestamp, member: args[6] });
           zsets.set(keys[2], rows);
         }
-        if (args[8]) writeRaw(args[8], args[9]);
-        for (const memberId of addedIds) sadd(`user:${memberId}:communities`, args[10]);
+        if (args[8]) {
+          writeRaw(keys[4],args[9]);
+          for(const [index] of addedIds.entries())sadd(keys[5+addedIds.length+index],args[10]);
+        }
         return 1;
       }
+      if(readRaw(keys.at(-5))!=null)return -1;
       const deleteGroup = args[7] === "true";
       if (deleteGroup) {
+        if(keyExists(keys.at(-1))||zcard(keys.at(-4)))return -2;
         if (args[10] === "true") {
-          const communityKey = keys[keys.length - 2];
+          const communityKey = keys[keys.length - 7];
           const currentCommunity = readRaw(communityKey);
           if (!currentCommunity || currentCommunity !== args[8]) return 0;
           writeRaw(communityKey, args[9]);
         }
+        writeRaw(keys.at(-1),"retired-v1");
         groups.delete(groupId);
         srem("groups", groupId);
         features.delete(groupId);
-        zsets.delete(`chat:group--${groupId}:messages`);
+        const archiveRows=zsets.get(keys[3]);
+        if(archiveRows?.length){zsets.set(keys.at(-4),archiveRows);zadd(keys.at(-3),{score:Number(args[11]),member:groupId});}
+        zsets.delete(keys[3]);zsets.delete(keys.at(-2));
+        sets.delete(keys[1]);srem(keys[2],groupId);
         return 1;
       }
       groups.set(groupId, args[2]);
@@ -742,11 +952,17 @@ const blob = {
 };
 
 const blobClient = {
-  async handleUpload({ body, request, onBeforeGenerateToken }) {
+  async handleUpload({ body, request, onBeforeGenerateToken, onUploadCompleted }) {
     if (!body || typeof body !== "object" || !body.type) {
       throw new Error("Invalid upload payload");
     }
-    const config = await onBeforeGenerateToken();
+    if (body.type === "blob.upload-completed" && onUploadCompleted) {
+      // Simulate only the provider-verified callback; the real SDK owns signature verification.
+      if(request.headers.get("x-fixture-provider-verified")!=="1")throw Error("Unverified provider callback");
+      await onUploadCompleted(body.payload);
+      return {type:body.type};
+    }
+    const config = await onBeforeGenerateToken(body.payload?.pathname, body.payload?.clientPayload);
     uploadConfigs.push(config);
     return { type: body.type, token: "test-upload-token", ...config };
   },
@@ -826,6 +1042,8 @@ function reset(overrides = {}) {
   sets.clear();
   hashes.clear();
   kv.clear();
+  // Most existing cleanup fixtures model an already audited index.
+  if(overrides.mediaIndexVerified!==false)kv.set("media:legacy-reference-index:v1","verified-v1");
   zsets.clear();
   ttl.clear();
   skippedMalformedMessageRows = 0;
@@ -862,7 +1080,7 @@ function setUser(userId, user) { users.set(userId, JSON.stringify({ id: userId, 
 function setSession(userId, name = "Test user", extra = {}) {
   session = userId ? { user: { id: userId, name, ...extra } } : null;
 }
-function setGroup(group, groupId = "g1") { groups.set(groupId, JSON.stringify(group)); }
+function setGroup(group, groupId = "g1") { if(group===null)groups.delete(groupId);else groups.set(groupId, JSON.stringify(group)); }
 function getGroup(groupId = "g1") { return parse(groups.get(groupId)); }
 function setFeatures(value, groupId = "g1") { features.set(groupId, JSON.stringify(value)); }
 function getFeatures(groupId = "g1") { return parse(features.get(groupId)); }

@@ -35,6 +35,7 @@ interface ChatInputProps {
   onSendMessage?: (text: string, mediaPayload?: any, requestId?: string) => Promise<void>
   replyingTo?: Message | null
   onCancelReply?: () => void
+  beforePlaintextSend?: () => Promise<void>
 }
 
 interface PendingAttachment {
@@ -57,6 +58,7 @@ const ChatInput: FC<ChatInputProps> = ({
   onSendMessage,
   replyingTo,
   onCancelReply,
+  beforePlaintextSend,
 }) => {
   const textAreaRef = useRef<HTMLTextAreaElement | null>(null)
   const fileInputRef = useRef<HTMLInputElement | null>(null)
@@ -83,7 +85,8 @@ const ChatInput: FC<ChatInputProps> = ({
     onRecordingComplete: async (file: File, duration: number) => {
       setIsLoading(true)
       try {
-        const uploadRes = await uploadMedia(file)
+        if (beforePlaintextSend) await beforePlaintextSend()
+        const uploadRes = await uploadMedia(file, chatId)
         const mediaPayload = {
           mediaUrl: uploadRes.url,
           mediaType: 'audio' as const,
@@ -116,7 +119,8 @@ const ChatInput: FC<ChatInputProps> = ({
     onRecordingComplete: async (file: File, duration: number) => {
       setIsLoading(true)
       try {
-        const uploadRes = await uploadMedia(file)
+        if (beforePlaintextSend) await beforePlaintextSend()
+        const uploadRes = await uploadMedia(file, chatId)
         const mediaPayload = {
           mediaUrl: uploadRes.url,
           mediaType: 'video-note' as const,
@@ -203,6 +207,7 @@ const ChatInput: FC<ChatInputProps> = ({
     axios.post('/api/message/typing', { chatId, isTyping: false }).catch(() => {})
 
     try {
+      if (beforePlaintextSend) await beforePlaintextSend()
       let mediaPayload: {
         mediaUrl?: string
         mediaType?: 'image' | 'video' | 'audio' | 'video-note' | 'file'
@@ -228,7 +233,7 @@ const ChatInput: FC<ChatInputProps> = ({
 
       // Upload attachment if present via decoupled upload helper
       if (attachment) {
-        const uploadRes = attachment.uploaded || await uploadMedia(attachment.file)
+        const uploadRes = attachment.uploaded || await uploadMedia(attachment.file, chatId)
         if (!attachment.uploaded) {
           setAttachment(previous => previous ? { ...previous, uploaded: uploadRes } : previous)
         }

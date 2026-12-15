@@ -180,3 +180,13 @@ test("friends add: single-character existing display name is supported",async()=
   h.seedSet("users",["target"]);
   assert.equal((await status(await add.POST(h.request({email:"a"})))).status,200);
 });
+
+
+test("friend acceptance is atomic under concurrent stale requests",async()=>{
+  h.reset();
+  h.seedSet("user:owner:incoming_friend_requests",["member"]);
+  const results=await Promise.all([accept.POST(h.request({id:"member"})),accept.POST(h.request({id:"member"}))]);
+  assert.equal(results.filter(response=>response.status===200).length,1);
+  assert.ok(results.every(response=>[200,400,409].includes(response.status)));
+  assert.equal(h.pusherEvents.filter(event=>event.event==="new_friend").length,2);
+});

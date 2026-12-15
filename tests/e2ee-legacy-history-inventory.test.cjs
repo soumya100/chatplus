@@ -1,0 +1,40 @@
+const test=require("node:test");
+const assert=require("node:assert/strict");
+const {target}=require("../scripts/migrate-staging-e2ee-policy.cjs");
+const {inventoryKeys,summarize,run}=require("../scripts/audit-staging-legacy-history.cjs");
+const env={CHATAPP_STAGING_CONFIRMATION:"staging-only",CHATAPP_STAGING_URL:"https://chatplus-git-staging-soumya100s-projects.vercel.app",REDIS_KEY_PREFIX:"staging:",GITHUB_REF_NAME:"staging",VERCEL_ENV:"preview",VERCEL_GIT_COMMIT_REF:"staging",E2EE_STAGING_CUTOVER_PAIR:"bob,alice",E2EE_LEGACY_INVENTORY_HMAC_KEY:"a".repeat(64)};
+const scope=target(env),now=1700000000000,secret=env.E2EE_LEGACY_INVENTORY_HMAC_KEY;
+const row=(id,extra={})=>JSON.stringify({id,senderId:"alice",receiverId:"bob",text:"synthetic private content",timestamp:now-1000,...extra});
+const score=String(now-1000);
+const snapshot=(left=[],right=[],extra={})=>[1,extra.generation||"b".repeat(64),left,right,extra.out1||0,extra.out2||0,extra.watermark||"",String(extra.now||now)];
+test("legacy inventory counts both aliases, duplicates and unsupported history without exporting content",()=>{
+  const a=row("a"),b=row("b",{mediaUrl:"https://fixture.invalid",replyTo:{id:"a"},expiresAt:now-1}),conflict=row("a",{text:"different"});
+  const r=summarize(snapshot([a,score,b,score],[a,score,conflict,score,row("c",{receiverId:"mallory"}),score],{out1:1,watermark:String(now+1000)}),scope,secret);
+  assert.deepEqual(r.counts,{canonical:2,reverse:3,unique:2,duplicates:1,conflicts:1,malformed:1,expired:1,attachments:1,relations:1,features:0,deleted:0});
+  assert.deepEqual(r.outbox,[1,0]);
+  assert.equal(r.uploadWindowClear,false);
+  assert.match(r.checkpoint,/^[a-f0-9]{64}$/);
+  assert.doesNotMatch(JSON.stringify(r),/synthetic private content|fixture.invalid|mallory|different/);
+});
+test("checkpoint binds raw rows, alias placement, friendship generation, outbox counts and keyed context",()=>{
+  const a=row("a"),base=snapshot([a,score]),check=(s,key=secret)=>summarize(s,scope,key).checkpoint;
+  assert.equal(check(base),check(snapshot([a,score],[],{now:now+5000})));
+  for(const changed of [snapshot([row("a",{text:"changed"}),score]),snapshot([],[a,score]),snapshot([a,score],[],{generation:"c".repeat(64)}),snapshot([a,score],[],{out1:1}),snapshot([a,score],[],{watermark:"1"})])assert.notEqual(check(base),check(changed));
+  assert.notEqual(check(base),check(base,"c".repeat(64)));
+  assert.throws(()=>check(base,"bad"));
+  assert.throws(()=>summarize([0],scope,secret));
+  assert.deepEqual(summarize([2,129,0],scope,secret),{state:"oversized",counts:[129,0]});
+});
+test("inventory uses only staging keys and read-only snapshot invocation",async()=>{
+  const keys=inventoryKeys(scope);
+  assert.equal(keys.length,9);
+  assert.ok(keys.every(k=>k.startsWith("staging:")));
+  assert.ok(keys.includes("staging:chat:alice--bob:messages"));
+  assert.ok(keys.includes("staging:chat:bob--alice:messages"));
+  let calls=0;
+  const redis={eval:async(script,actual,args)=>{calls++;assert.deepEqual(actual,keys);assert.deepEqual(args,["alice","bob"]);return snapshot();}};
+  assert.equal((await run(env,redis)).state,"inventoried");
+  await assert.rejects(run({...env,REDIS_KEY_PREFIX:""},redis));
+  await assert.rejects(run({...env,E2EE_LEGACY_INVENTORY_HMAC_KEY:""},redis));
+  assert.equal(calls,1);
+});
