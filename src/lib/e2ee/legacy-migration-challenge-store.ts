@@ -34,11 +34,27 @@ if not ok or type(b)~="table" or type(b.participants)~="table" or #b.participant
 local a,p=b.participants[1],b.participants[2]
 if type(a)~="table" or type(p)~="table" or type(a.accountId)~="string" or type(p.accountId)~="string" or a.accountId>=p.accountId then return 0 end
 if b.origin~="https://chatplus-git-staging-soumya100s-projects.vercel.app" or
-  redis.call("EXISTS",KEYS[2])==1 or redis.call("GET",KEYS[3])~=b.generation or
+  redis.call("GET",KEYS[3])~=b.generation or
   redis.call("SISMEMBER",KEYS[8],p.accountId)~=1 or redis.call("SISMEMBER",KEYS[9],a.accountId)~=1 then return 0 end
 local clock=redis.call("TIME")
 local now=tonumber(clock[1])*1000+math.floor(tonumber(clock[2])/1000)
 if type(b.issuedAt)~="number" or type(b.expiresAt)~="number" or b.issuedAt>now or b.expiresAt<=now or b.expiresAt-b.issuedAt>120000 then return 0 end
+-- Review is available only inside an already active direct pilot.
+-- Do not activate, repair or rewrite a conversation policy here.
+local policy=redis.call("GET",KEYS[2])
+local policyPrefix="chatplus-e2ee-direct-v2:"
+if not policy or #policy>2048 or redis.call("PTTL",KEYS[2])~=-1 or
+   string.sub(policy,1,#policyPrefix)~=policyPrefix then return 0 end
+local valid,room=pcall(cjson.decode,string.sub(policy,#policyPrefix+1))
+if not valid or type(room)~="table" or room.version~=1 or room.mode~="encrypted-direct" or
+   type(room.participants)~="table" or #room.participants~=2 or
+   room.participants[1]~=a.accountId or room.participants[2]~=p.accountId or
+   room.generation~=b.generation or type(room.activationId)~="string" or room.activationId~=b.activationId or
+   type(room.roomId)~="string" or room.roomId~=b.roomId or type(room.activatedAt)~="number" or
+   room.activatedAt<=0 or room.activatedAt%1~=0 or room.activatedAt>b.issuedAt then return 0 end
+local fields=0
+for _ in pairs(room) do fields=fields+1 end
+if fields~=7 then return 0 end
 local function current(userKey,registryKey,expected)
   local rawUser=redis.call("GET",userKey)
   if not rawUser then return false end
