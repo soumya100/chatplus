@@ -2,8 +2,6 @@
 // plaintext, or Playwright traces. All message content is synthetic.
 const assert = require("node:assert/strict");
 const { randomUUID, createHash } = require("node:crypto");
-const { chromium } = require("playwright");
-const { Redis } = require("@upstash/redis");
 const { validateStagingOrigin, prepareBrowserContext } = require("./staging-target.cjs");
 const endpoint = "/api/e2ee/experimental-messages";
 const required = name => { assert.ok(process.env[name], "Missing staging setting: "+name); return process.env[name]; };
@@ -257,6 +255,11 @@ async function auditStorage(redis,prefix,base,alice,bob,send,sentinel){
   assert.ok(raw,"Read-only Redis audit must find the committed ciphertext record");
   const record=typeof raw==="string"?JSON.parse(raw):raw;
   assert.equal(record.eventId,send.eventId);
+  assert.equal(record.roomId,send.roomId);
+  assert.equal(record.senderAccountId,alice.id);
+  assert.equal(record.senderDeviceId,alice.deviceId);
+  assert.equal(record.peerAccountId,bob.id);
+  assert.ok(Number.isSafeInteger(record.sequence) && record.sequence > 0,"Invalid committed sequence");
   assert.equal(record.content.ciphertext,send.content.ciphertext);
   assert.equal(record.content.algorithm,"m.megolm.v1.aes-sha2");
   assert.ok(!JSON.stringify(record).includes(sentinel),"Synthetic plaintext leaked into persisted experimental history");
@@ -264,6 +267,8 @@ async function auditStorage(redis,prefix,base,alice,bob,send,sentinel){
   return record.sequence;
 }
 async function main(){
+  const { chromium } = require("playwright");
+  const { Redis } = require("@upstash/redis");
   const base=validateStagingOrigin();
   assert.equal(process.env.GITHUB_REF_NAME,"staging","E2EE authenticated validation is staging-branch only");
   assert.equal(process.env.CHATAPP_E2EE_CONFIRMATION,"dedicated-e2ee-fixtures","Explicit dedicated fixture confirmation required");
@@ -392,7 +397,8 @@ async function main(){
 }
 // Never print Playwright call logs or response bodies, which may contain
 // credentials or fixture data. Assertions intentionally use static labels.
-main().catch(error=>{
+module.exports = { auditStorage };
+if (require.main === module) main().catch(error=>{
   console.error("Authenticated E2EE staging validation failed ("+error.name+"). Inspect the failing step without exposing credentials; revoke uniquely named QA devices if cleanup failed.");
   process.exitCode=1;
 });
