@@ -141,7 +141,8 @@ async function launchSmokeContext(browserType, name) {
   const viewport = { width: 390, height: 844 };
   if (name !== "chromium") {
     const browser = await browserType.launch({ headless: true, args: [] });
-    const page = await browser.newPage({ viewport, deviceScaleFactor: 1 });
+    const context = await browser.newContext({ viewport, deviceScaleFactor: 1 });
+    const page = await context.newPage();
     return { page, close: () => browser.close() };
   }
   const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "chatapp-smoke-chromium-"));
