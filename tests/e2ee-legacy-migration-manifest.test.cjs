@@ -92,6 +92,7 @@ test("pilot review signs only the confirmed challenge and validates the returned
   }};
   const modules={
     "./legacy-migration-approval":approval,
+    "./legacy-migration-contract":payload,
     "./legacy-migration-manifest":{verifyLegacyReviewResponse:(r,c)=>manifest.verifyLegacyReviewResponse(r,c,()=>now)},
     "@matrix-org/matrix-sdk-crypto-wasm":{UserId:class {},DeviceKeyId:class {}},
   };
@@ -106,7 +107,19 @@ test("pilot review signs only the confirmed challenge and validates the returned
       return {ok:true,json:async()=>body.action==="review"?fresh:receipt};
     },
   };
-  new Function(...Object.keys(env),code)(...Object.values(env));
+  let stored,answer;
+  const lookups=[];
+  env.directReceiptSchema={parse:value=>value};
+  env.directCiphertextRequest=async(...args)=>{
+    lookups.push([args[6],args[7]]);
+    return answer;
+  };
+  env.journal=async(binding,operation)=>{
+    if(operation.kind==="read"&&!stored)return undefined;
+    stored=payload.migrationTransition(binding,stored,operation);
+    return stored;
+  };
+  new Function(...Object.keys(env),code+"\nupdateMigrationJournal=journal;")(...Object.values(env));
   const run=confirmed=>env.exports.reviewPilotHistory("alice","bob",activationId,new AbortController().signal,confirmed);
   const reviewed=await run();
   assert.deepEqual(requests,[{action:"review",peerAccountId:"bob"}]);
@@ -121,4 +134,28 @@ test("pilot review signs only the confirmed challenge and validates the returned
   assert.equal(requests.at(-1).approval.deviceId,participants[0].deviceId);
   receipt={...receipt,batch:{...batch,challenge:"f".repeat(32)}};
   await assert.rejects(run(reviewed),/not confirmed/);
+
+  const check=(id=a.id)=>env.exports.reconcilePilotHistory("alice","bob",activationId,reviewed,id,new AbortController().signal);
+  await assert.rejects(check(b.id),/author/);
+  assert.equal(await check(),"missing");
+  const {eventId}=await payload.prepareLegacyMigrationPayload({origin,actor:"alice",peer:"bob",generation,activationId,roomId,
+    migrationId:batch.migrationId,checkpoint:batch.checkpoint},a,now);
+  const device=participants[0],token="1".repeat(32),fingerprint="2".repeat(64);
+  const binding={eventId,checkpoint:batch.checkpoint,manifestDigest:batch.manifestDigest,deviceId:device.deviceId,senderKey:device.curve25519};
+  stored=payload.migrationTransition(binding,undefined,{kind:"reserve",token});
+  assert.equal(await check(),"reserved");
+  assert.equal(lookups.length,0);
+  const content={algorithm:"m.megolm.v1.aes-sha2",device_id:device.deviceId,sender_key:device.curve25519,session_id:device.curve25519,ciphertext:"YWJj"};
+  stored=payload.migrationTransition(binding,stored,{kind:"stage",token,content,fingerprint});
+  answer={state:"unknown",eventId};
+  assert.equal(await check(),"pending");
+  assert.deepEqual(stored.content,content);
+  answer={state:"accepted",eventId,sequence:7,fingerprint:"3".repeat(64)};
+  await assert.rejects(check(),/mismatch/);
+  assert.deepEqual(stored.content,content);
+  answer.fingerprint=fingerprint;
+  assert.equal(await check(),"accepted");
+  assert.equal("content" in stored,false);
+  assert.equal(await check(),"accepted");
+  assert.deepEqual(lookups,Array(3).fill(["receipt",{eventId,fingerprint}]));
 });
