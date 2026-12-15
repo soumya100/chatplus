@@ -23,11 +23,12 @@ function keys(b:LegacyMigrationBatch){
 const legacyApprovalChallengeAtomic = `
 local issuing=ARGV[1]=="issue-snapshot" or ARGV[1]=="issue"
 local consuming=ARGV[1]=="consume"
-local collecting=consuming or issuing or ARGV[1]=="review" or ARGV[1]=="submit" or ARGV[1]=="source-snapshot"
+local delivery=ARGV[1]=="delivery-snapshot" or ARGV[1]=="delivery-review"
+local collecting=delivery or consuming or issuing or ARGV[1]=="review" or ARGV[1]=="submit" or ARGV[1]=="source-snapshot"
 if not collecting or #KEYS~=17 or #ARGV~=(consuming and 7 or 6) then return 0 end
 for _,key in ipairs(KEYS) do if string.sub(key,1,8)~="staging:" then return 0 end end
 local action,raw=ARGV[1],ARGV[2]
-local prefix="chatplus-legacy-approval-issued-v1:"
+local prefix=delivery and "chatplus-legacy-approval-consumed-v1:" or "chatplus-legacy-approval-issued-v1:"
 if #raw>4096 or string.sub(raw,1,#prefix)~=prefix then return 0 end
 local ok,b=pcall(cjson.decode,string.sub(raw,#prefix+1))
 if not ok or type(b)~="table" or type(b.participants)~="table" or #b.participants~=2 then return 0 end
@@ -78,6 +79,8 @@ if not current(KEYS[4],KEYS[6],a) or not current(KEYS[5],KEYS[7],p) then return 
 if collecting then
   if issuing then
     if redis.call("EXISTS",KEYS[1],KEYS[10],KEYS[11])~=0 then return 0 end
+  elseif delivery then
+    if redis.call("GET",KEYS[1])~=raw or redis.call("PTTL",KEYS[1])~=-1 then return 0 end
   elseif redis.call("GET",KEYS[1])~=raw or redis.call("PTTL",KEYS[1])<=0 then return 0 end
   local own,other
   if ARGV[3]==a.accountId and tonumber(ARGV[4])==a.authVersion then own,other=KEYS[10],KEYS[11]
@@ -94,7 +97,7 @@ if collecting then
   local bytes=0
   for _,rows in ipairs({left,right}) do for _,value in ipairs(rows) do bytes=bytes+#value end end
   if bytes>1048576 then return 0 end
-  if action=="source-snapshot" or action=="issue-snapshot" then
+  if action=="delivery-snapshot" or action=="source-snapshot" or action=="issue-snapshot" then
     return "chatplus-legacy-source-v1:"..cjson.encode({left,right,watermark,tostring(now)})
   end
   if #ARGV[6]>6291456 then return 0 end
@@ -110,6 +113,7 @@ if action=="issue" then
   if redis.call("SET",KEYS[1],raw,"PX",b.expiresAt-now,"NX") then return 1 end
   return 0
 end
+  if delivery then return 4 end
   local function validSignature(value)
     return not value or (#value==86 and string.match(value,"^[A-Za-z0-9+/]+$") and string.match(value,"[AQgw]$"))
   end
@@ -181,12 +185,16 @@ export async function reviewLegacyMigrationChallenge(origin:string,actor:string,
   const pair=[actor,peer].sort()
   const key="e2ee:legacy-approval-challenge:"+digest(JSON.stringify([origin,...pair]))
   const raw=await db.get(key)
-  if(typeof raw!=="string"||!raw.startsWith(issuedPrefix)||raw.length>4096)return null
-  const parsed=legacyMigrationBatchSchema.safeParse(JSON.parse(raw.slice(issuedPrefix.length)))
+  if(typeof raw!=="string"||raw.length>4096)return null
+  const delivery=raw.startsWith(consumedPrefix)
+  if(delivery&&(submission||process.env.E2EE_LEGACY_MIGRATION_DELIVERY_ENABLED!=="true"))return null
+  const prefix=delivery?consumedPrefix:issuedPrefix
+  if(!raw.startsWith(prefix))return null
+  const parsed=legacyMigrationBatchSchema.safeParse(JSON.parse(raw.slice(prefix.length)))
   if(!parsed.success)return null
   const b=parsed.data
   if(!allowed(b)||b.origin!==origin||b.participants[0].accountId!==pair[0]||b.participants[1].accountId!==pair[1]||
-    !b.participants.some(p=>p.accountId===actor&&p.authVersion===authVersion)||raw!==issuedPrefix+JSON.stringify(b))return null
+    !b.participants.some(p=>p.accountId===actor&&p.authVersion===authVersion)||raw!==prefix+JSON.stringify(b))return null
   let signature=""
   if(submission){
     if(submission.challenge!==b.challenge||!verifyLegacyMigrationParticipantApproval(b,submission.approval,actor,authVersion))return null
@@ -197,7 +205,8 @@ export async function reviewLegacyMigrationChallenge(origin:string,actor:string,
   const {allKeys,manifest,expected}=checked
   // Verify the exact raw source again under the same transaction that
   // collects approval; do not trust a prior read or client-supplied digest.
-  const result=Number(await db.eval(legacyApprovalChallengeAtomic,allKeys,[submission?"submit":"review",raw,actor,String(authVersion),signature,expected]))
+  const result=Number(await db.eval(legacyApprovalChallengeAtomic,allKeys,[delivery?"delivery-review":submission?"submit":"review",raw,actor,String(authVersion),signature,expected]))
+  if(delivery)return result===4?{batch:b,manifest,approvedByMe:true,approvedByPeer:true,executionEnabled:false as const,deliveryReady:true as const}:null
   if(![1,2,3,4].includes(result))return null
   return {batch:b,manifest,approvedByMe:result===2||result===4,approvedByPeer:result===3||result===4,executionEnabled:false as const}
 }
@@ -210,7 +219,7 @@ async function checkedSource(b:LegacyMigrationBatch,raw:string,actor:string,auth
   const aliases=[pair.join("--"),[...pair].reverse().join("--")]
   const watermarkKey=legacyUploadWatermarkKey(aliases[0])
   const allKeys=[...keys(b),...approvalKeys,...aliases.map(id=>"chat:"+id+":messages"),...aliases.map(id=>"chat:"+id+":delivery:outbox"),watermarkKey,watermarkKey+":issued"]
-  const response=await db.eval(legacyApprovalChallengeAtomic,allKeys,[issuing?"issue-snapshot":"source-snapshot",raw,actor,String(authVersion),"",""])
+  const response=await db.eval(legacyApprovalChallengeAtomic,allKeys,[issuing?"issue-snapshot":raw.startsWith(consumedPrefix)?"delivery-snapshot":"source-snapshot",raw,actor,String(authVersion),"",""])
   const prefix="chatplus-legacy-source-v1:"
   if(typeof response!=="string"||!response.startsWith(prefix)||response.length>6291456)return null
   // Redis cjson represents an empty array as an empty object.
@@ -241,4 +250,20 @@ export async function consumeStoredLegacyApprovals(rawBatch:unknown,current:Para
   const signatures=await Promise.all(signatureKeys(batch).map(key=>db.get(key)))
   const approvals=batch.participants.map(({accountId,deviceId},i)=>({accountId,deviceId,signature:signatures[i]}))
   return consumeLegacyMigrationChallenge(batch,approvals,current)
+}
+
+// Provide only the consumed batch metadata for authenticated ciphertext
+// readers. This is never a grant to send or to read the source transcript.
+export async function consumedHistoryMetadata(origin:string,actor:string,peer:string,authVersion:number){
+  if(process.env.E2EE_LEGACY_MIGRATION_DELIVERY_ENABLED!=="true"||!stagingCutoverAllowed(origin,actor,peer))return null
+  const pair=[actor,peer].sort()
+  const raw=await db.get("e2ee:legacy-approval-challenge:"+digest(JSON.stringify([origin,...pair])))
+  if(typeof raw!=="string"||!raw.startsWith(consumedPrefix)||raw.length>4096)return null
+  const result=legacyMigrationBatchSchema.safeParse(JSON.parse(raw.slice(consumedPrefix.length)))
+  if(!result.success)return null
+  const batch=result.data
+  if(!allowed(batch)||batch.origin!==origin||batch.participants.some((p,i)=>p.accountId!==pair[i])||
+    !batch.participants.some(p=>p.accountId===actor&&p.authVersion===authVersion)||
+    raw!==consumedPrefix+JSON.stringify(batch))return null
+  return {batch}
 }
