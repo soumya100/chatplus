@@ -6,7 +6,7 @@ import {pusherClient} from "@/lib/pusher"
 import {e2eeWakeupChannel,e2eeWakeupSchema,E2EE_WAKEUP_EVENT} from "@/lib/e2ee/wakeup-contract"
 import {sasSessionIdentity} from "@/lib/e2ee/sas-contract"
 import Link from "next/link"
-import {reconcilePilotHistory,reviewPilotHistory,type LegacyReview,inspectExperimentalComposer,readExperimentalMessages,readDirectMessagePage,readDirectMessageWindow,sendExperimentalMessage,maintainDirectSession,queueOfflineDirectMessage,reconcileDirectPending,clearOfflineDirectGrant,type TestMessageView} from "@/lib/e2ee/browser-enrollment"
+import {deliverPilotHistory,reconcilePilotHistory,reviewPilotHistory,type LegacyReview,inspectExperimentalComposer,readExperimentalMessages,readDirectMessagePage,readDirectMessageWindow,sendExperimentalMessage,maintainDirectSession,queueOfflineDirectMessage,reconcileDirectPending,clearOfflineDirectGrant,type TestMessageView} from "@/lib/e2ee/browser-enrollment"
 import {fetchChatEncryptionStatus,requireDirectForwardDestination} from "@/lib/e2ee/chat-status-contract"
 import {advanceDirectSync,projectDirectSyncedPage,type DirectSyncState,type DirectAction} from "@/lib/e2ee/direct-message-actions"
 import {DIRECT_OUTBOX_LIMIT} from "@/lib/e2ee/direct-outbox"
@@ -322,6 +322,7 @@ function ActiveExperimentalConversation({accountId,peerId,peerName,directActivat
         <p className="text-xs font-medium">{item.outgoing?"You":"Peer"} · {item.status==="decrypted"?"Locally decrypted":"Unavailable"}</p>
         {item.actionLabel&&<p className="mt-1 text-xs opacity-80">{item.actionLabel}</p>}
         {item.replyPreview&&<p className="mt-1 border-l-2 pl-2 text-xs opacity-80 break-words">{item.replyPreview}</p>}
+        {item.importedAt!==undefined&&<p className="text-xs font-semibold">Historical copy · {new Date(item.importedAt).toISOString()} · Original authorship unverified</p>}
         <p className="mt-1 whitespace-pre-wrap break-words text-sm">{item.removed?"Message removed in synchronized history":item.body??(item.status==="decrypted"?"":"Encrypted message unavailable: missing key or unverified sender.")}{item.edited&&!item.removed&&<span className="ml-2 text-xs opacity-75">(edited)</span>}</p>
         {actionReady&&item.reference&&item.status==="decrypted"&&!item.removed&&item.body!==null&&(!item.action||item.action.kind==="reply"||item.action.kind==="forward")&&<div className="mt-2 flex flex-wrap gap-3 text-xs font-medium">
           <button type="button" onClick={()=>chooseAction(item,"reply")}>Reply</button>
@@ -403,14 +404,14 @@ function PilotHistoryReview({accountId,peerId,activationId}:{accountId:string;pe
     },Math.max(0,review.batch.expiresAt-Date.now()))
     return ()=>window.clearTimeout(timer)
   },[review,reset])
-  async function checkDelivery(id:string){
+  async function checkDelivery(id:string,send=false){
     if(!review||request.current||document.hidden)return
     const controller=new AbortController()
     request.current=controller
     setBusy(true)
-    setDelivery({id,message:"Checking receipt…"})
+    setDelivery({id,message:send?"Encrypting and checking delivery…":"Checking receipt…"})
     try{
-      const state=await reconcilePilotHistory(accountId,peerId,activationId,review,id,controller.signal)
+      const state=await (send?deliverPilotHistory:reconcilePilotHistory)(accountId,peerId,activationId,review,id,controller.signal)
       const labels={
         missing:"No migration record on this browser.",
         reserved:"Encryption was interrupted. Automatic retry is blocked.",
@@ -419,7 +420,7 @@ function PilotHistoryReview({accountId,peerId,activationId}:{accountId:string;pe
       }
       if(!controller.signal.aborted)setDelivery({id,message:labels[state]})
     }catch{
-      if(!controller.signal.aborted)setDelivery({id,message:"Unable to verify delivery. No message was sent."})
+      if(!controller.signal.aborted)setDelivery({id,message:send?"Delivery not confirmed. Check the receipt before continuing.":"Unable to verify delivery. No message was sent."})
     }finally{
       if(request.current===controller){request.current=null;setBusy(false)}
     }
@@ -452,13 +453,14 @@ function PilotHistoryReview({accountId,peerId,activationId}:{accountId:string;pe
     <dialog ref={dialog} onCancel={reset} aria-labelledby="pilot-review-title" className="m-auto w-[94vw] max-w-lg rounded-xl bg-white p-5 text-sm text-zinc-900 shadow-xl backdrop:bg-black/50 dark:bg-zinc-900 dark:text-white">
       {review&&<>
         <h2 id="pilot-review-title" className="text-lg font-semibold">Review {review.manifest.length} staging messages</h2>
-        <p className="my-2">These older messages came from the server. Encryption cannot verify their original authors. Signing records approval only. No messages will move.</p>
+        <p className="my-2">These older messages came from the server. Encryption cannot verify their original authors. {review.deliveryReady?"Send a copy of your own message to this pilot room. The original stays in place.":"Signing records approval only. No messages will move."}</p>
         <p>Peer <bdi>{peerId}</bdi> · {review.approvedByPeer?"Approved":"Awaiting approval"}</p>
         <ol aria-label="Original messages" tabIndex={0} className="my-3 max-h-[40vh] divide-y overflow-auto rounded-lg border px-3">
           {review.manifest.map(row=><li className="py-2" key={row.id}>
             <div className="text-xs font-semibold">{row.senderId===accountId?"You":"Peer"} · {new Date(row.timestamp).toISOString()}</div>
             <bdi className="block whitespace-pre-wrap break-words">{row.text}</bdi>
             {row.senderId===accountId&&review.approvedByMe&&review.approvedByPeer&&<>
+              {review.deliveryReady&&<button type="button" className="mr-3 mt-2 rounded-lg bg-indigo-600 px-3 py-2 text-xs font-semibold text-white disabled:opacity-50" disabled={busy} onClick={()=>void checkDelivery(row.id,true)}>Send encrypted copy</button>}
               <button type="button" className="mt-1 text-xs font-semibold underline" disabled={busy} onClick={()=>void checkDelivery(row.id)}>Check delivery receipt</button>
               {delivery?.id===row.id&&<p role="status" className="text-xs">{delivery.message}</p>}
             </>}
