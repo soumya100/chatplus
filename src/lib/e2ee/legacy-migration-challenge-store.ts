@@ -4,7 +4,7 @@ import {conversationPolicyKey,legacyUploadWatermarkKey} from "./conversation-pol
 import {friendshipGenerationKey} from "./friendship-generation"
 import {directRoomFor} from "./direct-message-policy"
 import {stagingCutoverAllowed} from "./staging-cutover-policy"
-import {legacyMigrationBatchSchema,LEGACY_MIGRATION_APPROVAL_TTL_MS,type LegacyMigrationBatch} from "./legacy-migration-approval"
+import {legacyMigrationApprovalSchema,legacyMigrationBatchSchema,LEGACY_MIGRATION_APPROVAL_TTL_MS,type LegacyMigrationBatch} from "./legacy-migration-approval"
 import {verifyLegacyMigrationApprovals,verifyLegacyMigrationParticipantApproval} from "./legacy-migration-approval-policy"
 import {verifyLegacySourceManifest} from "./legacy-migration-source"
 
@@ -22,10 +22,9 @@ function keys(b:LegacyMigrationBatch){
 // marker. No effect on messages, consent, policy, or source history.
 const legacyApprovalChallengeAtomic = `
 local issuing=ARGV[1]=="issue-snapshot" or ARGV[1]=="issue"
-local collecting=issuing or ARGV[1]=="review" or ARGV[1]=="submit" or ARGV[1]=="source-snapshot"
-if collecting then
-  if #KEYS~=17 or #ARGV~=6 then return 0 end
-elseif #KEYS~=9 or #ARGV~=2 then return 0 end
+local consuming=ARGV[1]=="consume"
+local collecting=consuming or issuing or ARGV[1]=="review" or ARGV[1]=="submit" or ARGV[1]=="source-snapshot"
+if not collecting or #KEYS~=17 or #ARGV~=(consuming and 7 or 6) then return 0 end
 for _,key in ipairs(KEYS) do if string.sub(key,1,8)~="staging:" then return 0 end end
 local action,raw=ARGV[1],ARGV[2]
 local prefix="chatplus-legacy-approval-issued-v1:"
@@ -100,6 +99,13 @@ end
   end
   local mine,theirs=redis.call("GET",own),redis.call("GET",other)
   if not validSignature(mine) or not validSignature(theirs) then return 0 end
+  if consuming then
+    -- The verified signatures must still be the ones both browsers submitted.
+    if own~=KEYS[10] or not mine or not theirs or mine~=ARGV[5] or theirs~=ARGV[7] or
+       redis.call("PTTL",own)<=0 or redis.call("PTTL",other)<=0 then return 0 end
+    if redis.call("SET",KEYS[1],"chatplus-legacy-approval-consumed-v1:"..string.sub(raw,#prefix+1),"XX") then return 1 end
+    return 0
+  end
   if action=="submit" then
     if not validSignature(ARGV[5]) or #ARGV[5]~=86 or (mine and mine~=ARGV[5]) then return 0 end
     if not mine then
@@ -109,12 +115,6 @@ end
   end
   return 1+(mine and 1 or 0)+(theirs and 2 or 0)
 end
-if action~="consume" then return 0 end
-if redis.call("GET",KEYS[1])~=raw or redis.call("PTTL",KEYS[1])<=0 then return 0 end
--- The application verified both signatures over this exact batch before EVAL.
--- Atomically replace the issued challenge with a permanent non-authorizing
--- consumption marker. No replay or fresh batch can use this pair again.
-if redis.call("SET",KEYS[1],"chatplus-legacy-approval-consumed-v1:"..string.sub(raw,#prefix+1),"XX") then return 1 end
 return 0
 `;
 
@@ -138,8 +138,15 @@ export async function issueLegacyMigrationChallenge(candidate:Candidate){
 export async function consumeLegacyMigrationChallenge(rawBatch:unknown,approvals:unknown,current:Parameters<typeof verifyLegacyMigrationApprovals>[2]){
   const parsed=legacyMigrationBatchSchema.safeParse(rawBatch)
   if(!parsed.success||!allowed(parsed.data)||!verifyLegacyMigrationApprovals(parsed.data,approvals,current))return false
-  const b=parsed.data
-  return Number(await db.eval(legacyApprovalChallengeAtomic,keys(b),["consume",issuedPrefix+JSON.stringify(b)]))===1
+  if(process.env.E2EE_LEGACY_MIGRATION_APPROVAL_ENABLED!=="true"||!Array.isArray(approvals))return false
+  const b=parsed.data,actor=b.participants[0],raw=issuedPrefix+JSON.stringify(b)
+  const signed=approvals.map(value=>legacyMigrationApprovalSchema.parse(value))
+  const [first,second]=b.participants.map(p=>signed.find(a=>a.accountId===p.accountId)?.signature)
+  if(!first||!second)return false
+  const checked=await checkedSource(b,raw,actor.accountId,actor.authVersion,false)
+  if(!checked)return false
+  return Number(await db.eval(legacyApprovalChallengeAtomic,checked.allKeys,
+    ["consume",raw,actor.accountId,String(actor.authVersion),first,checked.expected,second]))===1
 }
 // Non-authorizing inspection for future operator reconciliation. No
 // automatic reissue or migration effect follows a consumed marker.
@@ -180,8 +187,8 @@ export async function reviewLegacyMigrationChallenge(origin:string,actor:string,
 }
 
 async function checkedSource(b:LegacyMigrationBatch,raw:string,actor:string,authVersion:number,issuing:boolean){
-  const origin=b.origin,pair=b.participants.map(p=>p.accountId)
-  const approvalKeys=b.participants.map(p=>"e2ee:legacy-approval-signature:"+digest(JSON.stringify([origin,...pair,b.challenge,p.accountId])))
+  const pair=b.participants.map(p=>p.accountId)
+  const approvalKeys=signatureKeys(b)
   const secret=process.env.E2EE_LEGACY_INVENTORY_HMAC_KEY||""
   if(!/^[a-f0-9]{64}$/.test(secret))return null
   const aliases=[pair.join("--"),[...pair].reverse().join("--")]
@@ -202,4 +209,20 @@ async function checkedSource(b:LegacyMigrationBatch,raw:string,actor:string,auth
     expected=JSON.stringify([left,right,watermark])
   }catch{return null}
   return {allKeys,manifest,expected}
+}
+
+function signatureKeys(b:LegacyMigrationBatch){
+  const origin=b.origin,pair=b.participants.map(p=>p.accountId)
+  return b.participants.map(p=>"e2ee:legacy-approval-signature:"+digest(JSON.stringify([origin,...pair,b.challenge,p.accountId])))
+}
+
+// Internal only. The operator supplies an independently checked destination
+// context. Load both browser approvals without accepting client signatures.
+export async function consumeStoredLegacyApprovals(rawBatch:unknown,current:Parameters<typeof verifyLegacyMigrationApprovals>[2]){
+  const parsed=legacyMigrationBatchSchema.safeParse(rawBatch)
+  if(!parsed.success||process.env.E2EE_LEGACY_MIGRATION_APPROVAL_ENABLED!=="true"||!allowed(parsed.data))return false
+  const batch=parsed.data
+  const signatures=await Promise.all(signatureKeys(batch).map(key=>db.get(key)))
+  const approvals=batch.participants.map(({accountId,deviceId},i)=>({accountId,deviceId,signature:signatures[i]}))
+  return consumeLegacyMigrationChallenge(batch,approvals,current)
 }
