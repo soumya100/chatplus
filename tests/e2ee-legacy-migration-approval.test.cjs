@@ -64,9 +64,15 @@ test("approval verification rejects revoked, changed, extra and duplicate device
 });
 
 
-test("challenge wrapper generates its own nonce, checks signatures before Lua and reconciles exact consumption",async()=>{
+test("challenge wrapper generates its own nonce, checks signatures before Lua and reconciles exact consumption",async t=>{
+  const flag="E2EE_LEGACY_MIGRATION_APPROVAL_ENABLED",previous=process.env[flag];
+  t.after(()=>{if(previous===undefined)delete process.env[flag];else process.env[flag]=previous;});
+  const secretKey="E2EE_LEGACY_INVENTORY_HMAC_KEY",previousSecret=process.env[secretKey];
+  t.after(()=>{if(previousSecret===undefined)delete process.env[secretKey];else process.env[secretKey]=previousSecret;});
+  process.env[secretKey]="d".repeat(64);
+  process.env[flag]="true";
   const {batch,current,signBatch}=fixture(),calls=[];
-  const db={eval:async(script,keys,args)=>{calls.push({keys,args});return 1;},get:async()=>null};
+  const db={eval:async(script,keys,args)=>{calls.push({keys,args});return args[0]==="issue-snapshot"?"chatplus-legacy-source-v1:"+JSON.stringify([["fixture","123"],{},"",String(Date.now())]):1;},get:async()=>null};
   const staging=load("staging-cutover-policy");
   const store=load("legacy-migration-challenge-store",{
     "../db":{db},
@@ -75,17 +81,18 @@ test("challenge wrapper generates its own nonce, checks signatures before Lua an
     "./direct-message-policy":{directRoomFor:(origin,a,b,g,id)=>"!chatplus-direct-"+createHash("sha256").update(JSON.stringify(["chatplus-e2ee-direct-room-v1",origin,...[a,b].sort(),g,id])).digest("hex")+":chatplus.invalid"},
     "./staging-cutover-policy":{stagingCutoverAllowed:(o,a,b)=>staging.stagingCutoverAllowed(o,a,b,env)},
     "./legacy-migration-approval":contract,
-    "./legacy-migration-source":{verifyLegacySourceManifest:async()=>{throw Error("unexpected source verification");}},
+    "./legacy-migration-source":{verifyLegacySourceManifest:async(_batch,snapshot)=>{assert.deepEqual(snapshot.left,["fixture","123"]);return [];}},
     "./legacy-migration-approval-policy":{verifyLegacyMigrationApprovals:(b,a,c)=>policy.verifyLegacyMigrationApprovals(b,a,c,Date.now(),env)},
   });
   const {challenge,issuedAt,expiresAt,...candidate}=batch;
   const issued=await store.issueLegacyMigrationChallenge(candidate);
+  assert.equal(calls.shift().args[0],"issue-snapshot");
   assert.ok(issued);
   assert.match(issued.challenge,/^[a-f0-9]{32}$/);
   assert.notEqual(issued.challenge,challenge);
   assert.equal(issued.expiresAt-issued.issuedAt,120000);
   assert.equal(calls[0].args[0],"issue");
-  assert.equal(calls[0].keys.length,9);
+  assert.equal(calls[0].keys.length,17);
   assert.equal(calls[0].keys[1],load("conversation-policy").conversationPolicyKey("alice--bob"));
   const latest={...current,challenge:issued.challenge};
   const signatures=signBatch(issued);
@@ -94,7 +101,7 @@ test("challenge wrapper generates its own nonce, checks signatures before Lua an
   assert.equal(calls.length,1);
   assert.equal(await store.consumeLegacyMigrationChallenge(issued,signatures,latest),true);
   assert.equal(calls[1].args[0],"consume");
-  assert.deepEqual(calls[1].keys,calls[0].keys);
+  assert.deepEqual(calls[1].keys,calls[0].keys.slice(0,9));
   assert.equal(calls[1].args[1],calls[0].args[1]);
   db.get=async()=>calls[0].args[1];
   assert.equal(await store.inspectLegacyMigrationChallenge(issued),"issued");
