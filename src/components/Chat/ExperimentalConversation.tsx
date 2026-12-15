@@ -6,7 +6,7 @@ import {pusherClient} from "@/lib/pusher"
 import {e2eeWakeupChannel,e2eeWakeupSchema,E2EE_WAKEUP_EVENT} from "@/lib/e2ee/wakeup-contract"
 import {sasSessionIdentity} from "@/lib/e2ee/sas-contract"
 import Link from "next/link"
-import {reviewPilotHistory,type LegacyReview,inspectExperimentalComposer,readExperimentalMessages,readDirectMessagePage,readDirectMessageWindow,sendExperimentalMessage,maintainDirectSession,queueOfflineDirectMessage,reconcileDirectPending,clearOfflineDirectGrant,type TestMessageView} from "@/lib/e2ee/browser-enrollment"
+import {reconcilePilotHistory,reviewPilotHistory,type LegacyReview,inspectExperimentalComposer,readExperimentalMessages,readDirectMessagePage,readDirectMessageWindow,sendExperimentalMessage,maintainDirectSession,queueOfflineDirectMessage,reconcileDirectPending,clearOfflineDirectGrant,type TestMessageView} from "@/lib/e2ee/browser-enrollment"
 import {fetchChatEncryptionStatus,requireDirectForwardDestination} from "@/lib/e2ee/chat-status-contract"
 import {advanceDirectSync,projectDirectSyncedPage,type DirectSyncState,type DirectAction} from "@/lib/e2ee/direct-message-actions"
 import {DIRECT_OUTBOX_LIMIT} from "@/lib/e2ee/direct-outbox"
@@ -373,10 +373,12 @@ function PilotHistoryReview({accountId,peerId,activationId}:{accountId:string;pe
   const [notice,setNotice]=useState("")
   const [busy,setBusy]=useState(false)
   const [checked,setChecked]=useState(false)
+  const [delivery,setDelivery]=useState<{id:string;message:string}|null>(null)
   const reset=useCallback(()=>{
     request.current?.abort()
     request.current=null
     setReview(null)
+    setDelivery(null)
     setChecked(false)
     setBusy(false)
     setNotice("")
@@ -401,6 +403,27 @@ function PilotHistoryReview({accountId,peerId,activationId}:{accountId:string;pe
     },Math.max(0,review.batch.expiresAt-Date.now()))
     return ()=>window.clearTimeout(timer)
   },[review,reset])
+  async function checkDelivery(id:string){
+    if(!review||request.current||document.hidden)return
+    const controller=new AbortController()
+    request.current=controller
+    setBusy(true)
+    setDelivery({id,message:"Checking receipt…"})
+    try{
+      const state=await reconcilePilotHistory(accountId,peerId,activationId,review,id,controller.signal)
+      const labels={
+        missing:"No migration record on this browser.",
+        reserved:"Encryption was interrupted. Automatic retry is blocked.",
+        pending:"Delivery is uncertain. The encrypted copy is still saved.",
+        accepted:"The server accepted the encrypted copy.",
+      }
+      if(!controller.signal.aborted)setDelivery({id,message:labels[state]})
+    }catch{
+      if(!controller.signal.aborted)setDelivery({id,message:"Unable to verify delivery. No message was sent."})
+    }finally{
+      if(request.current===controller){request.current=null;setBusy(false)}
+    }
+  }
   async function run(confirm:boolean){
     if(request.current||document.hidden||(confirm&&(!checked||!review||review.approvedByMe)))return
     const controller=new AbortController()
@@ -435,6 +458,10 @@ function PilotHistoryReview({accountId,peerId,activationId}:{accountId:string;pe
           {review.manifest.map(row=><li className="py-2" key={row.id}>
             <div className="text-xs font-semibold">{row.senderId===accountId?"You":"Peer"} · {new Date(row.timestamp).toISOString()}</div>
             <bdi className="block whitespace-pre-wrap break-words">{row.text}</bdi>
+            {row.senderId===accountId&&review.approvedByMe&&review.approvedByPeer&&<>
+              <button type="button" className="mt-1 text-xs font-semibold underline" disabled={busy} onClick={()=>void checkDelivery(row.id)}>Check delivery receipt</button>
+              {delivery?.id===row.id&&<p role="status" className="text-xs">{delivery.message}</p>}
+            </>}
           </li>)}
         </ol>
         {review.approvedByMe?<p role="status">Your device approval is recorded.</p>:<label className="flex items-start gap-2">
