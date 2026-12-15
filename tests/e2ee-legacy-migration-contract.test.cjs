@@ -37,3 +37,29 @@ test("exact destination receipt cannot substitute another event or fingerprint",
   for(const change of [{eventId:"c".repeat(32)},{fingerprint:"d".repeat(64)},{sequence:0},{extra:true}])assert.throws(()=>m.reconcileLegacyMigrationReceipt(expected,{...accepted,...change}));
   assert.throws(()=>m.reconcileLegacyMigrationReceipt(expected,{state:"unknown",eventId:"f".repeat(32)}));
 });
+
+test("migration journal rejects repeat encryption and retains exact ciphertext until matching acceptance",()=>{
+  const key="A".repeat(43),token="b".repeat(32),fingerprint="c".repeat(64);
+  const binding={eventId:"a".repeat(32),checkpoint:"d".repeat(64),manifestDigest:"e".repeat(64),deviceId:"browser-one",senderKey:key};
+  const content={algorithm:"m.megolm.v1.aes-sha2",device_id:binding.deviceId,sender_key:key,session_id:key,ciphertext:"YWJj"};
+  const transition=(old,action)=>m.migrationTransition(binding,old,action);
+  const reserve={kind:"reserve",token},stage={kind:"stage",token,content,fingerprint};
+  const locked=transition(undefined,reserve);
+  assert.throws(()=>transition(locked,reserve));
+  assert.throws(()=>transition(locked,{...stage,token:"1".repeat(32)}));
+  assert.throws(()=>transition(locked,{...stage,content:{...content,text:"private"}}));
+  assert.throws(()=>transition(locked,{...stage,content:{...content,device_id:"other-device"}}));
+  const pending=transition(locked,stage);
+  assert.throws(()=>transition(pending,stage));
+  assert.throws(()=>m.migrationTransition({...binding,checkpoint:"0".repeat(64)},pending,{kind:"read"}));
+  const receipt={state:"accepted",eventId:binding.eventId,fingerprint,sequence:12};
+  const reconcile=(old,value)=>transition(old,{kind:"receipt",receipt:value});
+  assert.deepEqual(reconcile(pending,{state:"unknown",eventId:binding.eventId}),pending);
+  assert.throws(()=>reconcile(pending,{...receipt,fingerprint:"1".repeat(64)}));
+  const done=reconcile(pending,receipt);
+  assert.equal(done.state,"accepted");
+  assert.equal("content" in done,false);
+  assert.deepEqual(reconcile(done,receipt),done);
+  assert.throws(()=>reconcile(done,{...receipt,sequence:13}));
+  assert.throws(()=>transition(done,reserve));
+});
