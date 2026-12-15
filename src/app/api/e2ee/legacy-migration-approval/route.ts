@@ -5,13 +5,14 @@ import {rateLimit} from "@/lib/ratelimit"
 import {deviceRegistryOrigin,recentDeviceSession} from "@/lib/e2ee/device-policy"
 import {stagingCutoverAllowed} from "@/lib/e2ee/staging-cutover-policy"
 import {legacyMigrationApprovalSchema} from "@/lib/e2ee/legacy-migration-approval"
-import {reviewLegacyMigrationChallenge} from "@/lib/e2ee/legacy-migration-challenge-store"
+import {consumedHistoryMetadata,reviewLegacyMigrationChallenge} from "@/lib/e2ee/legacy-migration-challenge-store"
 
 export const runtime="nodejs"
 export const dynamic="force-dynamic"
 const json=(body:unknown,status=200)=>Response.json(body,{status,headers:{"Cache-Control":"private, no-store"}})
 const peer=z.string().regex(/^[A-Za-z0-9_-]{1,128}$/).refine(v=>!v.includes("--"))
 const requestSchema=z.discriminatedUnion("action",[
+  z.object({action:z.literal("metadata"),peerAccountId:peer}).strict(),
   z.object({action:z.literal("review"),peerAccountId:peer}).strict(),
   z.object({action:z.literal("approve"),peerAccountId:peer,challenge:z.string().regex(/^[a-f0-9]{32}$/),approval:legacyMigrationApprovalSchema}).strict(),
 ])
@@ -47,7 +48,9 @@ export async function POST(req:Request){
     if(!body)return json({message:"Invalid migration approval request."},400)
     if(!stagingCutoverAllowed(origin,session.user.id,body.peerAccountId))return json({message:"Migration approval unavailable."},403)
     if(body.action==="approve"&&body.approval.accountId!==session.user.id)return json({message:"Migration approval unavailable."},403)
-    const result=await reviewLegacyMigrationChallenge(origin,session.user.id,body.peerAccountId,session.user.authVersion!,
+    const result=body.action==="metadata"
+      ?await consumedHistoryMetadata(origin,session.user.id,body.peerAccountId,session.user.authVersion!)
+      :await reviewLegacyMigrationChallenge(origin,session.user.id,body.peerAccountId,session.user.authVersion!,
       body.action==="approve"?{challenge:body.challenge,approval:body.approval}:undefined)
     return result?json(result):json({message:"Migration challenge unavailable or changed."},409)
   }catch{return json({message:"Migration approval unavailable."},503)}
