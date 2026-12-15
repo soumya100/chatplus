@@ -145,6 +145,13 @@ if mode=="direct" then
     if counter>0 then redis.call("PERSIST",KEYS[9]) end
     refreshDirectExpiry()
   elseif indexed~="v1" or rows~=seqCount or rows~=expiryCount or (rows>0 and counter==0) then return {-6,"{}"} end
+  -- A restored counter can lag a populated index even when all counts match.
+  -- Gaps are valid after retention, but reusing a sequence breaks pagination.
+  if indexed and rows>0 then
+    local tail=redis.call("ZREVRANGE",KEYS[12],0,0,"WITHSCORES")
+    local highest=tonumber(tail[2])
+    if not highest or highest<1 or highest~=math.floor(highest) or highest>counter then return {-6,"{}"} end
+  end
   -- Bounded opportunistic deletion. Expired rows are never returned, even
   -- when the physical purge backlog is larger than a single batch.
   local expired=redis.call("ZRANGEBYSCORE",KEYS[13],"-inf",now,"LIMIT",0,64)
@@ -153,6 +160,10 @@ if mode=="direct" then
     if not raw then return {-6,"{}"} end
     local item=cjson.decode(raw)
     if not directRow(item) or item.expiresAt>now or tonumber(redis.call("ZSCORE",KEYS[12],key))~=item.sequence then return {-6,"{}"} end
+    if tonumber(redis.call("ZSCORE",KEYS[13],key))~=item.expiresAt then return {-6,"{}"} end
+  end
+  -- A Lua early return does not roll back writes. Validate the whole batch first.
+  for _,key in ipairs(expired) do
     redis.call("HDEL",KEYS[8],key)
     redis.call("ZREM",KEYS[12],key)
     redis.call("ZREM",KEYS[13],key)

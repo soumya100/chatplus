@@ -1940,6 +1940,14 @@ test("indexed direct history migrates bounded pilot rows, scales beyond 64 and n
     assert.equal(result[0],1);
     assert.equal(result[1].sequence,n);
   }
+  // Simulate restoring an older counter with an otherwise intact index.
+  await redis(["SET","sequence","83"]);
+  assert.equal((await call("send","counter-behind",{record:make(85)}))[0],-6);
+  assert.equal((await call("history","counter-behind-page",{actor:"bob"}))[0],-6);
+  assert.equal(await redis(["GET","sequence"]),"83");
+  assert.equal(await redis(["HEXISTS","history","event-85"]),"0");
+  assert.equal(await redis(["ZCOUNT","seq-index","84","84"]),"1");
+  await redis(["SET","sequence","84"]);
   const retry=await call("send","retry-84",{record:make(84)});
   assert.equal(retry[1].duplicate,true);
   assert.equal(retry[1].sequence,84);
@@ -1968,7 +1976,23 @@ test("indexed direct history migrates bounded pilot rows, scales beyond 64 and n
   await redis(["ZADD","seq-index","86","event-86"]);
   await redis(["ZADD","expiry-index",String(expiredRow.expiresAt),"event-86"]);
   await redis(["SET","sequence","86"]);
+  // A bad second expiry score must leave even the first valid row untouched.
+  const later={...make(87,now-31*day+500,30*day),sequence:87,queuedAt:now-31*day+500};
+  await redis(["HSET","history","event-87",JSON.stringify(later)]);
+  await redis(["ZADD","seq-index","87","event-87"]);
+  await redis(["ZADD","expiry-index",String(later.expiresAt+1),"event-87"]);
+  await redis(["SET","sequence","87"]);
+  assert.equal((await call("history","bad-expiry",{actor:"bob",after:85}))[0],-6);
+  for(const id of ["event-86","event-87"]){
+    assert.equal(await redis(["HEXISTS","history",id]),"1");
+    assert.ok(await redis(["ZSCORE","seq-index",id]));
+    assert.ok(await redis(["ZSCORE","expiry-index",id]));
+  }
+  await redis(["ZADD","expiry-index",String(later.expiresAt),"event-87"]);
   assert.equal((await call("history","prune",{actor:"bob",after:85}))[0],1);
+  assert.equal(await redis(["HEXISTS","history","event-87"]),"0");
+  // The counter may legitimately exceed the last retained sequence.
+  assert.equal((await call("history","after-prune",{actor:"bob",after:85}))[0],1);
   assert.equal(await redis(["HEXISTS","history","event-86"]),"0");
   const seed=JSON.stringify({...make(87,now-1000,30*day,[b,c]),queuedAt:now,sequence:87});
   await evalLua("local row=cjson.decode(ARGV[1]);for n=87,2050 do row.sequence=n;row.eventId='event-'..n;row.fingerprint='fingerprint-'..n;local id=row.eventId;redis.call('HSET',KEYS[1],id,cjson.encode(row));redis.call('ZADD',KEYS[2],n,id);redis.call('ZADD',KEYS[3],row.expiresAt,id) end;redis.call('SET',KEYS[4],'2050');return 1",["history","seq-index","expiry-index","sequence"],[seed]);
