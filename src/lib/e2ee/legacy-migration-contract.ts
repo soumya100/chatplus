@@ -73,3 +73,45 @@ export function reconcileLegacyMigrationReceipt(expected:unknown,raw:unknown){
   if(r.eventId!==e.eventId||(r.state==="accepted"&&r.fingerprint!==e.fingerprint))throw Error("Migration receipt mismatch.")
   return r
 }
+
+const journalBinding=z.object({eventId:id,checkpoint:hash,manifestDigest:hash,deviceId:z.string().regex(/^[A-Za-z0-9_-]{8,64}$/),
+  senderKey:z.string().regex(/^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]$/)}).strict()
+const journalKey=z.string().regex(/^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]$/)
+const encrypted=z.object({algorithm:z.literal("m.megolm.v1.aes-sha2"),device_id:journalBinding.shape.deviceId,
+  sender_key:journalKey,session_id:journalKey,ciphertext:z.string().min(1).max(8192).regex(/^[A-Za-z0-9+/]+={0,2}$/)}).strict()
+const reservation=z.object({binding:journalBinding,token:id,state:z.literal("reserved")}).strict()
+const pending=reservation.extend({state:z.literal("pending"),content:encrypted,fingerprint:hash})
+const accepted=reservation.extend({state:z.literal("accepted"),fingerprint:hash,sequence:z.number().int().positive().max(1000000000000)})
+const entry=z.discriminatedUnion("state",[reservation,pending,accepted])
+export type MigrationJournalEntry=z.infer<typeof entry>
+export type MigrationJournalBinding=z.infer<typeof journalBinding>
+export type MigrationJournalAction={kind:"reserve";token:string}|{kind:"stage";token:string;content:unknown;fingerprint:string}|
+  {kind:"receipt";receipt:unknown}|{kind:"read"}
+
+// Only the successful reservation caller may encrypt. A recovered
+// reservation is ambiguous and must block automatic re-encryption.
+export function migrationTransition(input:MigrationJournalBinding,previous:unknown,action:MigrationJournalAction){
+  const binding=journalBinding.parse(input)
+  if(previous===undefined){
+    if(action.kind==="read")return undefined
+    if(action.kind!=="reserve")throw Error("Migration reservation required.")
+    return reservation.parse({binding,state:"reserved",token:action.token})
+  }
+  const old=entry.parse(previous)
+  if(JSON.stringify(old.binding)!==JSON.stringify(binding))throw Error("Migration binding changed.")
+  if(old.state==="pending"&&(old.content.device_id!==binding.deviceId||old.content.sender_key!==binding.senderKey))
+    throw Error("Migration ciphertext identity changed.")
+  if(action.kind==="read")return old
+  if(action.kind==="stage"&&old.state==="reserved"&&old.token===action.token){
+    const content=encrypted.parse(action.content)
+    if(content.device_id!==binding.deviceId||content.sender_key!==binding.senderKey)throw Error("Migration ciphertext identity changed.")
+    return pending.parse({...old,state:"pending",content,fingerprint:action.fingerprint})
+  }
+  if(action.kind==="receipt"&&old.state!=="reserved"){
+    const receipt=reconcileLegacyMigrationReceipt({eventId:binding.eventId,fingerprint:old.fingerprint},action.receipt)
+    if(receipt.state==="unknown")return old
+    if(old.state==="accepted"&&old.sequence!==receipt.sequence)throw Error("Migration sequence changed.")
+    return accepted.parse({binding,token:old.token,state:"accepted",fingerprint:old.fingerprint,sequence:receipt.sequence})
+  }
+  throw Error("Migration transition blocked.")
+}
