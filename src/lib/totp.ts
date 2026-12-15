@@ -56,11 +56,17 @@ export function encryptTotpSecret(secret: string): string {
 }
 
 export function decryptTotpSecret(encrypted: string): string {
-  const [ivPart, tagPart, ciphertextPart] = encrypted.split(".")
-  if (!ivPart || !tagPart || !ciphertextPart) throw new Error("Invalid encrypted TOTP secret")
-  const decipher = createDecipheriv("aes-256-gcm", encryptionKey(), Buffer.from(ivPart, "base64url"))
-  decipher.setAuthTag(Buffer.from(tagPart, "base64url"))
-  return Buffer.concat([decipher.update(Buffer.from(ciphertextPart, "base64url")), decipher.final()]).toString("utf8")
+  const parts = encrypted.split(".")
+  if (parts.length !== 3) throw new Error("Invalid encrypted TOTP secret")
+  const [iv, tag, ciphertext] = parts.map(part => {
+    const bytes = Buffer.from(part, "base64url")
+    if (!bytes.length || bytes.toString("base64url") !== part) throw new Error("Invalid encrypted TOTP secret")
+    return bytes
+  })
+  if (iv.length !== 12 || tag.length !== 16) throw new Error("Invalid encrypted TOTP secret")
+  const decipher = createDecipheriv("aes-256-gcm", encryptionKey(), iv, { authTagLength: 16 })
+  decipher.setAuthTag(tag)
+  return Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString("utf8")
 }
 
 function totpAt(secret: string, counter: number): string {
