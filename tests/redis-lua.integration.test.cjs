@@ -2270,3 +2270,68 @@ test("legacy approval challenge consumes once and rechecks friendship and device
   assert.equal(await call("issue",prefix+JSON.stringify({...batch,challenge:"e".repeat(32)})),"0");
   assert.equal(await redis(["GET",policy]),encode(direct));
 });
+
+test("staging storage audit reads Lua commits, isolates namespaces and rejects plaintext", {skip:!enabled}, async()=>{
+  const { auditStorage } = require("../scripts/staging-e2ee-messages.cjs");
+  const { createHash } = require("node:crypto");
+  const digest = value => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+  const script = lua("src/lib/e2ee/message-store.ts","experimentalMessageAtomic");
+  const base = "https://chatplus.invalid", prefix = "staging:";
+  const sentinel = "synthetic plaintext marker";
+  const sender = {deviceId:"device-a",ed25519:"ed-a",curve25519:"curve-a",revokedAt:null};
+  const recipient = {deviceId:"device-b",ed25519:"ed-b",curve25519:"curve-b",revokedAt:null};
+  const bob = {id:"bob"};
+  for (const generation of ["", "a".repeat(64)]) {
+    await redis(["FLUSHDB"]);
+    const roomId = "fixture-room";
+    const context = {roomId,generation};
+    const alice = {id:"alice",deviceId:sender.deviceId,context:{request:{
+      get:async()=>({status:()=>200,json:async()=>context})
+    }}};
+    const now = Date.now();
+    const record = {
+      eventId:"fixture-event",roomId,senderAccountId:alice.id,peerAccountId:bob.id,
+      senderDeviceId:sender.deviceId,recipients:[recipient],fingerprint:"fixture",
+      content:{device_id:sender.deviceId,sender_key:sender.curve25519,
+        algorithm:"m.megolm.v1.aes-sha2",ciphertext:"opaque-fixture"},
+      createdAt:now-1000,expiresAt:now-1000+604800000,proof:{timestamp:now}
+    };
+    const room = digest(generation ? [base,"alice","bob",generation] : [base,"alice","bob"]);
+    const history = prefix+"e2ee:experimental-messages:"+room;
+    const field = digest([alice.id,sender.deviceId,record.eventId]);
+    const keys = ["user:alice","user:bob","registry:alice","registry:bob","friends:alice",
+      "friends:bob","nonce", "e2ee:experimental-messages:"+room,"sequence","generation","policy"]
+      .map(key=>prefix+key);
+    for (const [i,user,device,peer] of [[0,alice,sender,bob],[1,bob,recipient,alice]]) {
+      await redis(["SET",keys[i],JSON.stringify({id:user.id,auth:{sessionVersion:2}})]);
+      await redis(["HSET",keys[i+2],device.deviceId,JSON.stringify(device)]);
+      await redis(["SADD",keys[i+4],peer.id]);
+    }
+    if (generation) await redis(["SET",keys[9],generation]);
+    const args = ["alice","bob","2",sender.deviceId,sender.ed25519,sender.curve25519,
+      "send",String(now),roomId,field,JSON.stringify(record),"0",generation,"experimental","",""];
+    const audit = (scope,decode=false)=>auditStorage({
+      hget:async(key,id)=>{
+        const raw = await redis(["HGET",key,id]);
+        return decode && raw ? JSON.parse(raw) : raw;
+      }
+    },scope,base,alice,bob,record,sentinel);
+    for (const duplicate of [false,true]) {
+      keys[6] = prefix+"nonce:"+duplicate;
+      const [status,body] = (await evalLua(script,keys,args)).split("\n");
+      assert.equal(status,"1");
+      assert.equal(JSON.parse(body).duplicate,duplicate);
+      assert.equal(await audit(prefix,duplicate),1);
+    }
+    await assert.rejects(audit("other:"),/must find the committed ciphertext/);
+    const stored = JSON.parse(await redis(["HGET",history,field]));
+    for (const [change,reason] of [
+      [{sequence:0},/Invalid committed sequence/],
+      [{preview:sentinel},/Synthetic plaintext leaked/],
+      [{content:{...stored.content,body:"unexpected"}},/Plaintext fields stored/]
+    ]) {
+      await redis(["HSET",history,field,JSON.stringify({...stored,...change})]);
+      await assert.rejects(audit(prefix),reason);
+    }
+  }
+});
