@@ -1914,3 +1914,83 @@ async function pilotHistoryEvent(accountId:string,target:string,activationId:str
   if(!result)throw Error("Registered browser required.")
   return result
 }
+
+// Read only bindings from this batch. Never return ciphertext to the UI.
+async function migrationBindings(batch:LegacyReview["batch"],identity:EnrollmentPublicIdentity){
+  const db=await openDatabase()
+  try{
+    return await new Promise<MigrationJournalBinding[]>((resolve,reject)=>{
+      const tx=db.transaction(EVENT_JOURNAL,"readonly")
+      const prefix='["legacy-import-out",'
+      const cursor=tx.objectStore(EVENT_JOURNAL).openCursor(IDBKeyRange.bound(prefix,prefix+"\uffff"))
+      const rows:MigrationJournalBinding[]=[]
+      cursor.onsuccess=()=>{
+        const item=cursor.result
+        if(!item)return
+        const binding=item.value?.binding
+        if(binding?.manifestDigest===batch.manifestDigest&&binding.checkpoint===batch.checkpoint&&
+          binding.deviceId===identity.deviceId&&binding.senderKey===identity.curve25519){
+          if(rows.length>=batch.messageCount||item.key!==JSON.stringify(["legacy-import-out",binding.eventId])){
+            tx.abort()
+            return
+          }
+          rows.push(binding)
+        }
+        item.continue()
+      }
+      tx.oncomplete=()=>resolve(rows)
+      tx.onabort=tx.onerror=()=>reject(Error("Cannot inspect migration journal."))
+    })
+  }finally{db.close()}
+}
+
+// A consumed batch can outlive the short approval window. Only signed
+// receipt queries are allowed here, even when the server returns unknown.
+export async function recoverPilotReceipts(accountId:string,target:string,activationId:string,signal:AbortSignal,after=""){
+  const live=()=>{
+    signal.throwIfAborted()
+    if(document.hidden||location.origin!=="https://chatplus-git-staging-soumya100s-projects.vercel.app")throw Error("Recovery unavailable.")
+  }
+  live()
+  const result=await withRegisteredBrowser(accountId,async(scope,identity,devices,machine,version)=>{
+    const response=await fetch("/api/e2ee/legacy-migration-approval",{method:"POST",credentials:"same-origin",cache:"no-store",
+      redirect:"error",signal,headers:{"Content-Type":"application/json"},body:JSON.stringify({action:"metadata",peerAccountId:target})})
+    if(!response.ok)throw Error("Consumed batch unavailable.")
+    const batch=legacyMigrationBatchSchema.parse((await response.json()).batch)
+    const directory=await queryPeer(machine,scope,identity,accountId,version,target,signal)
+    const direct=await activeDirectRoomContext(accountId,target,activationId,directory.context.generation,signal)
+    const own=batch.participants.find(p=>p.accountId===accountId)
+    const other=batch.participants.find(p=>p.accountId===target)
+    const peer=directory.devices[0]
+    if(batch.origin!==location.origin||batch.generation!==direct.generation||batch.activationId!==activationId||
+      batch.roomId!==direct.roomId||accountId===target||!own||!other||own.authVersion!==version||
+      devices.filter(d=>d.revokedAt===null).length!==1||directory.devices.length!==1||peer?.comparison!=="matched"||
+      own.deviceId!==identity.deviceId||own.ed25519!==identity.ed25519||own.curve25519!==identity.curve25519||
+      other.deviceId!==peer.deviceId||other.ed25519!==peer.ed25519||other.curve25519!==peer.curve25519)
+      throw Error("Recovery context changed.")
+    const counts={pending:0,accepted:0,reserved:0,unchecked:0,next:""}
+    const rows=await migrationBindings(batch,identity)
+    const offset=rows.findIndex(row=>row.eventId===after)+1
+    let remaining=10,last=""
+    for(const binding of [...rows.slice(offset),...rows.slice(0,offset)]){
+      live()
+      let entry=await updateMigrationJournal(binding,{kind:"read"})
+      if(!entry)throw Error("Journal changed.")
+      if(entry.state==="pending"){
+        if(!remaining){counts.unchecked++;counts.next=last;continue}
+        last=binding.eventId
+        remaining--
+        live()
+        const receipt=directReceiptSchema.parse(await directCiphertextRequest(machine,scope,accountId,version,identity,direct,
+          "receipt",{eventId:binding.eventId,fingerprint:entry.fingerprint},signal))
+        live()
+        entry=await updateMigrationJournal(binding,{kind:"receipt",receipt})
+        if(!entry||entry.state==="reserved")throw Error("Journal changed.")
+      }
+      counts[entry.state]++
+    }
+    return counts
+  },true,signal)
+  if(!result)throw Error("Registered browser required.")
+  return result
+}
