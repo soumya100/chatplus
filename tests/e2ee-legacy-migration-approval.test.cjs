@@ -72,7 +72,7 @@ test("challenge wrapper generates its own nonce, checks signatures before Lua an
   process.env[secretKey]="d".repeat(64);
   process.env[flag]="true";
   const {batch,current,signBatch}=fixture(),calls=[];
-  const db={eval:async(script,keys,args)=>{calls.push({keys,args});return args[0]==="issue-snapshot"?"chatplus-legacy-source-v1:"+JSON.stringify([["fixture","123"],{},"",String(Date.now())]):1;},get:async()=>null};
+  const db={eval:async(script,keys,args)=>{calls.push({keys,args});return ["source-snapshot","issue-snapshot"].includes(args[0])?"chatplus-legacy-source-v1:"+JSON.stringify([["fixture","123"],{},"",String(Date.now())]):1;},get:async()=>null};
   const staging=load("staging-cutover-policy");
   const store=load("legacy-migration-challenge-store",{
     "../db":{db},
@@ -99,10 +99,20 @@ test("challenge wrapper generates its own nonce, checks signatures before Lua an
   assert.equal(await store.consumeLegacyMigrationChallenge(issued,[signatures[0]],latest),false);
   assert.equal(await store.consumeLegacyMigrationChallenge(issued,signatures,{...latest,checkpoint:"0".repeat(64)}),false);
   assert.equal(calls.length,1);
-  assert.equal(await store.consumeLegacyMigrationChallenge(issued,signatures,latest),true);
+  assert.equal(await store.consumeLegacyMigrationChallenge(issued,[...signatures].reverse(),latest),true);
+  assert.equal(calls.splice(1,1)[0].args[0],"source-snapshot");
+  assert.equal(calls[1].args[4],signatures[0].signature);
+  assert.equal(calls[1].args[6],signatures[1].signature);
+  assert.equal(calls[1].args[5],calls[0].args[5]);
   assert.equal(calls[1].args[0],"consume");
-  assert.deepEqual(calls[1].keys,calls[0].keys.slice(0,9));
+  assert.deepEqual(calls[1].keys,calls[0].keys);
   assert.equal(calls[1].args[1],calls[0].args[1]);
+  db.get=async()=>null;
+  assert.equal(await store.consumeStoredLegacyApprovals(issued,latest),false);
+  db.get=async key=>key===calls[0].keys[9]?signatures[0].signature:signatures[1].signature;
+  assert.equal(await store.consumeStoredLegacyApprovals(issued,latest),true);
+  assert.deepEqual(calls.splice(2),[
+    {...calls[0],args:["source-snapshot",calls[0].args[1],"alice","2","",""]},calls[1]]);
   db.get=async()=>calls[0].args[1];
   assert.equal(await store.inspectLegacyMigrationChallenge(issued),"issued");
   db.get=async()=>calls[0].args[1].replace("chatplus-legacy-approval-issued-v1:","chatplus-legacy-approval-consumed-v1:");
