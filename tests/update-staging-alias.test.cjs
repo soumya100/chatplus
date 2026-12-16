@@ -52,3 +52,16 @@ test("API errors and missing confirmation fail CI", async () => {
       options.body ? response : Response.json(preview), () => "abc"), /HTTP 403|did not confirm/);
   }
 });
+
+test("the preview deploy step supplies both Vercel project identifiers", () => {
+  const workflow = require("node:fs").readFileSync(
+    require("node:path").join(__dirname, "../.github/workflows/chatapp-ci.yml"), "utf8"
+  );
+  const preview = workflow.split("  deploy-vercel-preview:")[1].split("  deploy-vercel-production:")[0];
+  const step = preview.split(/\n      - /).find(part => part.includes("deployment_url=$(vercel deploy"));
+  assert.ok(step, "preview deploy step must exist");
+  const settings = step.split("        run:")[0].split(/\r?\n/).map(line => line.trim());
+  for (const key of ["VERCEL_ORG_ID", "VERCEL_PROJECT_ID", "VERCEL_TOKEN"]) {
+    assert.ok(settings.includes(key + ": ${{ secrets." + key + " }}"), "missing preview step secret " + key);
+  }
+});
