@@ -231,6 +231,33 @@ jobs:
           export NODE_PATH="$(npm root -g)"
           yarn test:a11y
 
+      - name: Authenticated group and session smoke with disposable Redis
+        timeout-minutes: 5
+        env:
+          NEXTAUTH_URL: http://127.0.0.1:3101
+          CHATAPP_SMOKE_URL: http://127.0.0.1:3101
+          UPSTASH_REDIS_REST_URL: http://127.0.0.1:8079
+          REDIS_KEY_PREFIX: "ci-smoke:"
+        run: |
+          set -euo pipefail
+          cleanup() {
+            if [[ -n "${server_pid:-}" ]]; then kill "$server_pid" || true; fi
+            docker rm -f smoke-http smoke-redis || true
+            docker network rm smoke-net || true
+          }
+          trap cleanup EXIT
+          docker network create smoke-net
+          docker run -d --name smoke-redis --network smoke-net redis:7.4-alpine
+          export SRH_TOKEN="$UPSTASH_REDIS_REST_TOKEN"
+          docker run -d --name smoke-http --network smoke-net -p 127.0.0.1:8079:80 \
+            -e SRH_MODE=env -e SRH_TOKEN -e SRH_CONNECTION_STRING=redis://smoke-redis:6379 \
+            hiett/serverless-redis-http:0.0.10
+          node node_modules/next/dist/bin/next start --hostname 127.0.0.1 --port 3101 > "$RUNNER_TEMP/auth-smoke.log" 2>&1 &
+          server_pid=$!
+          node scripts/wait-for-server.cjs
+          export NODE_PATH="$(npm root -g)"
+          node scripts/authenticated-smoke.cjs
+
       - name: Upload production server log on failure
         if: failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
