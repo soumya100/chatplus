@@ -231,7 +231,7 @@ jobs:
           export NODE_PATH="$(npm root -g)"
           yarn test:a11y
 
-      - name: Authenticated group and session smoke with disposable Redis
+      - name: Authenticated group, community and session smoke with disposable Redis
         timeout-minutes: 5
         env:
           NEXTAUTH_URL: http://127.0.0.1:3101
@@ -252,6 +252,8 @@ jobs:
           docker run -d --name smoke-http --network smoke-net -p 127.0.0.1:8079:80 \
             -e SRH_MODE=env -e SRH_TOKEN -e SRH_CONNECTION_STRING=redis://smoke-redis:6379 \
             hiett/serverless-redis-http:0.0.10
+          # Exercise durable notification delivery without contacting Pusher.
+          unset PUSHER_APP_SECRET
           node node_modules/next/dist/bin/next start --hostname 127.0.0.1 --port 3101 > "$RUNNER_TEMP/auth-smoke.log" 2>&1 &
           server_pid=$!
           node scripts/wait-for-server.cjs
