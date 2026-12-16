@@ -47,9 +47,10 @@ async function main() {
     const member = await login("member");
     const outsider = await login("outsider");
     const gid = randomUUID();
-    const creator = randomUUID();
+    const owner = await login("owner");
+    const creator = owner.id;
     const group = { id: gid, name: "CI group", creatorId: creator, adminIds: [creator], memberIds: [creator, member.id] };
-    await db.set(prefix + "user:" + creator, { id: creator, name: "Creator" });
+    await db.sadd(prefix + "user:" + creator + ":groups", gid);
     await db.set(prefix + "group:" + gid, group);
     await db.sadd(prefix + "group:" + gid + ":members", ...group.memberIds);
     await db.sadd(prefix + "user:" + member.id + ":groups", gid);
@@ -68,10 +69,51 @@ async function main() {
     assert.equal(messages.length, 1);
     assert.equal(messages[0].id, message.id);
     for (const path of [roster, history]) await check(outsider.client.get(path), 403, "outsider " + path);
+    const post = async (account, path, data, status) =>
+      (await check(account.client.post(path, { data }), status, "POST " + path)).json();
+    const create = { name: "CI community", groupIds: [gid] };
+    await post(member, "/api/community", create, 403);
+    const { community } = await post(owner, "/api/community", create, 201);
+    assert.deepEqual((await get(member, "/api/community")).communities.map(c => c.id), [community.id]);
+    assert.deepEqual((await get(outsider, "/api/community")).communities, []);
+
+    const feed = "/api/community/" + community.id + "/announcements";
+    const inbox = "/api/community/notifications";
+    const data = { text: "CI announcement", requestId: "v1-" + Date.now() + "-" + randomUUID() };
+    await post(member, feed, data, 403);
+    const first = await post(owner, feed, data, 201);
+    assert.equal(first.deliveredGroups, 1);
+    assert.ok(first.announcement.id);
+    const retry = await post(owner, feed, data, 200);
+    assert.equal(retry.announcement.id, first.announcement.id);
+    await post(owner, feed, { ...data, text: "Changed" }, 409);
+    assert.deepEqual((await get(member, feed)).announcements.map(a => a.id), [first.announcement.id]);
+    await check(outsider.client.get(feed), 403, "private announcement feed");
+    const delivered = (await get(member, history)).messages.filter(m => m.text === data.text);
+    assert.equal(delivered.length, 1, "single broadcast in group history");
+
+    // The server runs without Pusher. Polling must retain the receipt until acknowledged.
+    for (const account of [owner, outsider]) assert.deepEqual((await get(account, inbox)).notifications, []);
+    const pending = await get(member, inbox);
+    assert.equal(pending.notifications.length, 1);
+    assert.equal(Number(pending.unreadCounts[chat]), 1);
+    const { message: notice, receipt } = pending.notifications[0];
+    assert.equal(notice.id, delivered[0].id);
+    assert.equal(notice.receiverId, chat);
+    assert.equal(notice.text, data.text);
+    assert.ok(receipt);
+    const ack = { receipts: [receipt] };
+    await post(outsider, inbox, ack, 200);
+    assert.deepEqual((await get(member, inbox)).notifications, pending.notifications);
+    await post(member, inbox, ack, 200);
+    assert.deepEqual((await get(member, inbox)).notifications, []);
+    console.log("Community smoke passed: broadcast retries, group history, durable notifications and scoped acknowledgement.");
+
     await check(member.client.post("/api/auth/signout", {
       form: { csrfToken: await csrf(member.client), json: "true", callbackUrl: origin + "/login" },
     }), 200, "logout");
     await check(member.client.get(history), 401, "history after logout");
+    await check(member.client.get(inbox), 401, "notifications after logout");
     assert.ok((await get(outsider, "/api/auth/session")).user?.id === outsider.id);
     console.log("Authenticated smoke passed: separate sessions, group roster, message history, outsider denial and logout.");
   } finally {
