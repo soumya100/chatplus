@@ -254,7 +254,10 @@ jobs:
             hiett/serverless-redis-http:0.0.10
           # Exercise durable notification delivery without contacting Pusher.
           unset PUSHER_APP_SECRET
-          node node_modules/next/dist/bin/next start --hostname 127.0.0.1 --port 3101 > "$RUNNER_TEMP/auth-smoke.log" 2>&1 &
+          COMMUNITY_ATTACHMENT_ENCRYPTION_KEY="$(openssl rand -hex 32)"
+          echo "::add-mask::$COMMUNITY_ATTACHMENT_ENCRYPTION_KEY"
+          export COMMUNITY_ATTACHMENT_ENCRYPTION_KEY
+          node --require ./scripts/ci-community-blob.cjs node_modules/next/dist/bin/next start --hostname 127.0.0.1 --port 3101 > "$RUNNER_TEMP/auth-smoke.log" 2>&1 &
           server_pid=$!
           node scripts/wait-for-server.cjs
           export NODE_PATH="$(npm root -g)"
