@@ -1,4 +1,4 @@
-// Run only against a dedicated, explicitly confirmed staging environment.
+// The CLI accepts only the configured staging origin. CI uses isolated synthetic accounts.
 const assert = require("node:assert/strict");
 const { chromium } = require("playwright");
 const { totpAt, freshTotp, invalidTotp } = require("./staging-passkey-totp.cjs");
@@ -11,11 +11,14 @@ async function main() {
   assert.ok(email && password, "Dedicated passkey fixture credentials are required");
   const expectMfa = process.env.CHATAPP_PASSKEY_EXPECT_MFA === "true";
   const totpSecret = process.env.CHATAPP_PASSKEY_TEST_TOTP_SECRET;
+  return verifyPasskeys({ base, email, password, expectMfa, totpSecret });
+}
+
+async function verifyPasskeys({ base, email, password, expectMfa, totpSecret, lastCounter = -1 }) {
   if (expectMfa) {
     assert.ok(totpSecret, "Dedicated MFA fixture requires an authenticator secret");
     totpAt(totpSecret, 1); // Validate the fixture configuration without logging it.
   }
-  let lastCounter = -1;
   let needsCleanup = false;
   const browser = await chromium.launch({ headless: true });
   const context = await browser.newContext();
@@ -59,6 +62,7 @@ async function main() {
   }
   async function passwordLogin() {
     await page.goto(base + "/login");
+    assert.equal(new URL(page.url()).origin, base);
     await page.locator("#login-email").fill(email);
     await page.locator('input[type="password"]').fill(password);
     await page.getByRole("button", { name: "Sign In with Password", exact: true }).click();
@@ -88,7 +92,15 @@ async function main() {
     return body.passkeys;
   }
   try {
-    await prepareBrowserContext(context, base);
+    if (base === "http://localhost:3102") {
+      assert.equal(process.env.GITHUB_ACTIONS, "true");
+      await context.route("**/*", route => new URL(route.request().url()).origin === base
+        ? route.continue() : route.abort());
+      await context.routeWebSocket("**/*", socket => socket.close());
+    } else {
+      assert.equal(base, validateStagingOrigin());
+      await prepareBrowserContext(context, base);
+    }
     page = await context.newPage();
     cdp = await context.newCDPSession(page);
     await cdp.send("WebAuthn.enable");
@@ -151,7 +163,7 @@ async function main() {
     const denied = await (await context.request.get(base + "/api/auth/session")).json();
     assert.ok(!denied.user?.id, "Revoked credential must not create a session");
     assert.ok(await button.isEnabled(), "Failed login must restore the login controls");
-    console.log("Passkey staging E2E passed: enroll, rename, sign in, last-used, replay rejection, revoke, rejected sign-in; MFA " + (expectMfa ? "enforced" : "disabled fixture") + ".");
+    console.log("Passkey E2E passed: enroll, rename, sign in, last-used, replay rejection, revoke, rejected sign-in; MFA " + (expectMfa ? "enforced" : "disabled fixture") + ".");
   } finally {
     // Best-effort cleanup of only the unique credential created by this run.
     try {
@@ -176,7 +188,8 @@ async function main() {
   }
 }
 // Playwright error call logs can contain typed credentials and TOTP values.
-main().catch(error => {
+module.exports = { verifyPasskeys };
+if (require.main === module) main().catch(error => {
   console.error("Passkey staging E2E failed:", error.code === "ERR_ASSERTION" ? error.message : error.name);
   process.exitCode = 1;
 });

@@ -231,8 +231,8 @@ jobs:
           export NODE_PATH="$(npm root -g)"
           yarn test:a11y
 
-      - name: Authenticated group, community and session smoke with disposable Redis
-        timeout-minutes: 5
+      - name: Authenticated group, community, session and passkey smoke with disposable Redis
+        timeout-minutes: 10
         env:
           NEXTAUTH_URL: http://127.0.0.1:3101
           CHATAPP_SMOKE_URL: http://127.0.0.1:3101
@@ -264,7 +264,25 @@ jobs:
           server_pid=$!
           node scripts/wait-for-server.cjs
           export NODE_PATH="$(npm root -g)"
-          node scripts/authenticated-smoke.cjs
+          chat_status=0
+          node scripts/authenticated-smoke.cjs || chat_status=$?
+
+          # WebAuthn requires a hostname. Keep passkey state separate from chat data.
+          kill "$server_pid"
+          wait "$server_pid" || true
+          server_pid=""
+          export NEXTAUTH_URL=http://localhost:3102
+          export CHATAPP_SMOKE_URL="$NEXTAUTH_URL" PASSKEY_ORIGIN="$NEXTAUTH_URL"
+          export PASSKEYS_ENABLED=true REDIS_KEY_PREFIX=ci-passkeys:
+          export NODE_OPTIONS="--dns-result-order=ipv4first"
+          CHATPLUS_TOTP_ENCRYPTION_KEY="$(openssl rand -hex 32)"
+          echo "::add-mask::$CHATPLUS_TOTP_ENCRYPTION_KEY"
+          export CHATPLUS_TOTP_ENCRYPTION_KEY
+          node node_modules/next/dist/bin/next start --hostname 127.0.0.1 --port 3102 > "$RUNNER_TEMP/passkeys.log" 2>&1 &
+          server_pid=$!
+          node scripts/wait-for-server.cjs
+          node scripts/ci-passkeys.cjs
+          exit "$chat_status"
 
       - name: Upload production server log on failure
         if: failure()
