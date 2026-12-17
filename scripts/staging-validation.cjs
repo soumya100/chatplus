@@ -41,8 +41,8 @@ async function request(account, path, options = {}) {
   return response;
 }
 
-async function login(label, email, password) {
-  const account = { label, jar: new Map(), id: "" };
+async function login(account, email, password) {
+  const { label } = account;
   await assertCredentialsOrigin(baseUrl, await request(account, "/api/auth/providers"));
   const csrfResponse = await request(account, "/api/auth/csrf");
   assert.equal(csrfResponse.status, 200, `${label}: CSRF endpoint must respond`);
@@ -69,7 +69,6 @@ async function login(label, email, password) {
   assert.ok(session?.user?.id && !session.user.mfaPending, `${label}: credentials sign-in did not establish a session`);
   account.id = session.user.id;
   console.log(`Authenticated ${label} test account.`);
-  return account;
 }
 
 async function expectStatus(account, path, expected, options, label) {
@@ -79,14 +78,15 @@ async function expectStatus(account, path, expected, options, label) {
 }
 
 async function signOut(account) {
-  const csrfResponse = await request(account, "/api/auth/csrf");
+  const csrfResponse = await expectStatus(account, "/api/auth/csrf", 200, {}, account.label + " logout CSRF");
   const { csrfToken } = await csrfResponse.json();
+  assert.ok(csrfToken, account.label + " missing logout CSRF token");
   await expectStatus(account, "/api/auth/signout", 200, {
     method: "POST",
     headers: { "content-type": "application/x-www-form-urlencoded" },
-    body: new URLSearchParams({ csrfToken, callbackUrl: `${baseUrl}/login` }),
+    body: new URLSearchParams({ csrfToken, json: "true", callbackUrl: `${baseUrl}/login` }),
   }, `${account.label} sign-out`);
-  const sessionResponse = await request(account, "/api/auth/session");
+  const sessionResponse = await expectStatus(account, "/api/auth/session", 200, {}, account.label + " session after logout");
   const session = await sessionResponse.json();
   assert.ok(!session?.user?.id, `${account.label}: session remained active after sign-out`);
 }
@@ -143,13 +143,42 @@ async function main() {
   assert.ok(communityId, "Set CHATAPP_TEST_COMMUNITY_ID to a dedicated staging community.");
   assert.ok(!/^(main|production)$/i.test(process.env.GITHUB_REF_NAME || ""), "Do not run staging mutation tests from a production branch.");
 
-  const accounts = {
-    admin: await login("admin", required("CHATAPP_TEST_ADMIN_EMAIL"), required("CHATAPP_TEST_ADMIN_PASSWORD")),
-    member: await login("member", required("CHATAPP_TEST_MEMBER_EMAIL"), required("CHATAPP_TEST_MEMBER_PASSWORD")),
-    outsider: await login("outsider", required("CHATAPP_TEST_OUTSIDER_EMAIL"), required("CHATAPP_TEST_OUTSIDER_PASSWORD")),
-    superadmin: await login("superadmin", required("CHATAPP_TEST_SUPERADMIN_EMAIL"), required("CHATAPP_TEST_SUPERADMIN_PASSWORD")),
-  };
+  const roles = ["admin", "member", "outsider", "superadmin"];
+  const credentials = roles.map(label => ({
+    label,
+    email: required("CHATAPP_TEST_" + label.toUpperCase() + "_EMAIL"),
+    password: required("CHATAPP_TEST_" + label.toUpperCase() + "_PASSWORD"),
+  }));
+  assert.equal(new Set(credentials.map(c => c.email.trim().toLowerCase())).size, roles.length,
+    "Each staging role needs a different account.");
+  const accounts = {};
+  const started = [];
+  let validated = false;
+  try {
+    for (const { label, email, password } of credentials) {
+      const account = { label, jar: new Map(), id: "" };
+      // Keep the cookie jar even if the session check fails after sign-in.
+      started.push(account);
+      await login(account, email, password);
+      accounts[label] = account;
+    }
+    assert.equal(new Set(started.map(account => account.id)).size, roles.length,
+      "Staging roles must resolve to four distinct users.");
+    await validateAccounts(accounts);
+    validated = true;
+  } finally {
+    const results = await Promise.allSettled(started.filter(account => account.jar.size).map(signOut));
+    const failures = results.filter(result => result.status === "rejected");
+    if (failures.length) {
+      const message = "Unable to verify logout for " + failures.length + " staging session(s).";
+      if (validated) throw new Error(message);
+      console.warn(message);
+    }
+  }
+  console.log("Authenticated staging checks passed and all four sessions signed out.");
+}
 
+async function validateAccounts(accounts) {
   const groupPath = `/api/group/${encodeURIComponent(groupId)}`;
   const adminMembers = await expectStatus(accounts.admin, `${groupPath}/members`, 200, {}, "admin group membership");
   const memberMembers = await expectStatus(accounts.member, `${groupPath}/members`, 200, {}, "member group membership");
@@ -168,6 +197,11 @@ async function main() {
   await expectStatus(accounts.superadmin, "/api/community", 200, {}, "SuperAdmin platform-wide community inventory");
   await expectStatus(accounts.superadmin, `/api/community/${encodeURIComponent(communityId)}/announcements`, 200, {}, "SuperAdmin community announcement moderation access");
 
+  const expectedIds = [accounts.admin.id, accounts.member.id].sort();
+  for (const directory of [adminDirectory, memberDirectory]) {
+    assert.ok(directory.members?.length === 2 && directory.members.map(m => m.id).sort().every((id, i) => id === expectedIds[i]),
+      "Refusing to send a test message outside the dedicated two-person group.");
+  }
   const chatId = `group--${groupId}`;
   const requestId = `staging-validation-${Date.now()}-member`;
   const payload = { chatId, text: "Staging reliability validation message", requestId };
@@ -194,12 +228,10 @@ async function main() {
   }
 
   await runSoak(accounts, chatId);
-  await signOut(accounts.member);
-  await signOut(accounts.superadmin);
-  console.log("Authenticated staging authorization, SuperAdmin privilege boundaries, session logout, message persistence/idempotency, cross-account isolation, and controlled soak checks passed.");
 }
 
-main().catch(error => {
+module.exports = { main };
+if (require.main === module) main().catch(error => {
   console.error("Staging validation failed:", error.message);
   process.exitCode = 1;
 });
