@@ -238,6 +238,7 @@ jobs:
           CHATAPP_SMOKE_URL: http://127.0.0.1:3101
           UPSTASH_REDIS_REST_URL: http://127.0.0.1:8079
           REDIS_KEY_PREFIX: "ci-smoke:"
+          SUPERADMIN_EMAILS: "ci-moderator@example.invalid"
         run: |
           set -euo pipefail
           cleanup() {

@@ -28,18 +28,24 @@ async function main() {
   }
   async function login(role) {
     const id = randomUUID();
-    const email = id + "@example.invalid";
+    const moderator = role === "moderator";
+    const email = moderator ? "ci-moderator@example.invalid" : id + "@example.invalid";
     const password = randomBytes(24).toString("hex");
     await db.set(prefix + "user:" + id, { id, email, name: role, password: await bcrypt.hash(password, 12) });
     await db.set(prefix + "user:email:" + email, id);
-    const client = await request.newContext({ baseURL: origin, maxRedirects: 0 });
-    contexts.push(client);
-    await check(client.post("/api/auth/callback/credentials", {
-      form: { csrfToken: await csrf(client), callbackUrl: origin + "/dashboard", json: "true", email, password },
-    }), 200, role + " credentials");
-    const session = await (await check(client.get("/api/auth/session"), 200, role + " session")).json();
-    assert.ok(session.user?.id === id && !session.user.mfaPending && !session.user.isSuperAdmin, role + " session identity");
-    return { id, client };
+    await db.sadd(prefix + "users", id);
+    return authenticate();
+
+    async function authenticate() {
+      const client = await request.newContext({ baseURL: origin, maxRedirects: 0 });
+      contexts.push(client);
+      await check(client.post("/api/auth/callback/credentials", {
+        form: { csrfToken: await csrf(client), callbackUrl: origin + "/dashboard", json: "true", email, password },
+      }), 200, role + " credentials");
+      const session = await (await check(client.get("/api/auth/session"), 200, role + " session")).json();
+      assert.ok(session.user?.id === id && !session.user.mfaPending && session.user.isSuperAdmin === moderator, role + " session identity");
+      return { id, client, authenticate };
+    }
   }
 
   try {
@@ -48,6 +54,7 @@ async function main() {
     const outsider = await login("outsider");
     const gid = randomUUID();
     const owner = await login("owner");
+    const moderator = await login("moderator");
     const creator = owner.id;
     const group = { id: gid, name: "CI group", creatorId: creator, adminIds: [creator], memberIds: [creator, member.id] };
     await db.sadd(prefix + "user:" + creator + ":groups", gid);
@@ -76,6 +83,23 @@ async function main() {
     const { community } = await post(owner, "/api/community", create, 201);
     assert.deepEqual((await get(member, "/api/community")).communities.map(c => c.id), [community.id]);
     assert.deepEqual((await get(outsider, "/api/community")).communities, []);
+
+    const overview = "/api/superadmin/overview";
+    const moderate = (actor, action, userId, status) => check(
+      actor.client.patch(overview, { data: { action, userId } }), status, actor.id + " moderation " + action
+    );
+    for (const actor of [owner, member, outsider]) {
+      await check(actor.client.get(overview), 404, "private moderation dashboard");
+      await moderate(actor, "suspend", outsider.id, 404);
+    }
+    const dashboard = await get(moderator, overview);
+    assert.deepEqual(dashboard.users.filter(u => u.isSuperAdmin).map(u => u.id), [moderator.id]);
+    assert.ok(dashboard.users.every(u => !("password" in u) && !("auth" in u)));
+    assert.ok(dashboard.groups.some(g => g.id === gid));
+    assert.ok(dashboard.communities.some(c => c.id === community.id));
+    await moderate(moderator, "suspend", moderator.id, 400);
+    assert.equal((await get(moderator, roster)).members.length, 2);
+    assert.equal((await get(moderator, history)).messages[0].id, message.id);
 
     const feed = "/api/community/" + community.id + "/announcements";
     const inbox = "/api/community/notifications";
@@ -211,6 +235,17 @@ async function main() {
     await check(member.client.get(history), 401, "history after logout");
     await check(member.client.get(inbox), 401, "notifications after logout");
     assert.ok((await get(outsider, "/api/auth/session")).user?.id === outsider.id);
+    // Leave one cookie jar untouched until after restoration.
+    const second = await outsider.authenticate();
+    await moderate(moderator, "suspend", outsider.id, 200);
+    await check(second.client.get("/api/group/list"), 401, "suspended session");
+    await moderate(moderator, "restore", outsider.id, 200);
+    await check(outsider.client.get("/api/group/list"), 401, "old session after restoration");
+    const restored = await outsider.authenticate();
+    assert.deepEqual(await get(restored, "/api/group/list"), []);
+    await moderate(moderator, "restore", outsider.id, 200);
+    assert.deepEqual(await get(restored, "/api/group/list"), []);
+    console.log("Moderation smoke passed: four roles, suspension, session revocation and fresh login.");
     console.log("Authenticated smoke passed: separate sessions, group roster, message history, outsider denial and logout.");
   } finally {
     await Promise.all(contexts.map(client => client.dispose()));
