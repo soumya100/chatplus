@@ -1,3 +1,4 @@
+const { runSoak } = require("./chat-soak.cjs");
 const assert = require("node:assert/strict");
 
 const { validateStagingOrigin, protectionHeaders, assertCredentialsOrigin } = require("./staging-target.cjs");
@@ -89,48 +90,6 @@ async function signOut(account) {
   const sessionResponse = await expectStatus(account, "/api/auth/session", 200, {}, account.label + " session after logout");
   const session = await sessionResponse.json();
   assert.ok(!session?.user?.id, `${account.label}: session remained active after sign-out`);
-}
-
-async function runSoak(accounts, chatId) {
-  const started = Date.now();
-  const deadline = started + soakSeconds * 1000;
-  const samples = [];
-  let requests = 0;
-
-  async function worker(account, isMember) {
-    while (Date.now() < deadline) {
-      const iterationStart = Date.now();
-      const routes = isMember
-        ? [`/api/group/${encodeURIComponent(groupId)}/features`, `/api/message/history?chatId=${encodeURIComponent(chatId)}&limit=10`]
-        : [`/api/group/${encodeURIComponent(groupId)}/members`];
-      for (const route of routes) {
-        const response = await request(account, route);
-        const expected = isMember ? 200 : 403;
-        assert.equal(response.status, expected, `${account.label} soak request ${route}: HTTP ${response.status}`);
-        assert.ok(response.status < 500, `${account.label}: server error during soak`);
-        requests += 1;
-      }
-      samples.push(Date.now() - iterationStart);
-      const remaining = deadline - Date.now();
-      if (remaining > 0) await new Promise(resolve => setTimeout(resolve, Math.min(3000, remaining)));
-    }
-  }
-
-  await Promise.all([
-    worker(accounts.admin, true),
-    worker(accounts.member, true),
-    worker(accounts.outsider, false),
-  ]);
-
-  samples.sort((a, b) => a - b);
-  const percentile = p => samples[Math.min(samples.length - 1, Math.floor(samples.length * p))] || 0;
-  console.log(JSON.stringify({
-    soakSeconds,
-    concurrentAccounts: 3,
-    requestBatches: samples.length,
-    httpRequests: requests,
-    batchLatencyMs: { p50: percentile(0.50), p95: percentile(0.95), max: samples.at(-1) || 0 },
-  }, null, 2));
 }
 
 async function main() {
@@ -227,7 +186,11 @@ async function validateAccounts(accounts) {
     assert.ok(history.messages?.some(message => message.id === firstMessage.id), `${account.label} must be able to read the persisted test message`);
   }
 
-  await runSoak(accounts, chatId);
+  await runSoak(accounts, groupId, soakSeconds, async (account, route) => {
+    const response = await request(account, route, { signal: AbortSignal.timeout(15000) });
+    await response.arrayBuffer();
+    return response.status;
+  });
 }
 
 module.exports = { main };

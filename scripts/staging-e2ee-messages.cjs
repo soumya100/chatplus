@@ -267,7 +267,6 @@ async function auditStorage(redis,prefix,base,alice,bob,send,sentinel){
   return record.sequence;
 }
 async function main(){
-  const { chromium } = require("playwright");
   const { Redis } = require("@upstash/redis");
   const base=validateStagingOrigin();
   assert.equal(process.env.GITHUB_REF_NAME,"staging","E2EE authenticated validation is staging-branch only");
@@ -277,13 +276,18 @@ async function main(){
   const redisUrl=new URL(required("CHATAPP_E2EE_REDIS_REST_URL"));
   assert.ok(redisUrl.protocol==="https:"&&redisUrl.hostname.endsWith(".upstash.io")&&!redisUrl.username&&!redisUrl.password&&!redisUrl.search&&!redisUrl.hash&&redisUrl.pathname==="/","Expected dedicated Upstash HTTPS REST origin");
   const redis=new Redis({url:redisUrl.origin,token:required("CHATAPP_E2EE_REDIS_READONLY_TOKEN")});
+  return runJourney(base,redis,prefix,login);
+}
+
+async function runJourney(base,redis,prefix,authenticate){
+  const { chromium } = require("playwright");
   const browser=await chromium.launch({headless:true});
   let alice,bob,outsider;
   const run="QA E2EE "+randomUUID();
   try{
-    alice=await login(browser,base,"ALICE");
-    bob=await login(browser,base,"BOB");
-    outsider=await login(browser,base,"OUTSIDER");
+    alice=await authenticate(browser,base,"ALICE");
+    bob=await authenticate(browser,base,"BOB");
+    outsider=await authenticate(browser,base,"OUTSIDER");
     assert.equal(new Set([alice.id,bob.id,outsider.id]).size,3,"Fixture accounts must be distinct");
     await ensureFixture(alice,bob,base);
     await ensureFixture(bob,alice,base);
@@ -397,7 +401,15 @@ async function main(){
 }
 // Never print Playwright call logs or response bodies, which may contain
 // credentials or fixture data. Assertions intentionally use static labels.
-module.exports = { auditStorage };
+// CI can only call the journey against an isolated loopback service. The
+// staging CLI above still requires the dedicated origin and read-only Redis.
+async function runLocalJourney(redis,authenticate){
+  assert.equal(process.env.GITHUB_ACTIONS,"true");
+  assert.equal(process.env.NEXTAUTH_URL,"http://localhost:3102");
+  assert.equal(process.env.REDIS_KEY_PREFIX,"ci-passkeys:");
+  return runJourney("http://localhost:3102",redis,"ci-passkeys:",authenticate);
+}
+module.exports = { auditStorage, runLocalJourney };
 if (require.main === module) main().catch(error=>{
   console.error("Authenticated E2EE staging validation failed ("+error.name+"). Inspect the failing step without exposing credentials; revoke uniquely named QA devices if cleanup failed.");
   process.exitCode=1;

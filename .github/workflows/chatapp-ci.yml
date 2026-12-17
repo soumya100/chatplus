@@ -274,6 +274,9 @@ jobs:
           export NEXTAUTH_URL=http://localhost:3102
           export CHATAPP_SMOKE_URL="$NEXTAUTH_URL" PASSKEY_ORIGIN="$NEXTAUTH_URL"
           export PASSKEYS_ENABLED=true REDIS_KEY_PREFIX=ci-passkeys:
+          export E2EE_DEVICE_REGISTRY_ENABLED=true E2EE_KEY_DISTRIBUTION_ENABLED=true
+          export E2EE_DEVICE_EVENTS_ENABLED=true E2EE_EXPERIMENTAL_MESSAGES_ENABLED=true
+          export E2EE_SAS_ENABLED=true CHATAPP_E2EE_VALIDATE_SAS=true
           export NODE_OPTIONS="--dns-result-order=ipv4first"
           CHATPLUS_TOTP_ENCRYPTION_KEY="$(openssl rand -hex 32)"
           echo "::add-mask::$CHATPLUS_TOTP_ENCRYPTION_KEY"
@@ -281,7 +284,10 @@ jobs:
           node node_modules/next/dist/bin/next start --hostname 127.0.0.1 --port 3102 > "$RUNNER_TEMP/passkeys.log" 2>&1 &
           server_pid=$!
           node scripts/wait-for-server.cjs
-          node scripts/ci-passkeys.cjs
+          passkey_status=0
+          node scripts/ci-passkeys.cjs || passkey_status=$?
+          node scripts/ci-encrypted-chat.cjs
+          test "$passkey_status" -eq 0
           exit "$chat_status"
 
       - name: Upload production server log on failure

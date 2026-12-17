@@ -1,3 +1,4 @@
+const { runSoak } = require("./chat-soak.cjs");
 const { verifyCommunityJourney } = require("./community-journey.cjs");
 const { verifyAttachmentDownload } = require("./verify-attachment-download.cjs");
 const assert = require("node:assert/strict");
@@ -99,7 +100,7 @@ async function main() {
       }), 200, role + " credentials");
       const session = await (await check(client.get("/api/auth/session"), 200, role + " session")).json();
       assert.ok(session.user?.id === id && !session.user.mfaPending && session.user.isSuperAdmin === moderator, role + " session identity");
-      return { id, client, authenticate };
+      return { id, client, authenticate, label: role };
     }
   }
 
@@ -222,6 +223,12 @@ async function main() {
     const linkedChat = "group--" + linked.id;
 
     await runCommunityJourney(owner, member, outsider, community, [gid, linked.id]);
+    await runSoak({ admin: owner, member, outsider }, gid, 30, async (actor, route) => {
+      const response = await actor.client.get(route, { timeout: 15000 });
+      const status = response.status();
+      await response.dispose();
+      return status;
+    });
 
     // Route the real Blob SDK's PUT to a loopback-only receiver. The existing
     // download fixture serves the exact bytes captured here.
