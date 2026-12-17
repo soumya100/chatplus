@@ -54,6 +54,8 @@ async function enroll(account,base,name){
   account.deviceId=own[0].deviceId;
   await click(page,"Publish initial keys");
   await waitText(page,"Initial public keys published. Message encryption remains inactive.");
+  const identity = page.locator("details").filter({ has: page.getByLabel("Public identity code", { exact: true }) });
+  if (!await identity.evaluate(panel => panel.open)) await identity.locator("summary").click();
   await page.getByLabel("Public identity code",{exact:true}).waitFor({state:"visible",timeout});
   account.publicCode=await page.getByLabel("Public identity code",{exact:true}).inputValue();
   assert.equal(JSON.parse(account.publicCode)[2],account.deviceId);
@@ -279,7 +281,7 @@ async function main(){
   return runJourney(base,redis,prefix,login);
 }
 
-async function runJourney(base,redis,prefix,authenticate){
+async function runJourney(base,redis,prefix,authenticate,scenario="staging"){
   const { chromium } = require("playwright");
   const browser=await chromium.launch({headless:true});
   let alice,bob,outsider;
@@ -295,7 +297,10 @@ async function runJourney(base,redis,prefix,authenticate){
     assert.ok(Array.isArray(outsiderFriends)&&outsiderFriends.every(f=>f.id!==alice.id&&f.id!==bob.id),"Outsider must not be connected to either fixture");
     await enroll(alice,base,run+" A");
     await enroll(bob,base,run+" B");
-    if(process.env.CHATAPP_E2EE_VALIDATE_SAS==="true")await verifySas(alice,bob,base);
+    if (scenario === "sas") return await verifySas(alice,bob,base);
+    if (scenario === "staging") {
+      if(process.env.CHATAPP_E2EE_VALIDATE_SAS==="true")await verifySas(alice,bob,base);
+    }
     await compare(alice,bob);
     await compare(bob,alice);
     await prepare(alice);
@@ -403,11 +408,13 @@ async function runJourney(base,redis,prefix,authenticate){
 // credentials or fixture data. Assertions intentionally use static labels.
 // CI can only call the journey against an isolated loopback service. The
 // staging CLI above still requires the dedicated origin and read-only Redis.
-async function runLocalJourney(redis,authenticate){
+async function runLocalJourney(redis,authenticate,scenario){
+  assert.ok(["messages","sas"].includes(scenario));
+  assert.equal(process.env.CHATAPP_E2EE_VALIDATE_SAS,"true");
   assert.equal(process.env.GITHUB_ACTIONS,"true");
   assert.equal(process.env.NEXTAUTH_URL,"http://localhost:3102");
   assert.equal(process.env.REDIS_KEY_PREFIX,"ci-passkeys:");
-  return runJourney("http://localhost:3102",redis,"ci-passkeys:",authenticate);
+  return runJourney("http://localhost:3102",redis,"ci-passkeys:",authenticate,scenario);
 }
 module.exports = { auditStorage, runLocalJourney };
 if (require.main === module) main().catch(error=>{

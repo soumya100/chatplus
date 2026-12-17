@@ -5,7 +5,7 @@ const { Redis } = require("@upstash/redis");
 const { runLocalJourney } = require("./staging-e2ee-messages.cjs");
 const { assertCredentialsOrigin } = require("./staging-target.cjs");
 
-async function main() {
+async function main(scenario) {
   const prefix = "ci-passkeys:";
   const url = "http://127.0.0.1:8079";
   assert.equal(process.env.GITHUB_ACTIONS, "true");
@@ -33,6 +33,13 @@ async function main() {
       ? route.continue() : route.abort());
     await context.routeWebSocket("**/*", socket => socket.close());
     const page = await context.newPage();
+    page.on("response", response => {
+      const path = new URL(response.url()).pathname;
+      if (path.startsWith("/api/e2ee/") && !response.ok()) {
+        console.log("Encryption API status", role, response.status());
+      }
+    });
+    page.on("pageerror", error => console.log("Encryption browser error", role, error.name));
     const providers = await context.request.get(base + "/api/auth/providers", { maxRedirects: 0 });
     await assertCredentialsOrigin(base, { status: providers.status(), json: () => providers.json() });
     const { csrfToken } = await (await context.request.get(base + "/api/auth/csrf")).json();
@@ -45,12 +52,23 @@ async function main() {
     assert.ok(session.user?.id === id && !session.user.mfaPending && !session.user.isSuperAdmin);
     return { context, page, id };
   }
-  await runLocalJourney({ hget: (key, field) => db.hget(key, field) }, authenticate);
+  await runLocalJourney({ hget: (key, field) => db.hget(key, field) }, authenticate, scenario);
 }
 
 // Use source locations only. Playwright logs can contain private test material.
-main().catch(error => {
-  console.error("Encrypted chat CI failed", error.name, error.stack?.split("\n").filter(line =>
+function report(scenario, error) {
+  console.error("Encrypted chat CI failed", scenario, error.name, error.stack?.split("\n").filter(line =>
     /^\s+at .*scripts\/(?:ci-encrypted-chat|staging-e2ee-messages)\.cjs:\d+/.test(line)).slice(0, 4));
   process.exitCode = 1;
-});
+}
+
+// Use fresh accounts for each scenario so a SAS failure cannot mask a message failure.
+(async () => {
+  for (const scenario of ["messages", "sas"]) {
+    try {
+      await main(scenario);
+    } catch (error) {
+      report(scenario, error);
+    }
+  }
+})();
