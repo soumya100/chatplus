@@ -1,3 +1,4 @@
+const { auditScreens } = require("./authenticated-accessibility.cjs");
 const { runSoak } = require("./chat-soak.cjs");
 const { verifyCommunityJourney } = require("./community-journey.cjs");
 const { verifyAttachmentDownload } = require("./verify-attachment-download.cjs");
@@ -23,6 +24,19 @@ async function openActorPage(browser, account) {
     await context.routeWebSocket("**/*", socket => socket.close());
     return context.newPage();
 
+}
+
+async function checkAccessibility(owner, moderator, communityId) {
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const pages = await Promise.all([owner, moderator].map(actor => openActorPage(browser, actor)));
+    const errors = [];
+    for (const page of pages) page.on("pageerror", error => errors.push(error.name));
+    await auditScreens(origin, communityId, ...pages);
+    assert.deepEqual(errors, [], "uncaught accessibility journey errors");
+  } finally {
+    await browser.close();
+  }
 }
 
 async function runCommunityJourney(owner, member, outsider, community, groupIds) {
@@ -229,6 +243,8 @@ async function main() {
       await response.dispose();
       return status;
     });
+
+    await checkAccessibility(owner, moderator, community.id);
 
     // Route the real Blob SDK's PUT to a loopback-only receiver. The existing
     // download fixture serves the exact bytes captured here.
