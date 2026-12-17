@@ -1,3 +1,4 @@
+const { verifyAttachmentDownload } = require("./verify-attachment-download.cjs");
 const assert = require("node:assert/strict");
 const { randomUUID, randomBytes, createDecipheriv, createHash } = require("node:crypto");
 const { request, chromium } = require("playwright");
@@ -8,7 +9,7 @@ const origin = "http://127.0.0.1:3101";
 const redisUrl = "http://127.0.0.1:8079";
 const prefix = "ci-smoke:";
 
-async function verifyChatDownload(account, chat, downloadPath, expectedBytes) {
+async function verifyChatDownload(account, chat, messageId, downloadPath, expectedBytes) {
   const browser = await chromium.launch({ headless: true });
   try {
     const context = await browser.newContext({
@@ -26,27 +27,7 @@ async function verifyChatDownload(account, chat, downloadPath, expectedBytes) {
     const response = await page.goto("/dashboard/chats/" + encodeURIComponent(chat), { waitUntil: "domcontentloaded" });
     assert.equal(response?.status(), 200, "authenticated chat navigation");
     assert.equal(page.url(), origin + "/dashboard/chats/" + encodeURIComponent(chat));
-    const link = page.getByRole("link", { name: "fixture.txt", exact: true });
-    try {
-      await link.waitFor({ state: "visible", timeout: 20000 });
-      assert.equal(await link.getAttribute("href"), downloadPath, "attachment destination");
-    } catch (error) {
-      console.error("Attachment locator state", {
-        matches: await link.count().catch(() => -1),
-        anchors: await page.locator("a[download]").count().catch(() => -1),
-        closed: page.isClosed(), errors, strict: error.message.includes("strict mode violation"),
-      });
-      throw error;
-    }
-    const [download] = await Promise.all([
-      page.waitForEvent("download", { timeout: 15000 }),
-      link.click({ timeout: 10000 }),
-    ]);
-    assert.equal(download.suggestedFilename(), "fixture.txt");
-    const stream = await download.createReadStream();
-    const chunks = [];
-    for await (const chunk of stream) chunks.push(chunk);
-    assert.deepEqual(Buffer.concat(chunks), expectedBytes);
+    await verifyAttachmentDownload(page, messageId, "fixture.txt", downloadPath, expectedBytes);
     assert.deepEqual(errors, [], "uncaught errors on the group chat page");
     console.log("Browser attachment passed: signed-in group chat, filename and exact downloaded bytes.");
   } finally {
@@ -179,6 +160,17 @@ async function main() {
     assert.deepEqual((await get(member, inbox)).notifications, []);
     console.log("Community smoke passed: broadcast retries, group history, durable notifications and scoped acknowledgement.");
 
+    // Missing Pusher credentials must not turn a committed creation into HTTP 500.
+    assert.ok(!process.env.PUSHER_APP_SECRET);
+    const groupsPath = "/api/community/" + community.id + "/groups";
+    const details = { name: "Second CI group", memberIds: [member.id] };
+    await post(member, groupsPath, details, 403);
+    const { group: linked } = await post(owner, groupsPath, details, 201);
+    assert.deepEqual((await get(member, "/api/group/list")).map(g => g.id).sort(), [gid, linked.id].sort());
+    assert.deepEqual((await get(owner, "/api/community")).communities[0].groupIds.sort(), [gid, linked.id].sort());
+    await check(outsider.client.get("/api/group/" + linked.id + "/members"), 403, "linked group isolation");
+    const linkedChat = "group--" + linked.id;
+
     // Route the real Blob SDK's PUT to a loopback-only receiver. The existing
     // download fixture serves the exact bytes captured here.
     assert.equal(process.env.VERCEL_BLOB_API_URL, "http://127.0.0.1:8089");
@@ -219,7 +211,8 @@ async function main() {
       await upload(member, 403);
       await upload(owner, 400, Buffer.from([0]));
       assert.equal(uploads.length, 0);
-      const { announcement } = await (await upload(owner, 201)).json();
+      const { announcement, deliveredGroups } = await (await upload(owner, 201)).json();
+      assert.equal(deliveredGroups, 2);
       const attachmentId = announcement.attachment.id;
       assert.ok(!("blobUrl" in announcement.attachment));
       assert.equal((await (await upload(owner, 200)).json()).announcement.id, announcement.id);
@@ -247,9 +240,14 @@ async function main() {
       assert.deepEqual(await response.body(), bytes);
       assert.match(response.headers()["cache-control"], /no-store/);
       assert.equal(response.headers()["x-content-type-options"], "nosniff");
-      // Use the owner so the member's pending notification remains unread
-      // for the policy transition check below.
-      await verifyChatDownload(owner, chat, download, bytes);
+      for (const [actor, target] of [[owner, chat], [member, linkedChat]]) {
+        const page = await get(actor, "/api/message/history?chatId=" + encodeURIComponent(target) + "&limit=10");
+        const copies = page.messages.filter(m => m.communityAnnouncementId === announcement.id);
+        assert.equal(copies.length, 1, "single attachment per group");
+        assert.equal(copies[0].mediaUrl, download);
+        await verifyChatDownload(actor, target, copies[0].id, download, bytes);
+      }
+      console.log("Linked groups passed: creation without Pusher and two authenticated browser downloads.");
       const damaged = Buffer.from(encrypted);
       damaged[12] ^= 1;
       await writeFile(file, damaged);
@@ -260,10 +258,16 @@ async function main() {
       await db.set(key, record);
       await check(member.client.get(download), 200, "restored attachment");
 
-      assert.equal((await get(member, inbox)).notifications.length, 1);
+      // The browser may have acknowledged the original notifications.
+      const remaining = (await get(member, inbox)).notifications;
+      if (remaining.length) await post(member, inbox, { receipts: remaining.map(n => n.receipt) }, 200);
+      await post(owner, feed, { text: "Queued before policy change" }, 201);
+      assert.equal((await get(member, inbox)).notifications.length, 2);
       // Seed the durable encryption requirement only in disposable Redis.
-      const scope = JSON.stringify(["unsupported", chat]);
-      await db.set(prefix + "e2ee:conversation-policy:" + createHash("sha256").update(scope).digest("hex"), "reserved");
+      for (const target of [chat, linkedChat]) {
+        const scope = JSON.stringify(["unsupported", target]);
+        await db.set(prefix + "e2ee:conversation-policy:" + createHash("sha256").update(scope).digest("hex"), "reserved");
+      }
       for (const path of [history, feed, download]) {
         await check(member.client.get(path), 409, "plaintext blocked " + path);
       }

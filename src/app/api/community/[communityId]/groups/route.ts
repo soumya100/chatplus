@@ -138,11 +138,16 @@ export async function POST(req: Request, { params }: { params: Promise<{ communi
     if (Number(committed) !== 1) return Response.json({ message: "The community changed while creating this group. Refresh and try again." }, { status: 409 })
 
     if((await Promise.all(policyKeys.map(key=>db.exists(key)))).some(Boolean))return Response.json({message:PLAINTEXT_POLICY_ERROR},{status:409})
-    await Promise.allSettled(memberIds.map(memberId => pusherServer.trigger(
+    // The group is already committed. Lazy Pusher setup can throw before
+    // trigger returns a promise, so isolate both setup and delivery failures.
+    const deliveries = await Promise.allSettled(memberIds.map(async memberId => pusherServer.trigger(
       toPusherKey(`private-user:${memberId}:groups`),
       "new_group",
       group,
     )))
+    if (deliveries.some(result => result.status === "rejected")) {
+      console.warn("[community-group] group saved but some realtime notifications failed")
+    }
     return Response.json({ success: true, group, community: nextCommunity }, { status: 201 })
   } catch (error) {
     console.error("[community-group] create failed", error)
