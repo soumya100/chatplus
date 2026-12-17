@@ -1,5 +1,5 @@
 const assert = require("node:assert/strict");
-const { randomUUID, randomBytes, createCipheriv, createHash } = require("node:crypto");
+const { randomUUID, randomBytes, createDecipheriv, createHash } = require("node:crypto");
 const { request } = require("playwright");
 const bcrypt = require("bcryptjs");
 const { Redis } = require("@upstash/redis");
@@ -109,26 +109,69 @@ async function main() {
     assert.deepEqual((await get(member, inbox)).notifications, []);
     console.log("Community smoke passed: broadcast retries, group history, durable notifications and scoped acknowledgement.");
 
-    // Build a synthetic encrypted object independently of the download handler.
-    const attachmentId = randomUUID();
-    const download = feed + "?attachment=" + attachmentId;
-    const key = prefix + "community:" + community.id + ":attachment:" + attachmentId;
+    // Route the real Blob SDK's PUT to a loopback-only receiver. The existing
+    // download fixture serves the exact bytes captured here.
+    assert.equal(process.env.VERCEL_BLOB_API_URL, "http://127.0.0.1:8089");
     const bytes = Buffer.from("Community smoke test");
-    const iv = randomBytes(12);
-    const cipher = createCipheriv("aes-256-gcm", Buffer.from(process.env.COMMUNITY_ATTACHMENT_ENCRYPTION_KEY, "hex"), iv);
-    cipher.setAAD(Buffer.from(JSON.stringify([community.id, attachmentId])));
-    const ciphertext = Buffer.concat([cipher.update(bytes), cipher.final()]);
-    const encrypted = Buffer.concat([iv, cipher.getAuthTag(), ciphertext]);
     const file = require("node:path").join(process.env.RUNNER_TEMP, "community-smoke.bin");
     const { writeFile, rm } = require("node:fs/promises");
-    const record = {
-      id: attachmentId, communityId: community.id, fileName: "fixture.txt", fileSize: bytes.length,
-      digest: createHash("sha256").update(bytes).digest("hex"), expiresAt: Date.now() + 600000,
-      blobUrl: "https://ci-smoke.public.blob.vercel-storage.com/community-encrypted/fixture.bin",
-    };
-    await writeFile(file, encrypted, { flag: "wx", mode: 0o600 });
+    const blobUrl = "https://ci-smoke.public.blob.vercel-storage.com/community-encrypted/fixture.bin";
+    const uploads = [];
+    let wroteFixture = false;
+    const server = require("node:http").createServer(async (req, res) => {
+      try {
+        const pathname = new URL(req.url, process.env.VERCEL_BLOB_API_URL).searchParams.get("pathname");
+        if (req.method !== "PUT" || !/^community-encrypted\/[\w-]{24}\.bin$/.test(pathname)) {
+          res.writeHead(400).end();
+          return;
+        }
+        const chunks = [];
+        let length = 0;
+        for await (const chunk of req) {
+          length += chunk.length;
+          if (length > bytes.length + 28) return res.writeHead(413).end();
+          chunks.push(chunk);
+        }
+        uploads.push({ pathname, body: Buffer.concat(chunks) });
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ url: blobUrl, downloadUrl: blobUrl, pathname, contentType: "application/octet-stream", contentDisposition: "attachment" }));
+      } catch {
+        res.destroy();
+      }
+    });
+    server.listen(8089, "127.0.0.1");
+    await require("node:events").once(server, "listening");
     try {
-      await db.set(key, record);
+      const requestId = "v1-" + Date.now() + "-" + randomUUID();
+      const upload = (account, status, buffer = bytes) => check(account.client.post(feed, {
+        multipart: { text: "File broadcast", requestId, file: { name: "fixture.txt", mimeType: "text/plain", buffer } },
+      }), status, "multipart upload expected " + status);
+      await upload(member, 403);
+      await upload(owner, 400, Buffer.from([0]));
+      assert.equal(uploads.length, 0);
+      const { announcement } = await (await upload(owner, 201)).json();
+      const attachmentId = announcement.attachment.id;
+      assert.ok(!("blobUrl" in announcement.attachment));
+      assert.equal((await (await upload(owner, 200)).json()).announcement.id, announcement.id);
+      await upload(owner, 409, Buffer.from("Changed"));
+      assert.equal(uploads.length, 1, "one storage write across retries");
+      assert.equal(uploads[0].pathname, "community-encrypted/" + attachmentId + ".bin");
+      const encrypted = uploads[0].body;
+      assert.equal(encrypted.length, bytes.length + 28);
+      const decipher = createDecipheriv("aes-256-gcm", Buffer.from(process.env.COMMUNITY_ATTACHMENT_ENCRYPTION_KEY, "hex"), encrypted.subarray(0, 12));
+      decipher.setAAD(Buffer.from(JSON.stringify([community.id, attachmentId])));
+      decipher.setAuthTag(encrypted.subarray(12, 28));
+      assert.deepEqual(Buffer.concat([decipher.update(encrypted.subarray(28)), decipher.final()]), bytes);
+      const download = feed + "?attachment=" + attachmentId;
+      const key = prefix + "community:" + community.id + ":attachment:" + attachmentId;
+      const record = await db.get(key);
+      assert.equal(record.blobUrl, blobUrl);
+      assert.equal(record.digest, createHash("sha256").update(bytes).digest("hex"));
+      assert.equal(await db.zscore(prefix + "media:orphans", blobUrl), null);
+      assert.equal(Number(await db.zscore(prefix + "community:attachment-expiry", blobUrl)), record.expiresAt);
+      await writeFile(file, encrypted, { flag: "wx", mode: 0o600 });
+      wroteFixture = true;
+      console.log("Upload smoke passed: multipart validation, retry deduplication, ciphertext and retention tracking.");
       await check(outsider.client.get(download), 403, "outsider attachment");
       const response = await check(member.client.get(download), 200, "member attachment");
       assert.deepEqual(await response.body(), bytes);
@@ -144,7 +187,6 @@ async function main() {
       await db.set(key, record);
       await check(member.client.get(download), 200, "restored attachment");
 
-      await post(owner, feed, { text: "Queued before policy change" }, 201);
       assert.equal((await get(member, inbox)).notifications.length, 1);
       // Seed the durable encryption requirement only in disposable Redis.
       const scope = JSON.stringify(["unsupported", chat]);
@@ -159,7 +201,8 @@ async function main() {
       assert.deepEqual(restricted.announcements, []);
       console.log("Attachment smoke passed: member download, outsider denial, tamper detection, expiry and plaintext restrictions.");
     } finally {
-      await rm(file, { force: true });
+      server.close();
+      if (wroteFixture) await rm(file, { force: true });
     }
 
     await check(member.client.post("/api/auth/signout", {
