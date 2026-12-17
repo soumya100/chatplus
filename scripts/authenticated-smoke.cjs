@@ -19,8 +19,7 @@ async function openActorPage(browser, account) {
       serviceWorkers: "block",
     });
     // Only the local Next.js server should receive browser traffic in CI.
-    await context.route("**/*", route => new URL(route.request().url()).origin === origin
-      ? route.continue() : route.abort());
+    await context.route(url => url.origin !== origin, route => route.abort());
     await context.routeWebSocket("**/*", socket => socket.close());
     return context.newPage();
 
@@ -35,6 +34,7 @@ async function checkAccessibility(owner, moderator, communityId) {
     await auditScreens(origin, communityId, ...pages);
     assert.deepEqual(errors, [], "uncaught accessibility journey errors");
   } finally {
+    await Promise.all(browser.contexts().map(context => context.close()));
     await browser.close();
   }
 }
@@ -57,6 +57,7 @@ async function runCommunityJourney(owner, member, outsider, community, groupIds)
       error.stack?.split("\n").find(line => line.includes("community-journey.cjs")));
     throw error;
   } finally {
+    await Promise.all(browser.contexts().map(context => context.close()));
     await browser.close();
   }
 }
@@ -74,6 +75,7 @@ async function verifyChatDownload(account, chat, messageId, downloadPath, expect
     assert.deepEqual(errors, [], "uncaught errors on the group chat page");
     console.log("Browser attachment passed: signed-in group chat, filename and exact downloaded bytes.");
   } finally {
+    await Promise.all(browser.contexts().map(context => context.close()));
     await browser.close();
   }
 }

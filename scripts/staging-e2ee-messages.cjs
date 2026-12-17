@@ -87,6 +87,12 @@ async function verifySas(alice,bob,base){
   }
   async function advance(page,name,next){
     await press(page,name);
+    const error = panel(page).getByRole("alert");
+    if (await error.isVisible()) {
+      const detail = await error.innerText();
+      const known = ["Native verification rejected the transaction.", "Verification transport rejected the request. Start a new session after expiry.", "Native verification did not establish local device trust.", "Invalid verification acknowledgement.", "Unexpected native verification flow.", "Verification transaction expired or invalidated.", "Unexpected verification receipt."];
+      console.error("Verification stopped during", name, known.includes(detail) ? detail : "unclassified verification error");
+    }
     await status(page,next);
   }
   async function openPair(){
@@ -226,7 +232,7 @@ async function verifySas(alice,bob,base){
 }
 async function prepare(account){
   await click(account.page,"Prepare peer sessions");
-  await waitText(account.page,/Peer session preparation completed|No missing peer sessions/);
+  await waitText(account.page,/Peer sessions prepared\.|No missing peer sessions\./);
 }
 async function rotate(account,peer){
   await click(account.page,"Rotate and exchange test room key");

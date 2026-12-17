@@ -1542,6 +1542,7 @@ export function openExperimentalSas(accountId:string,target:string,targetId:stri
       const peer=initial.devices.find(d=>d.deviceId===targetId)
       if(!peer||peer.comparison==="changed"||peer.comparison==="revoked")throw Error("Peer identity unavailable or changed.")
       const generation=initial.context.generation
+      let peerCancelled=false
       let flowId="",expiresAt=0,closed=false,running=false,finishRequested=false
       let release!:()=>void
       const lifetime=new Promise<void>(done=>{release=done})
@@ -1639,6 +1640,7 @@ export function openExperimentalSas(accountId:string,target:string,targetId:stri
             updateExpiry(page.expiresAt)
             const receipt=sasQueueReceipt.parse(await transport("ack",{flowId,eventId:item.eventId}))
             if(receipt.state!=="acknowledged"||receipt.flowId!==flowId||receipt.eventId!==item.eventId)throw Error("Invalid cancellation acknowledgement.")
+            peerCancelled=true
             return
           }
           if(page.events[0]?.event.type!=="m.key.verification.request")throw Error("Previous verification cannot be resumed. Wait for expiry.")
@@ -1651,9 +1653,13 @@ export function openExperimentalSas(accountId:string,target:string,targetId:stri
           ensureLive()
           await machine.receiveSyncChanges(JSON.stringify([{sender:initial.user,type:item.event.type,content:item.event.content}]),new sdk.DeviceLists(),new Map())
           const request=req()
-          if(!request||request.otherUserId.toString()!==initial.user||request.otherDeviceId?.toString()!==targetId||request.flowId!==flowId)throw Error("Native verification rejected the transaction.")
+          // The SDK can drop the request when importing a cancellation. Only a
+          // verified terminal event for this pair may finish without a live request.
+          const cancellation=item.event.type==="m.key.verification.cancel"&&page.events.length===1
+          if(request?(request.otherUserId.toString()!==initial.user||request.flowId!==flowId||((!cancellation||request.otherDeviceId)&&request.otherDeviceId?.toString()!==targetId)):!cancellation)throw Error("Native verification rejected the transaction.")
           const receipt=sasQueueReceipt.parse(await transport("ack",{flowId,eventId:item.eventId}))
           if(receipt.state!=="acknowledged"||receipt.flowId!==flowId||receipt.eventId!==item.eventId)throw Error("Invalid verification acknowledgement.")
+          if(cancellation){peerCancelled=true;return}
         }
         await flush()
       }
@@ -1683,6 +1689,10 @@ export function openExperimentalSas(accountId:string,target:string,targetId:stri
           const device=await currentDevice()
           await pull()
           ensureLive()
+          if(peerCancelled){
+            close()
+            return {phase:"cancelled",flowId,expiresAt,emoji:[],decimals:[]} as SasView
+          }
           const state=view()
           const request=req(),session=sas()
           if(action==="request"){
