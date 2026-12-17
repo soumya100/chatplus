@@ -3,7 +3,7 @@ const axe = require("axe-core");
 const tags = ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa", "best-practice"];
 
 async function scan(page, label) {
-  await page.addScriptTag({ content: axe.source });
+  if (!await page.evaluate(() => Boolean(window.axe?.run))) await page.addScriptTag({ content: axe.source });
   const result = await page.evaluate(async runTags => window.axe.run(document, {
     runOnly: { type: "tag", values: runTags },
   }), tags);
@@ -27,7 +27,7 @@ async function auditScreens(baseUrl, communityId, ownerPage, moderatorPage) {
     const page = ownerPage;
     await page.setViewportSize({ width: 390, height: 844 });
     await page.goto(baseUrl + "/dashboard/communities", { waitUntil: "networkidle" });
-    await page.getByRole("heading", { name: "Communities" }).waitFor();
+    await page.getByRole("heading", { name: "Communities", exact: true, level: 1 }).waitFor();
     await audit(page, "Communities list view (mobile)");
     const communityResponse = await page.evaluate(async () => {
       const response = await fetch("/api/community");

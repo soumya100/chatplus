@@ -381,6 +381,6 @@ async function main() {
 }
 
 main().catch(error => {
-  console.error("Authenticated smoke failed:", error.name, error.code === "ERR_ASSERTION" ? error.message.split("\n")[0] : error.stack?.split("\n").find(line => line.includes("authenticated-smoke.cjs")));
+  console.error("Authenticated smoke failed:", error.name, error.code === "ERR_ASSERTION" ? error.message.split("\n")[0] : error.stack?.split("\n").find(line => /scripts\/(?:authenticated-smoke|authenticated-accessibility)\.cjs:\d+/.test(line)));
   process.exitCode = 1;
 });
