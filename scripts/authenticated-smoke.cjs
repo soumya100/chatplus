@@ -79,18 +79,33 @@ async function main() {
     assert.equal(await db.ping(), "PONG");
     const member = await login("member");
     const outsider = await login("outsider");
-    const gid = randomUUID();
     const owner = await login("owner");
     const moderator = await login("moderator");
-    const creator = owner.id;
-    const group = { id: gid, name: "CI group", creatorId: creator, adminIds: [creator], memberIds: [creator, member.id] };
-    await db.sadd(prefix + "user:" + creator + ":groups", gid);
-    await db.set(prefix + "group:" + gid, group);
-    await db.sadd(prefix + "group:" + gid + ":members", ...group.memberIds);
-    await db.sadd(prefix + "user:" + member.id + ":groups", gid);
+    const post = async (account, path, data, status) =>
+      (await check(account.client.post(path, { data }), status, "POST " + path)).json();
+    assert.ok(!process.env.PUSHER_APP_SECRET, "realtime delivery must be disabled in this smoke server");
+    const { group } = await post(owner, "/api/group/create", {
+      name: "CI group", memberIds: [member.id],
+    }, 201);
+    const gid = group.id;
+    assert.deepEqual([...group.memberIds].sort(), [owner.id, member.id].sort());
     const chat = "group--" + gid;
-    const message = { id: randomUUID(), senderId: creator, receiverId: chat, text: "CI history fixture", timestamp: Date.now() };
-    await db.zadd(prefix + "chat:" + chat + ":messages", { score: message.timestamp, member: message });
+
+    // Send through the real route, including an identical retry and a conflicting retry.
+    async function sendWithRetry(chatId) {
+      const path = "/api/message/send";
+      const data = { chatId, text: "CI history fixture", requestId: randomUUID() };
+      const saved = await post(member, path, data, 200);
+      assert.ok(saved.id);
+      assert.equal((await post(member, path, data, 200)).id, saved.id);
+      await check(member.client.post(path, { data: { ...data, text: "Changed" } }), 409, "conflicting send retry");
+      const key = prefix + "chat:" + chatId;
+      assert.equal(await db.zcard(key + ":messages"), 1, "single persisted message");
+      assert.equal(await db.zcard(key + ":delivery:outbox"), 1, "single delivery awaiting retry");
+      assert.equal(Number(await db.hget(prefix + "user:" + owner.id + ":unread", chatId)), 1);
+      return saved;
+    }
+    const message = await sendWithRetry(chat);
     const roster = "/api/group/" + gid + "/members";
     const history = "/api/message/history?chatId=" + chat + "&limit=10";
     const get = async (account, path) => (await check(account.client.get(path), 200, path)).json();
@@ -103,8 +118,16 @@ async function main() {
     assert.equal(messages.length, 1);
     assert.equal(messages[0].id, message.id);
     for (const path of [roster, history]) await check(outsider.client.get(path), 403, "outsider " + path);
-    const post = async (account, path, data, status) =>
-      (await check(account.client.post(path, { data }), status, "POST " + path)).json();
+    await db.sadd(prefix + "user:" + owner.id + ":friends", member.id);
+    await db.sadd(prefix + "user:" + member.id + ":friends", owner.id);
+    const direct = [owner.id, member.id].sort().join("--");
+    const directMessage = await sendWithRetry(direct);
+    const directHistory = "/api/message/history?chatId=" + direct + "&limit=10";
+    assert.equal((await get(owner, directHistory)).messages[0].id, directMessage.id);
+    for (const account of [outsider, moderator]) {
+      await check(account.client.get(directHistory), 403, "private direct history");
+    }
+    console.log("Delivery fallback passed: group creation, group and direct sends, retries, unread counts and outboxes.");
     const create = { name: "CI community", groupIds: [gid] };
     await post(member, "/api/community", create, 403);
     const { community } = await post(owner, "/api/community", create, 201);
@@ -161,7 +184,6 @@ async function main() {
     console.log("Community smoke passed: broadcast retries, group history, durable notifications and scoped acknowledgement.");
 
     // Missing Pusher credentials must not turn a committed creation into HTTP 500.
-    assert.ok(!process.env.PUSHER_APP_SECRET);
     const groupsPath = "/api/community/" + community.id + "/groups";
     const details = { name: "Second CI group", memberIds: [member.id] };
     await post(member, groupsPath, details, 403);
