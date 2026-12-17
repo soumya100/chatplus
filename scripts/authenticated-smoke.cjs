@@ -1,5 +1,5 @@
 const assert = require("node:assert/strict");
-const { randomUUID, randomBytes } = require("node:crypto");
+const { randomUUID, randomBytes, createCipheriv, createHash } = require("node:crypto");
 const { request } = require("playwright");
 const bcrypt = require("bcryptjs");
 const { Redis } = require("@upstash/redis");
@@ -108,6 +108,59 @@ async function main() {
     await post(member, inbox, ack, 200);
     assert.deepEqual((await get(member, inbox)).notifications, []);
     console.log("Community smoke passed: broadcast retries, group history, durable notifications and scoped acknowledgement.");
+
+    // Build a synthetic encrypted object independently of the download handler.
+    const attachmentId = randomUUID();
+    const download = feed + "?attachment=" + attachmentId;
+    const key = prefix + "community:" + community.id + ":attachment:" + attachmentId;
+    const bytes = Buffer.from("Community smoke test");
+    const iv = randomBytes(12);
+    const cipher = createCipheriv("aes-256-gcm", Buffer.from(process.env.COMMUNITY_ATTACHMENT_ENCRYPTION_KEY, "hex"), iv);
+    cipher.setAAD(Buffer.from(JSON.stringify([community.id, attachmentId])));
+    const ciphertext = Buffer.concat([cipher.update(bytes), cipher.final()]);
+    const encrypted = Buffer.concat([iv, cipher.getAuthTag(), ciphertext]);
+    const file = require("node:path").join(process.env.RUNNER_TEMP, "community-smoke.bin");
+    const { writeFile, rm } = require("node:fs/promises");
+    const record = {
+      id: attachmentId, communityId: community.id, fileName: "fixture.txt", fileSize: bytes.length,
+      digest: createHash("sha256").update(bytes).digest("hex"), expiresAt: Date.now() + 600000,
+      blobUrl: "https://ci-smoke.public.blob.vercel-storage.com/community-encrypted/fixture.bin",
+    };
+    await writeFile(file, encrypted, { flag: "wx", mode: 0o600 });
+    try {
+      await db.set(key, record);
+      await check(outsider.client.get(download), 403, "outsider attachment");
+      const response = await check(member.client.get(download), 200, "member attachment");
+      assert.deepEqual(await response.body(), bytes);
+      assert.match(response.headers()["cache-control"], /no-store/);
+      assert.equal(response.headers()["x-content-type-options"], "nosniff");
+      const damaged = Buffer.from(encrypted);
+      damaged[12] ^= 1;
+      await writeFile(file, damaged);
+      await check(member.client.get(download), 503, "damaged authentication tag");
+      await writeFile(file, encrypted);
+      await db.set(key, { ...record, expiresAt: Date.now() - 1000 });
+      await check(member.client.get(download), 404, "expired attachment");
+      await db.set(key, record);
+      await check(member.client.get(download), 200, "restored attachment");
+
+      await post(owner, feed, { text: "Queued before policy change" }, 201);
+      assert.equal((await get(member, inbox)).notifications.length, 1);
+      // Seed the durable encryption requirement only in disposable Redis.
+      const scope = JSON.stringify(["unsupported", chat]);
+      await db.set(prefix + "e2ee:conversation-policy:" + createHash("sha256").update(scope).digest("hex"), "reserved");
+      for (const path of [history, feed, download]) {
+        await check(member.client.get(path), 409, "plaintext blocked " + path);
+      }
+      assert.deepEqual((await get(member, inbox)).notifications, []);
+      await post(owner, feed, { text: "Blocked broadcast" }, 409);
+      const [restricted] = (await get(member, "/api/community")).communities;
+      assert.equal(restricted.legacyBlocked, true);
+      assert.deepEqual(restricted.announcements, []);
+      console.log("Attachment smoke passed: member download, outsider denial, tamper detection, expiry and plaintext restrictions.");
+    } finally {
+      await rm(file, { force: true });
+    }
 
     await check(member.client.post("/api/auth/signout", {
       form: { csrfToken: await csrf(member.client), json: "true", callbackUrl: origin + "/login" },
