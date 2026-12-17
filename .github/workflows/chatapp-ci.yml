@@ -254,6 +254,8 @@ jobs:
             hiett/serverless-redis-http:0.0.10
           # Exercise durable notification delivery without contacting Pusher.
           unset PUSHER_APP_SECRET
+          export VERCEL_BLOB_API_URL=http://127.0.0.1:8089
+          export VERCEL_BLOB_RETRIES=0
           COMMUNITY_ATTACHMENT_ENCRYPTION_KEY="$(openssl rand -hex 32)"
           echo "::add-mask::$COMMUNITY_ATTACHMENT_ENCRYPTION_KEY"
           export COMMUNITY_ATTACHMENT_ENCRYPTION_KEY
