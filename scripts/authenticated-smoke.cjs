@@ -1,12 +1,48 @@
 const assert = require("node:assert/strict");
 const { randomUUID, randomBytes, createDecipheriv, createHash } = require("node:crypto");
-const { request } = require("playwright");
+const { request, chromium } = require("playwright");
 const bcrypt = require("bcryptjs");
 const { Redis } = require("@upstash/redis");
 
 const origin = "http://127.0.0.1:3101";
 const redisUrl = "http://127.0.0.1:8079";
 const prefix = "ci-smoke:";
+
+async function verifyChatDownload(account, chat, downloadPath, expectedBytes) {
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const context = await browser.newContext({
+      baseURL: origin,
+      storageState: await account.client.storageState(),
+      serviceWorkers: "block",
+    });
+    // Only the local Next.js server should receive browser traffic in CI.
+    await context.route("**/*", route => new URL(route.request().url()).origin === origin
+      ? route.continue() : route.abort());
+    await context.routeWebSocket("**/*", socket => socket.close());
+    const page = await context.newPage();
+    const errors = [];
+    page.on("pageerror", error => errors.push(error.name));
+    const response = await page.goto("/dashboard/chats/" + encodeURIComponent(chat), { waitUntil: "domcontentloaded" });
+    assert.equal(response?.status(), 200, "authenticated chat navigation");
+    assert.equal(page.url(), origin + "/dashboard/chats/" + encodeURIComponent(chat));
+    const link = page.locator("a[href=" + JSON.stringify(downloadPath) + "]").filter({ hasText: "fixture.txt" });
+    await link.waitFor({ state: "visible", timeout: 20000 });
+    const [download] = await Promise.all([
+      page.waitForEvent("download", { timeout: 15000 }),
+      link.click({ timeout: 10000 }),
+    ]);
+    assert.equal(download.suggestedFilename(), "fixture.txt");
+    const stream = await download.createReadStream();
+    const chunks = [];
+    for await (const chunk of stream) chunks.push(chunk);
+    assert.deepEqual(Buffer.concat(chunks), expectedBytes);
+    assert.deepEqual(errors, [], "uncaught errors on the group chat page");
+    console.log("Browser attachment passed: signed-in group chat, filename and exact downloaded bytes.");
+  } finally {
+    await browser.close();
+  }
+}
 
 async function main() {
   assert.equal(process.env.GITHUB_ACTIONS, "true");
@@ -201,6 +237,9 @@ async function main() {
       assert.deepEqual(await response.body(), bytes);
       assert.match(response.headers()["cache-control"], /no-store/);
       assert.equal(response.headers()["x-content-type-options"], "nosniff");
+      // Use the owner so the member's pending notification remains unread
+      // for the policy transition check below.
+      await verifyChatDownload(owner, chat, download, bytes);
       const damaged = Buffer.from(encrypted);
       damaged[12] ^= 1;
       await writeFile(file, damaged);
