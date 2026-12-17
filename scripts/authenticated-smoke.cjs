@@ -26,8 +26,18 @@ async function verifyChatDownload(account, chat, downloadPath, expectedBytes) {
     const response = await page.goto("/dashboard/chats/" + encodeURIComponent(chat), { waitUntil: "domcontentloaded" });
     assert.equal(response?.status(), 200, "authenticated chat navigation");
     assert.equal(page.url(), origin + "/dashboard/chats/" + encodeURIComponent(chat));
-    const link = page.locator("a[href=" + JSON.stringify(downloadPath) + "]").filter({ hasText: "fixture.txt" });
-    await link.waitFor({ state: "visible", timeout: 20000 });
+    const link = page.getByRole("link", { name: "fixture.txt", exact: true });
+    try {
+      await link.waitFor({ state: "visible", timeout: 20000 });
+      assert.equal(await link.getAttribute("href"), downloadPath, "attachment destination");
+    } catch (error) {
+      console.error("Attachment locator state", {
+        matches: await link.count().catch(() => -1),
+        anchors: await page.locator("a[download]").count().catch(() => -1),
+        closed: page.isClosed(), errors, strict: error.message.includes("strict mode violation"),
+      });
+      throw error;
+    }
     const [download] = await Promise.all([
       page.waitForEvent("download", { timeout: 15000 }),
       link.click({ timeout: 10000 }),
