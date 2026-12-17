@@ -42,7 +42,7 @@ const DashboardLayout: FC<DashBoardLayoutProps> = ({
   )
 
   return <>
-    <div className="hidden md:flex h-full w-full min-w-[22rem] max-w-[22rem] grow flex-col gap-y-5 overflow-y-auto overflow-x-hidden border-r border-gray-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 px-6">
+    <div role="complementary" aria-label="Chat sidebar" className="hidden md:flex h-full w-full min-w-[22rem] max-w-[22rem] grow flex-col gap-y-5 overflow-y-auto overflow-x-hidden border-r border-gray-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 px-6">
       <Link href="/dashboard" className='flex h-16 shrink-0 items-center gap-5'>
         <MessageCircleCode size={38} className='text-indigo-600 dark:text-indigo-400' />
         <h1 className='text-2xl font-bold text-slate-800 dark:text-slate-100'>Chat+</h1>

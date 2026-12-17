@@ -40,9 +40,12 @@ async function auditScreens(baseUrl, communityId, ownerPage, moderatorPage) {
     await page.getByRole("button", { name: "Overview", exact: true }).click();
     await audit(page, "Community overview (mobile)");
     await page.getByRole("button", { name: "Polls & events", exact: true }).click();
-    await page.getByRole("dialog", { name: "Community activity" }).waitFor();
+    const activity = page.getByRole("dialog").filter({ has: page.getByText("Community activity", { exact: true }) });
+    await activity.waitFor();
+    await activity.getByPlaceholder("Ask a question", { exact: true }).waitFor();
     await audit(page, "Community activity (mobile)");
-    await page.getByRole("button", { name: "Close", exact: true }).click();
+    await activity.getByRole("button", { name: "Close", exact: true }).click();
+    await activity.waitFor({ state: "hidden" });
     const navigation = page.getByRole("navigation", { name: "Community sections" });
     for (const section of ["Announcements", "Polls", "Events", "Groups"]) {
       await navigation.getByRole("button", { name: section, exact: true }).click();

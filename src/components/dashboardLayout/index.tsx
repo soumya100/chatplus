@@ -49,7 +49,7 @@ const DashBoardLayoutIndex: FC<DashBoardLayoutIndexProps> = ({
     <div 
       className='fixed inset-0 w-full flex h-full h-[100dvh] min-h-full min-h-0 overflow-hidden bg-white dark:bg-zinc-950 text-gray-900 dark:text-gray-100'
     >
-      <div className="md:hidden">
+      <header className="md:hidden">
         <MobileChatLayout 
           profileImage={currentAvatar}
           profileName={profileName}
@@ -63,7 +63,7 @@ const DashBoardLayoutIndex: FC<DashBoardLayoutIndexProps> = ({
           isSuperAdmin={isSuperAdmin}
           onOpenAvatarModal={handleOpenAvatarModal}
         />
-      </div>
+      </header>
       <DashboardLayout 
         profileImage={currentAvatar}
         profileName={profileName}
@@ -79,9 +79,9 @@ const DashBoardLayoutIndex: FC<DashBoardLayoutIndexProps> = ({
         isSuperAdmin={isSuperAdmin}
         onOpenAvatarModal={handleOpenAvatarModal}
       />
-      <aside className='h-full min-h-0 min-w-0 flex-1 w-full overflow-y-auto overscroll-contain bg-gray-50/50 dark:bg-zinc-950'>
+      <div className='h-full min-h-0 min-w-0 flex-1 w-full overflow-y-auto overscroll-contain bg-gray-50/50 dark:bg-zinc-950'>
         {children}
-      </aside>
+      </div>
 
       {/* Avatar Customization Modal */}
       <AvatarModal
