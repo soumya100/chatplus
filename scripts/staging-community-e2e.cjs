@@ -1,3 +1,4 @@
+const { verifyAttachmentDownload } = require("./verify-attachment-download.cjs");
 const assert = require("node:assert/strict");
 const { randomUUID, createHash } = require("node:crypto");
 const { chromium } = require("playwright");
@@ -197,16 +198,7 @@ async function main() {
       assert.equal(messages.length,1,"Attachment broadcast must appear once per group");
       assert.equal(messages[0].mediaUrl,downloadPath);
       await member.page.goto(base+"/dashboard/chats/group--"+encodeURIComponent(groupId),{waitUntil:"domcontentloaded"});
-      const link=member.page.locator("a").filter({hasText:"qa-notes.txt"}).and(member.page.locator("a[href="+JSON.stringify(downloadPath)+"]"));
-      await link.waitFor({state:"visible",timeout:30000});
-      const downloadPromise=member.page.waitForEvent("download");
-      await link.click();
-      const download=await downloadPromise;
-      assert.equal(download.suggestedFilename(),"qa-notes.txt");
-      const stream=await download.createReadStream();
-      const chunks=[];
-      for await (const chunk of stream) chunks.push(chunk);
-      assert.deepEqual(Buffer.concat(chunks),attachmentBytes);
+      await verifyAttachmentDownload(member.page, messages[0].id, "qa-notes.txt", downloadPath, attachmentBytes);
     }
     console.log("Authenticated cross-group poll, RSVP, reload retry, attachment download and authorization checks passed.");
   } finally { await browser.close(); }
