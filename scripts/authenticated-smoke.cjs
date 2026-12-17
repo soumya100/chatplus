@@ -1,3 +1,4 @@
+const { verifyCommunityJourney } = require("./community-journey.cjs");
 const { verifyAttachmentDownload } = require("./verify-attachment-download.cjs");
 const assert = require("node:assert/strict");
 const { randomUUID, randomBytes, createDecipheriv, createHash } = require("node:crypto");
@@ -9,9 +10,7 @@ const origin = "http://127.0.0.1:3101";
 const redisUrl = "http://127.0.0.1:8079";
 const prefix = "ci-smoke:";
 
-async function verifyChatDownload(account, chat, messageId, downloadPath, expectedBytes) {
-  const browser = await chromium.launch({ headless: true });
-  try {
+async function openActorPage(browser, account) {
     const context = await browser.newContext({
       baseURL: origin,
       storageState: await account.client.storageState(),
@@ -21,7 +20,36 @@ async function verifyChatDownload(account, chat, messageId, downloadPath, expect
     await context.route("**/*", route => new URL(route.request().url()).origin === origin
       ? route.continue() : route.abort());
     await context.routeWebSocket("**/*", socket => socket.close());
-    const page = await context.newPage();
+    return context.newPage();
+
+}
+
+async function runCommunityJourney(owner, member, outsider, community, groupIds) {
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const actors = await Promise.all([owner, member, outsider].map(async account => ({
+      page: await openActorPage(browser, account),
+    })));
+    const errors = [];
+    for (const actor of actors) actor.page.on("pageerror", error => errors.push(error.name));
+    await verifyCommunityJourney({
+      base: origin, admin: actors[0], member: actors[1], outsider: actors[2],
+      community, groupIds, marker: "CI " + randomUUID().slice(0, 8),
+    });
+    assert.deepEqual(errors, [], "uncaught community browser errors");
+  } catch (error) {
+    console.error("Community browser check:", error.message.split("\n")[0],
+      error.stack?.split("\n").find(line => line.includes("community-journey.cjs")));
+    throw error;
+  } finally {
+    await browser.close();
+  }
+}
+
+async function verifyChatDownload(account, chat, messageId, downloadPath, expectedBytes) {
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const page = await openActorPage(browser, account);
     const errors = [];
     page.on("pageerror", error => errors.push(error.name));
     const response = await page.goto("/dashboard/chats/" + encodeURIComponent(chat), { waitUntil: "domcontentloaded" });
@@ -192,6 +220,8 @@ async function main() {
     assert.deepEqual((await get(owner, "/api/community")).communities[0].groupIds.sort(), [gid, linked.id].sort());
     await check(outsider.client.get("/api/group/" + linked.id + "/members"), 403, "linked group isolation");
     const linkedChat = "group--" + linked.id;
+
+    await runCommunityJourney(owner, member, outsider, community, [gid, linked.id]);
 
     // Route the real Blob SDK's PUT to a loopback-only receiver. The existing
     // download fixture serves the exact bytes captured here.
