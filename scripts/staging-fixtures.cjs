@@ -59,9 +59,14 @@ async function provision() {
   const env = process.env;
   const base = configuration(env);
   const suffix = env.CHATAPP_TEST_SUPERADMIN_EMAIL.split("-")[2].split("@")[0];
-  await assertCredentialsOrigin(base, await fetch(base + "/api/auth/providers", {
-    redirect: "error", headers: protectionHeaders(), signal: AbortSignal.timeout(15000)
-  }));
+  const providers = await fetch(base + "/api/auth/providers", {
+    redirect: "manual", headers: protectionHeaders(), signal: AbortSignal.timeout(15000)
+  });
+  if (providers.status !== 200) {
+    console.error("Staging provider preflight returned HTTP", providers.status,
+      "automation credential configured:", Boolean(env.VERCEL_AUTOMATION_BYPASS_SECRET));
+  }
+  await assertCredentialsOrigin(base, providers);
   const db = new Redis({ url: env.CHATAPP_E2EE_REDIS_REST_URL, token: env.CHATAPP_FIXTURE_REDIS_TOKEN });
   const { login, request, signOut } = require("./staging-validation.cjs");
   const output = [];
