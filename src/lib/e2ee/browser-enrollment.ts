@@ -1650,8 +1650,6 @@ export function openExperimentalSas(accountId:string,target:string,targetId:stri
         }
         updateExpiry(page.expiresAt)
         for(const item of page.events){
-          await verifyIncoming(item)
-          if(await experimentalRoomId(accountId,target,bounded())!==initial.context.roomId)throw Error("Friendship changed before importing verification.")
           ensureLive()
           // The SDK may evict completed transactions from its active lookup.
           // Hold the exact live SAS and request while importing the final packet.
@@ -1661,6 +1659,9 @@ export function openExperimentalSas(accountId:string,target:string,targetId:stri
           if (finishing && (!prior || prior.otherUserId.toString() !== initial.user ||
             prior.otherDeviceId?.toString() !== targetId || prior.flowId !== flowId ||
             !comparison?.haveWeConfirmed())) throw Error("No confirmed native verification for final packet.")
+          await verifyIncoming(item)
+          if(await experimentalRoomId(accountId,target,bounded())!==initial.context.roomId)throw Error("Friendship changed before importing verification.")
+          ensureLive()
           await machine.receiveSyncChanges(JSON.stringify([{sender:initial.user,type:item.event.type,content:item.event.content}]),new sdk.DeviceLists(),new Map())
           const request=req()
           const cancellation=item.event.type==="m.key.verification.cancel"&&page.events.length===1
