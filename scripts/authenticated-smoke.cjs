@@ -82,7 +82,15 @@ async function verifyComposer(engine, sender, recipient, chatId, kind) {
     const page = await openActorPage(browser, sender);
     const path = "/dashboard/chats/" + encodeURIComponent(chatId);
     const errors = [];
-    page.on("pageerror", error => errors.push(error.name));
+    const recordError = side => error => {
+      // Report only the error category and bundle position, never request data.
+      const code = error.message.match(/Minified React error #\d+/)?.[0];
+      const frame = error.stack?.match(/_next\/static\/chunks\/[\w.-]+\.js:\d+:\d+/)?.[0];
+      const category = code || (/cancel|abort|load failed/i.test(error.message) ? "interrupted" : error.name);
+      console.error("Composer page error", side, stage, category, frame || "no bundle frame");
+      errors.push(category);
+    };
+    page.on("pageerror", recordError("sender"));
     const attempts = [];
     await page.route("**/api/message/send", async route => {
       attempts.push(route.request().postDataJSON());
@@ -117,18 +125,21 @@ async function verifyComposer(engine, sender, recipient, chatId, kind) {
     await page.locator(row).first().waitFor();
     assert.equal(await page.locator(row).count(), 1);
     assert.equal(await editor.inputValue(), "");
-    stage = "recipient reload";
+    stage = "recipient load";
     const reader = await openActorPage(browser, recipient);
-    reader.on("pageerror", error => errors.push(error.name));
-    await reader.goto(path, {waitUntil:"domcontentloaded"});
+    reader.on("pageerror", recordError("recipient"));
+    await reader.goto(path, {waitUntil:"networkidle"});
     await reader.locator(row).locator("[data-message-body]").waitFor();
     assert.equal(await reader.locator(row).locator("[data-message-body]").textContent(), marker);
-    await reader.reload({waitUntil:"domcontentloaded"});
+    stage = "recipient reload";
+    await reader.reload({waitUntil:"networkidle"});
     await reader.locator(row).locator("[data-message-body]").waitFor();
     assert.equal(await reader.locator(row).locator("[data-message-body]").textContent(), marker);
+    stage = "durable history";
     const history = await recipient.client.get("/api/message/history?chatId="+encodeURIComponent(chatId)+"&limit=30");
     assert.equal(history.status(), 200);
     assert.equal((await history.json()).messages.filter(item => item.text === marker).length, 1);
+    stage = "uncaught page errors";
     assert.deepEqual(errors, []);
     console.log("Composer retry passed", engine.name(), kind);
   } catch (error) {
