@@ -3,6 +3,11 @@ name: Authenticated staging security and soak validation
 on:
   workflow_dispatch:
     inputs:
+      provision_fixtures:
+        description: "Create or refresh only managed staging accounts and discover their group IDs"
+        required: false
+        default: false
+        type: boolean
       soak_seconds:
         description: "Controlled staging soak duration (30–600 seconds)"
         required: true
@@ -38,7 +43,7 @@ concurrency:
 jobs:
   authenticated-staging-validation:
     name: Authenticated authorization and reliability checks
-    if: inputs.confirm_staging == 'staging-only'
+    if: inputs.confirm_staging == 'staging-only' && github.ref == 'refs/heads/staging'
     runs-on: ubuntu-latest
     environment: staging
     timeout-minutes: 20
@@ -70,6 +75,26 @@ jobs:
           node-version: 22
           package-manager-cache: false
 
+      - name: Install locked dependencies
+        run: |
+          if [ "$(yarn --version 2>/dev/null || true)" != "1.22.22" ]; then
+            for attempt in 1 2 3; do
+              if corepack prepare yarn@1.22.22 --activate; then break; fi
+              if [ "$attempt" = 3 ]; then exit 1; fi
+              sleep "$((attempt * 3))"
+            done
+          fi
+          test "$(yarn --version)" = "1.22.22"
+          yarn install --frozen-lockfile --non-interactive
+
+      - name: Provision dedicated staging accounts and group
+        if: inputs.provision_fixtures && github.ref == 'refs/heads/staging'
+        env:
+          CHATAPP_E2EE_REDIS_PREFIX: ${{ vars.CHATAPP_E2EE_REDIS_PREFIX }}
+          CHATAPP_E2EE_REDIS_REST_URL: ${{ secrets.CHATAPP_STAGING_REDIS_URL }}
+          CHATAPP_FIXTURE_REDIS_TOKEN: ${{ secrets.CHATAPP_FIXTURE_REDIS_TOKEN }}
+        run: node scripts/staging-fixtures.cjs
+
       - name: Validate staging configuration without printing credentials
         shell: bash
         run: |
@@ -91,18 +116,6 @@ jobs:
           fi
           node -e 'require("./scripts/staging-target.cjs").validateStagingOrigin()'
           echo "Staging origin and four role-specific test accounts are configured."
-
-      - name: Install locked dependencies
-        run: |
-          if [ "$(yarn --version 2>/dev/null || true)" != "1.22.22" ]; then
-            for attempt in 1 2 3; do
-              if corepack prepare yarn@1.22.22 --activate; then break; fi
-              if [ "$attempt" = 3 ]; then exit 1; fi
-              sleep "$((attempt * 3))"
-            done
-          fi
-          test "$(yarn --version)" = "1.22.22"
-          yarn install --frozen-lockfile --non-interactive
 
       - name: Install pinned browser and accessibility tooling
         run: |
@@ -166,7 +179,7 @@ jobs:
           CHATAPP_E2EE_BOB_PASSWORD: ${{ secrets.CHATAPP_E2EE_BOB_PASSWORD }}
           CHATAPP_E2EE_OUTSIDER_EMAIL: ${{ secrets.CHATAPP_E2EE_OUTSIDER_EMAIL }}
           CHATAPP_E2EE_OUTSIDER_PASSWORD: ${{ secrets.CHATAPP_E2EE_OUTSIDER_PASSWORD }}
-          CHATAPP_E2EE_REDIS_REST_URL: ${{ vars.CHATAPP_E2EE_REDIS_REST_URL }}
+          CHATAPP_E2EE_REDIS_REST_URL: ${{ secrets.CHATAPP_STAGING_REDIS_URL || vars.CHATAPP_E2EE_REDIS_REST_URL }}
           CHATAPP_E2EE_REDIS_PREFIX: ${{ vars.CHATAPP_E2EE_REDIS_PREFIX }}
           CHATAPP_E2EE_REDIS_READONLY_TOKEN: ${{ secrets.CHATAPP_E2EE_REDIS_READONLY_TOKEN }}
         run: |

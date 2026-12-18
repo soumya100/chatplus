@@ -193,7 +193,7 @@ async function validateAccounts(accounts) {
   });
 }
 
-module.exports = { main };
+module.exports = { main, login, request, signOut };
 if (require.main === module) main().catch(error => {
   console.error("Staging validation failed:", error.message);
   process.exitCode = 1;

@@ -86,6 +86,26 @@ async function main() {
   assert.equal(process.env.UPSTASH_REDIS_REST_URL, redisUrl);
   assert.equal(process.env.REDIS_KEY_PREFIX, prefix);
   const db = new Redis({ url: redisUrl, token: process.env.UPSTASH_REDIS_REST_TOKEN });
+  const { fixture, configuration } = require("./staging-fixtures.cjs");
+  assert.throws(() => configuration({ ...process.env, GITHUB_REF: "refs/heads/main" }));
+  const suffix = randomUUID().replaceAll("-", "");
+  const qa = await fixture(db, prefix, "admin", suffix);
+  const refreshed = await fixture(db, prefix, "admin", suffix);
+  assert.equal(refreshed.id, qa.id);
+  assert.ok(refreshed.password !== qa.password);
+  const saved = await db.get(prefix + "user:" + qa.id);
+  assert.ok(await bcrypt.compare(refreshed.password, saved.password));
+  assert.equal(saved.auth.sessionVersion, 1);
+  const unrelated = qa.email.replace("qa-admin-", "qa-member-");
+  await db.set(prefix + "user:email:" + unrelated, qa.id);
+  await assert.rejects(fixture(db, prefix, "member", suffix), /Refusing to change/);
+  assert.ok((await db.get(prefix + "user:" + qa.id)).password === saved.password);
+  await db.set(prefix + "user:" + qa.id, { ...saved, suspendedAt: Date.now() });
+  await assert.rejects(fixture(db, prefix, "admin", suffix), /Refusing to change/);
+  await db.srem(prefix + "users", qa.id);
+  await db.del(prefix + "user:" + qa.id, prefix + "user:email:" + qa.email,
+    prefix + "user:email:" + unrelated, prefix + "qa:v1:" + qa.email);
+  console.log("Fixture ownership and credential rotation checks passed.");
   const contexts = [];
   async function check(response, expected, label) {
     const result = await response;
