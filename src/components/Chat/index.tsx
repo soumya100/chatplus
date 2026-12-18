@@ -73,13 +73,13 @@ const LegacyChat: FC<ChatProps> = ({
     if (typeof navigator === 'undefined' || !navigator.onLine || flushingOfflineQueueRef.current) return
     flushingOfflineQueueRef.current = true
     try {
-      const queued = await listOfflineMessages(chatId)
+      const queued = await listOfflineMessages(chatId, sessionId)
       for (const record of queued) {
         // Security status failure must not discard a legacy draft or replay it.
         if (beforePlaintextSend) await beforePlaintextSend()
         try {
-          const response = await axios.post<Message>('/api/message/send', record.payload)
-          await removeOfflineMessage(record.id)
+          const response = await axios.post<Message>('/api/message/send', { ...record.payload, expectedSenderId: sessionId })
+          await removeOfflineMessage(record.id, sessionId)
           setMessages(previous => previous.map(message =>
             message.clientRequestId === record.id || message.id === record.id
               ? { ...message, ...response.data, status: 'sent' }
@@ -88,8 +88,8 @@ const LegacyChat: FC<ChatProps> = ({
         } catch (error: any) {
           // A transient/network failure remains queued. Permanent request errors
           // are not retried forever and are surfaced as failed messages.
-          if (error?.response && error.response.status >= 400 && error.response.status < 500) {
-            await removeOfflineMessage(record.id)
+          if (error?.response && error.response.status >= 400 && error.response.status < 500 && ![401, 408, 412, 429].includes(error.response.status)) {
+            await removeOfflineMessage(record.id, sessionId)
             setMessages(previous => previous.map(message =>
               message.clientRequestId === record.id || message.id === record.id
                 ? { ...message, status: 'error' }
@@ -104,7 +104,7 @@ const LegacyChat: FC<ChatProps> = ({
     } finally {
       flushingOfflineQueueRef.current = false
     }
-  }, [chatId, beforePlaintextSend])
+  }, [chatId, sessionId, beforePlaintextSend])
 
   const jumpToPinnedMessage = (messageId: string) => {
     const element = document.getElementById(`message-${messageId}`)
@@ -154,7 +154,7 @@ const LegacyChat: FC<ChatProps> = ({
     let active = true
     const restoreAndFlush = async () => {
       try {
-        const queued = await listOfflineMessages(chatId)
+        const queued = await listOfflineMessages(chatId, sessionId)
         if (!active) return
         setMessages(previous => {
           const known = new Set(previous.map(message => message.clientRequestId || message.id))
@@ -317,7 +317,7 @@ const LegacyChat: FC<ChatProps> = ({
     }
 
     // 1. Immediate optimistic addition to UI
-    setMessages((prev) => [optimisticMessage, ...prev])
+    setMessages((prev) => [optimisticMessage, ...prev.filter(message => !(message.senderId === sessionId && message.id === tempId))])
 
     try {
       // 2. Dispatch network request
@@ -326,6 +326,7 @@ const LegacyChat: FC<ChatProps> = ({
         chatId,
         requestId: tempId,
         ...mediaPayload,
+        expectedSenderId: sessionId,
       })
 
       // 3. Mark as sent and reconcile with server payload
@@ -342,6 +343,7 @@ const LegacyChat: FC<ChatProps> = ({
       if (!error?.response || (typeof navigator !== 'undefined' && !navigator.onLine)) {
         try {
           await enqueueOfflineMessage({
+            senderId: sessionId,
             id: tempId,
             chatId,
             createdAt: Date.now(),
@@ -380,6 +382,7 @@ const LegacyChat: FC<ChatProps> = ({
         duration: failedMsg.duration,
         replyTo: failedMsg.replyTo,
         requestId: failedMsg.id,
+        expectedSenderId: sessionId,
       })
 
       setMessages((prev) =>

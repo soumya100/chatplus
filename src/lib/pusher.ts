@@ -51,12 +51,19 @@ function getPusherClient(): PusherClient {
     return client
 }
 
+// Keep trigger promise-based even when lazy initialization or SDK validation
+// throws synchronously. Callers can then handle every failure in allSettled.
+async function trigger(...args: Parameters<PusherServer["trigger"]>) {
+    return getPusherServer().trigger(...args)
+}
+
 // Defer SDK construction until the corresponding Pusher API is used, so
 // build-time route analysis does not require runtime deployment credentials.
 export const pusherServer = new Proxy({} as PusherServer, {
     get(_target, property) {
         if (property === "then") return undefined
 
+        if (property === "trigger") return trigger
         const instance = getPusherServer()
         const value = Reflect.get(instance, property, instance)
 

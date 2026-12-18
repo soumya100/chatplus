@@ -234,7 +234,7 @@ const GroupFeaturesPanel: FC<Props> = ({ isOpen, onClose, groupId, isAdmin, comm
   if (embedded) return isOpen ? <section aria-label={section === "polls" ? "Community polls" : "Community events"}>{content}</section> : null
 
   return (
-    <Dialog open={isOpen} onClose={onClose} className="relative z-50">
+    <Dialog aria-label={communityId ? "Community activity" : "Group activity"} open={isOpen} onClose={onClose} className="relative z-50">
       <div className="fixed inset-0 bg-slate-950/65 backdrop-blur-md" />
       <div className="fixed inset-0 overflow-y-auto p-4"><div className="flex min-h-full items-center justify-center">
         <Dialog.Panel className="flex max-h-[min(90vh,820px)] w-full max-w-3xl flex-col overflow-hidden rounded-3xl border border-slate-200 bg-white text-slate-900 shadow-2xl dark:border-white/10 dark:bg-slate-900 dark:text-slate-100">

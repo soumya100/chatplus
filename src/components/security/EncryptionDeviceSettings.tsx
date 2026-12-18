@@ -1,6 +1,6 @@
 "use client"
 
-import { useCallback, useEffect, useState } from "react"
+import { useCallback, useEffect, useRef, useState } from "react"
 import { ShieldCheck, Smartphone, Loader2, RefreshCw } from "lucide-react"
 import { QRCodeSVG } from "qrcode.react"
 import { useSession } from "next-auth/react"
@@ -107,19 +107,31 @@ function SessionEncryptionDeviceSettings({sessionIdentity}:{sessionIdentity:stri
     void load().catch(() => { setError("Unable to load encryption devices."); setLoaded(true) })
   }, [load])
 
+  const [maintainingKeys, setMaintainingKeys] = useState(false)
+  const maintenanceInFlight = useRef(false)
+  const lastMaintenance = useRef({ device: "", started: 0 })
   useEffect(() => {
     if (!distributionEnabled || !accountId || !localIdentity || busy) return
     let active = true
-    let running = false
     const sync = async () => {
-      if (running || document.visibilityState !== "visible") return
-      running = true
+      if (maintenanceInFlight.current || document.visibilityState !== "visible") return
+      // Ending a foreground operation must not immediately reacquire the
+      // device lock ahead of the next user action (especially opening SAS).
+      const device = JSON.stringify([accountId, localIdentity.deviceId])
+      const started = Date.now()
+      if (lastMaintenance.current.device === device && started - lastMaintenance.current.started < 120000) return
+      lastMaintenance.current = { device, started }
+      maintenanceInFlight.current = true
+      setMaintainingKeys(true)
       try {
         const result = await replenishBrowserKeys(accountId)
         if (active) setKeyInventory(result)
       } catch {
         if (active) setKeyInventory("Key maintenance paused. Sign in again or refresh to retry.")
-      } finally { running = false }
+      } finally {
+        maintenanceInFlight.current = false
+        setMaintainingKeys(false)
+      }
     }
     void sync()
     const timer = window.setInterval(() => void sync(), 120000)
@@ -375,7 +387,11 @@ function SessionEncryptionDeviceSettings({sessionIdentity}:{sessionIdentity:stri
           <ul className="space-y-2">{peerDevices.map(device => <li key={device.deviceId} className="rounded-xl border p-3">
             <p className="break-all font-mono text-xs">{device.deviceId}</p>
             <p className="text-xs">{device.comparison === "matched" ? "Keys compared on this browser" : device.comparison === "changed" ? "Key change detected — do not trust" : "Unverified"}</p>
-            {sasEnabled&&device.comparison!=="changed"&&device.comparison!=="revoked"&&<button type="button" disabled={busy} onClick={()=>{setBusy(true);setSasDevice(device.deviceId)}} className="min-h-[44px] rounded-lg border px-3 text-xs font-semibold disabled:opacity-50">Interactive device verification</button>}
+            {sasEnabled&&device.comparison!=="changed"&&device.comparison!=="revoked"&&<button type="button" disabled={busy || maintainingKeys} onClick={()=>{
+              if (maintenanceInFlight.current) return
+              setBusy(true)
+              setSasDevice(device.deviceId)
+            }} className="min-h-[44px] rounded-lg border px-3 text-xs font-semibold disabled:opacity-50">Interactive device verification</button>}
             {deviceEventsEnabled && device.comparison === "matched" && <div className="mt-2 flex flex-wrap gap-2">
               <button type="button" disabled={busy} onClick={() => void deviceDiagnostic(device.deviceId, "send")} className="min-h-[44px] rounded-xl border px-3 text-xs font-semibold disabled:opacity-50">Send encrypted diagnostic</button>
               <button type="button" disabled={busy} onClick={() => void deviceDiagnostic(device.deviceId, "receive")} className="min-h-[44px] rounded-xl border px-3 text-xs font-semibold disabled:opacity-50">Retrieve test events</button>

@@ -3,6 +3,16 @@ name: Authenticated staging security and soak validation
 on:
   workflow_dispatch:
     inputs:
+      isolated_blob:
+        description: "Confirm staging uses a separate Blob store before live attachment writes"
+        required: false
+        default: false
+        type: boolean
+      provision_fixtures:
+        description: "Create or refresh only managed staging accounts and discover their group IDs"
+        required: false
+        default: false
+        type: boolean
       soak_seconds:
         description: "Controlled staging soak duration (30–600 seconds)"
         required: true
@@ -38,7 +48,7 @@ concurrency:
 jobs:
   authenticated-staging-validation:
     name: Authenticated authorization and reliability checks
-    if: inputs.confirm_staging == 'staging-only'
+    if: inputs.confirm_staging == 'staging-only' && github.ref == 'refs/heads/staging'
     runs-on: ubuntu-latest
     environment: staging
     timeout-minutes: 20
@@ -70,6 +80,27 @@ jobs:
           node-version: 22
           package-manager-cache: false
 
+      - name: Install locked dependencies
+        run: |
+          if [ "$(yarn --version 2>/dev/null || true)" != "1.22.22" ]; then
+            for attempt in 1 2 3; do
+              if corepack prepare yarn@1.22.22 --activate; then break; fi
+              if [ "$attempt" = 3 ]; then exit 1; fi
+              sleep "$((attempt * 3))"
+            done
+          fi
+          test "$(yarn --version)" = "1.22.22"
+          yarn install --frozen-lockfile --non-interactive
+
+      - name: Provision dedicated staging accounts and group
+        if: inputs.provision_fixtures && github.ref == 'refs/heads/staging'
+        env:
+          CHATAPP_E2EE_REDIS_PREFIX: ${{ vars.CHATAPP_E2EE_REDIS_PREFIX }}
+          CHATAPP_E2EE_REDIS_REST_URL: ${{ secrets.CHATAPP_STAGING_REDIS_URL }}
+          PROVISION_ENCRYPTION_USERS: ${{ inputs.validate_e2ee }}
+          CHATAPP_FIXTURE_REDIS_TOKEN: ${{ secrets.CHATAPP_FIXTURE_REDIS_TOKEN }}
+        run: node scripts/staging-fixtures.cjs
+
       - name: Validate staging configuration without printing credentials
         shell: bash
         run: |
@@ -92,18 +123,6 @@ jobs:
           node -e 'require("./scripts/staging-target.cjs").validateStagingOrigin()'
           echo "Staging origin and four role-specific test accounts are configured."
 
-      - name: Install locked dependencies
-        run: |
-          if [ "$(yarn --version 2>/dev/null || true)" != "1.22.22" ]; then
-            for attempt in 1 2 3; do
-              if corepack prepare yarn@1.22.22 --activate; then break; fi
-              if [ "$attempt" = 3 ]; then exit 1; fi
-              sleep "$((attempt * 3))"
-            done
-          fi
-          test "$(yarn --version)" = "1.22.22"
-          yarn install --frozen-lockfile --non-interactive
-
       - name: Install pinned browser and accessibility tooling
         run: |
           npm install --global playwright@1.65.1 axe-core@4.10.3
@@ -118,6 +137,8 @@ jobs:
           node scripts/staging-accessibility.cjs
 
       - name: Run authenticated cross-group community browser tests
+        env:
+          CHATAPP_ISOLATED_BLOB: ${{ inputs.isolated_blob }}
         run: |
           export NODE_PATH="$(npm root -g)"
           node scripts/staging-community-e2e.cjs
@@ -125,8 +146,18 @@ jobs:
       - name: Run authenticated authorization, SuperAdmin, session and soak checks
         run: node scripts/staging-validation.cjs
 
+      - name: Test passkeys with two temporary staging accounts, with and without MFA
+        if: inputs.validate_passkeys && inputs.provision_fixtures
+        env:
+          CHATAPP_E2EE_REDIS_PREFIX: ${{ vars.CHATAPP_E2EE_REDIS_PREFIX }}
+          CHATAPP_E2EE_REDIS_REST_URL: ${{ secrets.CHATAPP_STAGING_REDIS_URL }}
+          CHATAPP_FIXTURE_REDIS_TOKEN: ${{ secrets.CHATAPP_FIXTURE_REDIS_TOKEN }}
+        run: |
+          export NODE_PATH="$(npm root -g)"
+          node scripts/staging-passkey-fixtures.cjs
+
       - name: Run dedicated passkey registration and revocation journey
-        if: inputs.validate_passkeys
+        if: inputs.validate_passkeys && !inputs.provision_fixtures
         env:
           CHATAPP_PASSKEY_TEST_EMAIL: ${{ secrets.CHATAPP_PASSKEY_TEST_EMAIL }}
           CHATAPP_PASSKEY_TEST_PASSWORD: ${{ secrets.CHATAPP_PASSKEY_TEST_PASSWORD }}
@@ -139,7 +170,7 @@ jobs:
           node scripts/staging-passkeys-e2e.cjs
 
       - name: Run dedicated MFA-enabled passkey journey
-        if: inputs.validate_passkeys
+        if: inputs.validate_passkeys && !inputs.provision_fixtures
         env:
           CHATAPP_PASSKEY_TEST_EMAIL: ${{ secrets.CHATAPP_PASSKEY_MFA_TEST_EMAIL }}
           CHATAPP_PASSKEY_TEST_PASSWORD: ${{ secrets.CHATAPP_PASSKEY_MFA_TEST_PASSWORD }}
@@ -166,11 +197,19 @@ jobs:
           CHATAPP_E2EE_BOB_PASSWORD: ${{ secrets.CHATAPP_E2EE_BOB_PASSWORD }}
           CHATAPP_E2EE_OUTSIDER_EMAIL: ${{ secrets.CHATAPP_E2EE_OUTSIDER_EMAIL }}
           CHATAPP_E2EE_OUTSIDER_PASSWORD: ${{ secrets.CHATAPP_E2EE_OUTSIDER_PASSWORD }}
-          CHATAPP_E2EE_REDIS_REST_URL: ${{ vars.CHATAPP_E2EE_REDIS_REST_URL }}
+          CHATAPP_E2EE_REDIS_REST_URL: ${{ secrets.CHATAPP_STAGING_REDIS_URL || vars.CHATAPP_E2EE_REDIS_REST_URL }}
           CHATAPP_E2EE_REDIS_PREFIX: ${{ vars.CHATAPP_E2EE_REDIS_PREFIX }}
           CHATAPP_E2EE_REDIS_READONLY_TOKEN: ${{ secrets.CHATAPP_E2EE_REDIS_READONLY_TOKEN }}
         run: |
           set -euo pipefail
           test "$GITHUB_REF_NAME" = "staging"
           export NODE_PATH="$(npm root -g)"
+          if [ "${{ inputs.provision_fixtures }}" = "true" ]; then
+            for role in ALICE BOB OUTSIDER; do
+              for field in EMAIL PASSWORD; do
+                key="CHATAPP_TEST_E2EE_${role}_${field}"
+                export "CHATAPP_E2EE_${role}_${field}=${!key}"
+              done
+            done
+          fi
           node scripts/staging-e2ee-messages.cjs

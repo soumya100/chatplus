@@ -54,6 +54,8 @@ async function enroll(account,base,name){
   account.deviceId=own[0].deviceId;
   await click(page,"Publish initial keys");
   await waitText(page,"Initial public keys published. Message encryption remains inactive.");
+  const identity = page.locator("details").filter({ has: page.getByLabel("Public identity code", { exact: true }) });
+  if (!await identity.evaluate(panel => panel.open)) await identity.locator("summary").click();
   await page.getByLabel("Public identity code",{exact:true}).waitFor({state:"visible",timeout});
   account.publicCode=await page.getByLabel("Public identity code",{exact:true}).inputValue();
   assert.equal(JSON.parse(account.publicCode)[2],account.deviceId);
@@ -85,6 +87,13 @@ async function verifySas(alice,bob,base){
   }
   async function advance(page,name,next){
     await press(page,name);
+    const error = panel(page).getByRole("alert");
+    if (await error.isVisible()) {
+      const detail = await error.innerText();
+      const known = ["Verification identity changed.", "No confirmed native verification for final packet.", "Native verification did not complete.", "Native verification rejected the transaction.", "Verification transport rejected the request. Start a new session after expiry.", "Native verification did not establish local device trust.", "Invalid verification acknowledgement.", "Unexpected native verification flow.", "Verification transaction expired or invalidated.", "Unexpected verification receipt."];
+      console.error("Verification stopped during", name, known.includes(detail) ? detail : "unclassified verification error");
+      throw new Error("Verification action failed");
+    }
     await status(page,next);
   }
   async function openPair(){
@@ -144,6 +153,9 @@ async function verifySas(alice,bob,base){
     });
     assert.equal(blocked,true,"Concurrent tab cannot acquire the live account lock");
   }finally{await competing.close();}
+  // Each ceremony performs many authenticated directory and signature checks.
+  // Start distinct scenarios in separate rate-limit windows without retrying actions.
+  const nextWindow = () => new Promise(resolve => setTimeout(resolve, 61000));
   const negativeFlow=await compareFlow();
   await advance(a,"Values do not match","Verification cancelled");
   await advance(b,"Refresh verification","Verification cancelled");
@@ -152,6 +164,7 @@ async function verifySas(alice,bob,base){
     assert.equal(await panel(page).getByText("Native SDK verification completed",{exact:true}).count(),0);
   }
   await closePair();
+  await nextWindow();
   await openPair();
   const positiveFlow=await compareFlow();
   assert.notEqual(positiveFlow,negativeFlow,"Fresh verification must not reuse cancelled transaction ID");
@@ -166,6 +179,7 @@ async function verifySas(alice,bob,base){
   if(await button(b,"Refresh verification").isVisible())await press(b,"Refresh verification");
   await status(b,"Native SDK verification completed");
   await closePair();
+  await nextWindow();
   // An aborted read is safe to simulate after terminal drain: it never
   // mutates the handshake. The controller must close rather than auto-retry.
   await openPair();
@@ -224,7 +238,7 @@ async function verifySas(alice,bob,base){
 }
 async function prepare(account){
   await click(account.page,"Prepare peer sessions");
-  await waitText(account.page,/Peer session preparation completed|No missing peer sessions/);
+  await waitText(account.page,/Peer sessions prepared\.|No missing peer sessions\./);
 }
 async function rotate(account,peer){
   await click(account.page,"Rotate and exchange test room key");
@@ -267,7 +281,6 @@ async function auditStorage(redis,prefix,base,alice,bob,send,sentinel){
   return record.sequence;
 }
 async function main(){
-  const { chromium } = require("playwright");
   const { Redis } = require("@upstash/redis");
   const base=validateStagingOrigin();
   assert.equal(process.env.GITHUB_REF_NAME,"staging","E2EE authenticated validation is staging-branch only");
@@ -277,13 +290,18 @@ async function main(){
   const redisUrl=new URL(required("CHATAPP_E2EE_REDIS_REST_URL"));
   assert.ok(redisUrl.protocol==="https:"&&redisUrl.hostname.endsWith(".upstash.io")&&!redisUrl.username&&!redisUrl.password&&!redisUrl.search&&!redisUrl.hash&&redisUrl.pathname==="/","Expected dedicated Upstash HTTPS REST origin");
   const redis=new Redis({url:redisUrl.origin,token:required("CHATAPP_E2EE_REDIS_READONLY_TOKEN")});
+  return runJourney(base,redis,prefix,login);
+}
+
+async function runJourney(base,redis,prefix,authenticate,scenario="staging"){
+  const { chromium } = require("playwright");
   const browser=await chromium.launch({headless:true});
   let alice,bob,outsider;
   const run="QA E2EE "+randomUUID();
   try{
-    alice=await login(browser,base,"ALICE");
-    bob=await login(browser,base,"BOB");
-    outsider=await login(browser,base,"OUTSIDER");
+    alice=await authenticate(browser,base,"ALICE");
+    bob=await authenticate(browser,base,"BOB");
+    outsider=await authenticate(browser,base,"OUTSIDER");
     assert.equal(new Set([alice.id,bob.id,outsider.id]).size,3,"Fixture accounts must be distinct");
     await ensureFixture(alice,bob,base);
     await ensureFixture(bob,alice,base);
@@ -291,7 +309,10 @@ async function main(){
     assert.ok(Array.isArray(outsiderFriends)&&outsiderFriends.every(f=>f.id!==alice.id&&f.id!==bob.id),"Outsider must not be connected to either fixture");
     await enroll(alice,base,run+" A");
     await enroll(bob,base,run+" B");
-    if(process.env.CHATAPP_E2EE_VALIDATE_SAS==="true")await verifySas(alice,bob,base);
+    if (scenario === "sas") return await verifySas(alice,bob,base);
+    if (scenario === "staging") {
+      if(process.env.CHATAPP_E2EE_VALIDATE_SAS==="true")await verifySas(alice,bob,base);
+    }
     await compare(alice,bob);
     await compare(bob,alice);
     await prepare(alice);
@@ -389,6 +410,25 @@ async function main(){
     await click(alice.page,"Encrypt and send test message");
     await waitText(alice.page,/Experimental message operation failed/);
     console.log("PASS: authenticated independent browsers, encrypted storage, lost-response retry, replay and outsider rejection, reload decryption, session rotation and revocation.");
+  } catch (error) {
+    if (base === "http://localhost:3102") {
+      // Map only known static messages to source lines. Never print page contents.
+      const files = ["src/lib/e2ee/browser-enrollment.ts", "src/components/security/EncryptionDeviceSettings.tsx", "src/components/security/ExperimentalSasDialog.tsx", "src/lib/e2ee/device-event-contract.ts", "src/lib/e2ee/message-contract.ts"];
+      const sources = files.map(file => require("node:fs").readFileSync(file, "utf8").split("\n"));
+      for (const actor of [alice,bob]) {
+        if (!actor) continue;
+        const alerts = await actor.page.getByRole("alert").allTextContents().catch(() => []);
+        for (const value of alerts) {
+          if (!value.trim()) continue;
+          const locations = sources.map(lines => lines.findIndex(line => line.includes(JSON.stringify(value.trim()))) + 1);
+          console.error("Encryption UI alert source lines", locations, {
+            wasm: /pointer|moved value|wasm|memory access|borrow|recursive use/i.test(value),
+            schema: /invalid_type|invalid_format|unrecognized_keys|invalid_value|invalid_string|too_small|too_big/.test(value)
+          });
+        }
+      }
+    }
+    throw error;
   }finally{
     try{await revokeCreated(alice,base);}finally{
       try{await revokeCreated(bob,base);}finally{await browser.close();}
@@ -397,7 +437,17 @@ async function main(){
 }
 // Never print Playwright call logs or response bodies, which may contain
 // credentials or fixture data. Assertions intentionally use static labels.
-module.exports = { auditStorage };
+// CI can only call the journey against an isolated loopback service. The
+// staging CLI above still requires the dedicated origin and read-only Redis.
+async function runLocalJourney(redis,authenticate,scenario){
+  assert.ok(["messages","sas"].includes(scenario));
+  assert.equal(process.env.CHATAPP_E2EE_VALIDATE_SAS,"true");
+  assert.equal(process.env.GITHUB_ACTIONS,"true");
+  assert.equal(process.env.NEXTAUTH_URL,"http://localhost:3102");
+  assert.equal(process.env.REDIS_KEY_PREFIX,"ci-passkeys:");
+  return runJourney("http://localhost:3102",redis,"ci-passkeys:",authenticate,scenario);
+}
+module.exports = { auditStorage, runLocalJourney };
 if (require.main === module) main().catch(error=>{
   console.error("Authenticated E2EE staging validation failed ("+error.name+"). Inspect the failing step without exposing credentials; revoke uniquely named QA devices if cleanup failed.");
   process.exitCode=1;

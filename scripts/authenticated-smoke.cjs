@@ -1,7 +1,10 @@
+const { auditScreens } = require("./authenticated-accessibility.cjs");
+const { runSoak } = require("./chat-soak.cjs");
+const { verifyCommunityJourney } = require("./community-journey.cjs");
 const { verifyAttachmentDownload } = require("./verify-attachment-download.cjs");
 const assert = require("node:assert/strict");
 const { randomUUID, randomBytes, createDecipheriv, createHash } = require("node:crypto");
-const { request, chromium } = require("playwright");
+const { request, chromium, firefox, webkit } = require("playwright");
 const bcrypt = require("bcryptjs");
 const { Redis } = require("@upstash/redis");
 
@@ -9,19 +12,185 @@ const origin = "http://127.0.0.1:3101";
 const redisUrl = "http://127.0.0.1:8079";
 const prefix = "ci-smoke:";
 
-async function verifyChatDownload(account, chat, messageId, downloadPath, expectedBytes) {
-  const browser = await chromium.launch({ headless: true });
-  try {
+async function openActorPage(browser, account) {
     const context = await browser.newContext({
       baseURL: origin,
       storageState: await account.client.storageState(),
       serviceWorkers: "block",
     });
     // Only the local Next.js server should receive browser traffic in CI.
-    await context.route("**/*", route => new URL(route.request().url()).origin === origin
-      ? route.continue() : route.abort());
+    await context.route(url => url.origin !== origin, route => route.abort());
     await context.routeWebSocket("**/*", socket => socket.close());
-    const page = await context.newPage();
+    return context.newPage();
+
+}
+
+async function verifyOfflineOwnership(sender, other, groupChat) {
+  const browser = await chromium.launch();
+  try {
+    const page = await openActorPage(browser, sender);
+    const context = page.context();
+    const path = "/dashboard/chats/" + encodeURIComponent(groupChat);
+    const marker = "Offline " + randomUUID();
+    const sent = [];
+    let blocked = true;
+    await page.route("**/api/message/send", async route => {
+      sent.push(route.request().postDataJSON());
+      if (blocked) await route.abort("failed");
+      else await route.continue();
+    });
+    const editor = page.locator('textarea[aria-label^="Message "]');
+    await page.goto(path, {waitUntil:"networkidle"});
+    await editor.fill(marker);
+    await editor.press("Enter");
+    await page.waitForFunction(() => {
+      const area = document.querySelector('textarea[aria-label^="Message "]');
+      return area && !area.disabled && !area.value;
+    });
+    assert.equal(sent.length, 1);
+    async function switchTo(account) {
+      await page.goto("about:blank");
+      await context.clearCookies();
+      await context.addCookies((await account.client.storageState()).cookies);
+      await page.goto(path, {waitUntil:"networkidle"});
+      await editor.waitFor();
+      const session = await context.request.get("/api/auth/session");
+      assert.equal((await session.json()).user.id, account.id);
+    }
+    blocked = false;
+    await switchTo(other);
+    assert.equal(sent.length, 1, "another user must not replay this draft");
+    assert.equal(await page.getByText(marker,{exact:true}).count(), 0, "another user must not see this draft");
+    const [response] = await Promise.all([
+      page.waitForResponse(res => new URL(res.url()).pathname === "/api/message/send"),
+      switchTo(sender),
+    ]);
+    assert.equal(response.status(), 200);
+    assert.equal((await response.json()).senderId, sender.id);
+    assert.equal(sent.length, 2);
+    assert.deepEqual(sent[0], sent[1]);
+    console.log("Offline draft isolation and original-sender replay passed.");
+  } finally {
+    await browser.close();
+  }
+}
+
+async function verifyComposer(engine, sender, recipient, chatId, kind) {
+  const browser = await engine.launch({ headless: true });
+  let stage = "open";
+  try {
+    const page = await openActorPage(browser, sender);
+    const path = "/dashboard/chats/" + encodeURIComponent(chatId);
+    const errors = [];
+    const recordError = side => error => {
+      // Report only the error category and bundle position, never request data.
+      const code = error.message.match(/Minified React error #\d+/)?.[0];
+      const frame = error.stack?.match(/_next\/static\/chunks\/[\w.-]+\.js:\d+:\d+/)?.[0];
+      const category = code || (/cancel|abort|load failed/i.test(error.message) ? "interrupted" : error.name);
+      console.error("Composer page error", side, stage, category, frame || "no bundle frame");
+      errors.push(category);
+    };
+    page.on("pageerror", recordError("sender"));
+    const attempts = [];
+    await page.route("**/api/message/send", async route => {
+      attempts.push(route.request().postDataJSON());
+      if (attempts.length === 1) {
+        await route.fulfill({ status: 503, contentType: "text/plain", body: "Temporary delivery failure" });
+      } else {
+        await route.continue();
+      }
+    });
+    await page.goto(path, { waitUntil: "networkidle" });
+    const editor = page.locator('textarea[aria-label^="Message "]');
+    const marker = "Delivery  " + randomUUID();
+    stage = "draft";
+    await editor.fill(marker);
+    const send = page.getByRole("button", {name: "Send message", exact: true});
+    const response = () => page.waitForResponse(res => new URL(res.url()).pathname === "/api/message/send");
+    const [failed] = await Promise.all([response(), send.click()]);
+    assert.equal(failed.status(), 503);
+    stage = "resubmit";
+    await page.locator('textarea[aria-label^="Message "]:enabled').waitFor();
+    assert.equal(await editor.inputValue(), marker);
+    const [accepted] = await Promise.all([response(), editor.press("Enter")]);
+    assert.equal(accepted.status(), 200);
+    const saved = await accepted.json();
+    assert.equal(attempts.length, 2);
+    assert.equal(attempts[0].expectedSenderId, sender.id);
+    assert.ok(attempts[0].requestId);
+    assert.deepEqual(attempts[0], attempts[1]);
+    assert.equal(saved.senderId, sender.id);
+    stage = "single sender copy";
+    const row = '[id="message-' + saved.id + '"]';
+    await page.locator(row).first().waitFor();
+    assert.equal(await page.locator(row).count(), 1);
+    assert.equal(await editor.inputValue(), "");
+    stage = "recipient load";
+    const reader = await openActorPage(browser, recipient);
+    reader.on("pageerror", recordError("recipient"));
+    await reader.goto(path, {waitUntil:"networkidle"});
+    await reader.locator(row).locator("[data-message-body]").waitFor();
+    assert.equal(await reader.locator(row).locator("[data-message-body]").textContent(), marker);
+    stage = "recipient reload";
+    await reader.reload({waitUntil:"networkidle"});
+    await reader.locator(row).locator("[data-message-body]").waitFor();
+    assert.equal(await reader.locator(row).locator("[data-message-body]").textContent(), marker);
+    stage = "durable history";
+    const history = await recipient.client.get("/api/message/history?chatId="+encodeURIComponent(chatId)+"&limit=30");
+    assert.equal(history.status(), 200);
+    assert.equal((await history.json()).messages.filter(item => item.text === marker).length, 1);
+    stage = "uncaught page errors";
+    assert.deepEqual(errors, []);
+    console.log("Composer retry passed", engine.name(), kind);
+  } catch (error) {
+    console.error("Composer failure", engine.name(), kind, stage, error.name);
+    throw error;
+  } finally {
+    await browser.close();
+  }
+}
+
+async function checkAccessibility(owner, moderator, communityId) {
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const pages = await Promise.all([owner, moderator].map(actor => openActorPage(browser, actor)));
+    const errors = [];
+    for (const page of pages) page.on("pageerror", error => errors.push(error.name));
+    await auditScreens(origin, communityId, ...pages);
+    assert.deepEqual(errors, [], "uncaught accessibility journey errors");
+  } finally {
+    await Promise.all(browser.contexts().map(context => context.close()));
+    await browser.close();
+  }
+}
+
+async function runCommunityJourney(owner, member, outsider, community, groupIds) {
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const actors = await Promise.all([owner, member, outsider].map(async account => ({
+      page: await openActorPage(browser, account),
+    })));
+    const errors = [];
+    for (const actor of actors) actor.page.on("pageerror", error => errors.push(error.name));
+    await verifyCommunityJourney({
+      base: origin, admin: actors[0], member: actors[1], outsider: actors[2],
+      community, groupIds, marker: "CI " + randomUUID().slice(0, 8),
+    });
+    assert.deepEqual(errors, [], "uncaught community browser errors");
+  } catch (error) {
+    console.error("Community browser check:", error.message.split("\n")[0],
+      error.stack?.split("\n").find(line => line.includes("community-journey.cjs")));
+    throw error;
+  } finally {
+    await Promise.all(browser.contexts().map(context => context.close()));
+    await browser.close();
+  }
+}
+
+async function verifyChatDownload(account, chat, messageId, downloadPath, expectedBytes) {
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const page = await openActorPage(browser, account);
     const errors = [];
     page.on("pageerror", error => errors.push(error.name));
     const response = await page.goto("/dashboard/chats/" + encodeURIComponent(chat), { waitUntil: "domcontentloaded" });
@@ -31,6 +200,7 @@ async function verifyChatDownload(account, chat, messageId, downloadPath, expect
     assert.deepEqual(errors, [], "uncaught errors on the group chat page");
     console.log("Browser attachment passed: signed-in group chat, filename and exact downloaded bytes.");
   } finally {
+    await Promise.all(browser.contexts().map(context => context.close()));
     await browser.close();
   }
 }
@@ -41,6 +211,26 @@ async function main() {
   assert.equal(process.env.UPSTASH_REDIS_REST_URL, redisUrl);
   assert.equal(process.env.REDIS_KEY_PREFIX, prefix);
   const db = new Redis({ url: redisUrl, token: process.env.UPSTASH_REDIS_REST_TOKEN });
+  const { fixture, configuration } = require("./staging-fixtures.cjs");
+  assert.throws(() => configuration({ ...process.env, GITHUB_REF: "refs/heads/main" }));
+  const suffix = randomUUID().replaceAll("-", "");
+  const qa = await fixture(db, prefix, "admin", suffix);
+  const refreshed = await fixture(db, prefix, "admin", suffix);
+  assert.equal(refreshed.id, qa.id);
+  assert.ok(refreshed.password !== qa.password);
+  const saved = await db.get(prefix + "user:" + qa.id);
+  assert.ok(await bcrypt.compare(refreshed.password, saved.password));
+  assert.equal(saved.auth.sessionVersion, 1);
+  const unrelated = qa.email.replace("qa-admin-", "qa-member-");
+  await db.set(prefix + "user:email:" + unrelated, qa.id);
+  await assert.rejects(fixture(db, prefix, "member", suffix), /Refusing to change/);
+  assert.ok((await db.get(prefix + "user:" + qa.id)).password === saved.password);
+  await db.set(prefix + "user:" + qa.id, { ...saved, suspendedAt: Date.now() });
+  await assert.rejects(fixture(db, prefix, "admin", suffix), /Refusing to change/);
+  await db.srem(prefix + "users", qa.id);
+  await db.del(prefix + "user:" + qa.id, prefix + "user:email:" + qa.email,
+    prefix + "user:email:" + unrelated, prefix + "qa:v1:" + qa.email);
+  console.log("Fixture ownership and credential rotation checks passed.");
   const contexts = [];
   async function check(response, expected, label) {
     const result = await response;
@@ -71,7 +261,7 @@ async function main() {
       }), 200, role + " credentials");
       const session = await (await check(client.get("/api/auth/session"), 200, role + " session")).json();
       assert.ok(session.user?.id === id && !session.user.mfaPending && session.user.isSuperAdmin === moderator, role + " session identity");
-      return { id, client, authenticate };
+      return { id, client, authenticate, label: role };
     }
   }
 
@@ -79,18 +269,33 @@ async function main() {
     assert.equal(await db.ping(), "PONG");
     const member = await login("member");
     const outsider = await login("outsider");
-    const gid = randomUUID();
     const owner = await login("owner");
     const moderator = await login("moderator");
-    const creator = owner.id;
-    const group = { id: gid, name: "CI group", creatorId: creator, adminIds: [creator], memberIds: [creator, member.id] };
-    await db.sadd(prefix + "user:" + creator + ":groups", gid);
-    await db.set(prefix + "group:" + gid, group);
-    await db.sadd(prefix + "group:" + gid + ":members", ...group.memberIds);
-    await db.sadd(prefix + "user:" + member.id + ":groups", gid);
+    const post = async (account, path, data, status) =>
+      (await check(account.client.post(path, { data }), status, "POST " + path)).json();
+    assert.ok(!process.env.PUSHER_APP_SECRET, "realtime delivery must be disabled in this smoke server");
+    const { group } = await post(owner, "/api/group/create", {
+      name: "CI group", memberIds: [member.id],
+    }, 201);
+    const gid = group.id;
+    assert.deepEqual([...group.memberIds].sort(), [owner.id, member.id].sort());
     const chat = "group--" + gid;
-    const message = { id: randomUUID(), senderId: creator, receiverId: chat, text: "CI history fixture", timestamp: Date.now() };
-    await db.zadd(prefix + "chat:" + chat + ":messages", { score: message.timestamp, member: message });
+
+    // Send through the real route, including an identical retry and a conflicting retry.
+    async function sendWithRetry(chatId) {
+      const path = "/api/message/send";
+      const data = { chatId, text: "CI history fixture", requestId: randomUUID() };
+      const saved = await post(member, path, data, 200);
+      assert.ok(saved.id);
+      assert.equal((await post(member, path, data, 200)).id, saved.id);
+      await check(member.client.post(path, { data: { ...data, text: "Changed" } }), 409, "conflicting send retry");
+      const key = prefix + "chat:" + chatId;
+      assert.equal(await db.zcard(key + ":messages"), 1, "single persisted message");
+      assert.equal(await db.zcard(key + ":delivery:outbox"), 1, "single delivery awaiting retry");
+      assert.equal(Number(await db.hget(prefix + "user:" + owner.id + ":unread", chatId)), 1);
+      return saved;
+    }
+    const message = await sendWithRetry(chat);
     const roster = "/api/group/" + gid + "/members";
     const history = "/api/message/history?chatId=" + chat + "&limit=10";
     const get = async (account, path) => (await check(account.client.get(path), 200, path)).json();
@@ -103,8 +308,16 @@ async function main() {
     assert.equal(messages.length, 1);
     assert.equal(messages[0].id, message.id);
     for (const path of [roster, history]) await check(outsider.client.get(path), 403, "outsider " + path);
-    const post = async (account, path, data, status) =>
-      (await check(account.client.post(path, { data }), status, "POST " + path)).json();
+    await db.sadd(prefix + "user:" + owner.id + ":friends", member.id);
+    await db.sadd(prefix + "user:" + member.id + ":friends", owner.id);
+    const direct = [owner.id, member.id].sort().join("--");
+    const directMessage = await sendWithRetry(direct);
+    const directHistory = "/api/message/history?chatId=" + direct + "&limit=10";
+    assert.equal((await get(owner, directHistory)).messages[0].id, directMessage.id);
+    for (const account of [outsider, moderator]) {
+      await check(account.client.get(directHistory), 403, "private direct history");
+    }
+    console.log("Delivery fallback passed: group creation, group and direct sends, retries, unread counts and outboxes.");
     const create = { name: "CI community", groupIds: [gid] };
     await post(member, "/api/community", create, 403);
     const { community } = await post(owner, "/api/community", create, 201);
@@ -161,7 +374,6 @@ async function main() {
     console.log("Community smoke passed: broadcast retries, group history, durable notifications and scoped acknowledgement.");
 
     // Missing Pusher credentials must not turn a committed creation into HTTP 500.
-    assert.ok(!process.env.PUSHER_APP_SECRET);
     const groupsPath = "/api/community/" + community.id + "/groups";
     const details = { name: "Second CI group", memberIds: [member.id] };
     await post(member, groupsPath, details, 403);
@@ -170,6 +382,24 @@ async function main() {
     assert.deepEqual((await get(owner, "/api/community")).communities[0].groupIds.sort(), [gid, linked.id].sort());
     await check(outsider.client.get("/api/group/" + linked.id + "/members"), 403, "linked group isolation");
     const linkedChat = "group--" + linked.id;
+
+    await runCommunityJourney(owner, member, outsider, community, [gid, linked.id]);
+    await runSoak({ admin: owner, member, outsider }, gid, 30, async (actor, route) => {
+      const response = await actor.client.get(route, { timeout: 15000 });
+      const status = response.status();
+      await response.dispose();
+      return status;
+    });
+
+    await checkAccessibility(owner, moderator, community.id);
+    await check(owner.client.post("/api/message/send", {data: {
+      text: "Wrong session", chatId: chat, requestId: randomUUID(), expectedSenderId: member.id,
+    }}), 412, "stale browser account");
+    await verifyOfflineOwnership(owner, member, chat);
+    for (const engine of [chromium, firefox, webkit]) {
+      await verifyComposer(engine, member, owner, direct, "direct");
+      await verifyComposer(engine, owner, member, chat, "group");
+    }
 
     // Route the real Blob SDK's PUT to a loopback-only receiver. The existing
     // download fixture serves the exact bytes captured here.
@@ -306,6 +536,6 @@ async function main() {
 }
 
 main().catch(error => {
-  console.error("Authenticated smoke failed:", error.name, error.code === "ERR_ASSERTION" ? error.message.split("\n")[0] : error.stack?.split("\n").find(line => line.includes("authenticated-smoke.cjs")));
+  console.error("Authenticated smoke failed:", error.name, error.code === "ERR_ASSERTION" ? error.message.split("\n")[0] : error.stack?.split("\n").find(line => /scripts\/(?:authenticated-smoke|authenticated-accessibility)\.cjs:\d+/.test(line)));
   process.exitCode = 1;
 });
