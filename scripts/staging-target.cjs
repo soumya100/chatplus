@@ -21,7 +21,7 @@ function validateStagingOrigin(env = process.env) {
 
 function protectionHeaders(env = process.env) {
   const secret = env.VERCEL_AUTOMATION_BYPASS_SECRET;
-  return secret ? {"x-vercel-protection-bypass":secret,"x-vercel-set-bypass-cookie":"true"} : {};
+  return secret ? {"x-vercel-protection-bypass":secret} : {};
 }
 
 async function assertCredentialsOrigin(base, response) {
@@ -30,9 +30,21 @@ async function assertCredentialsOrigin(base, response) {
   assert.equal(providers.credentials?.callbackUrl,base+"/api/auth/callback/credentials","Credentials callback must belong to the selected staging origin");
 }
 
-async function prepareBrowserContext(context, base) {
-  const response = await context.request.get(base+"/api/auth/providers",{headers:protectionHeaders(),maxRedirects:0});
-  await assertCredentialsOrigin(base,{status:response.status(),json:()=>response.json()});
+async function prepareBrowserContext(context, base, env = process.env) {
+  assert.equal(base, validateStagingOrigin(env));
+  const endpoint = base + "/api/auth/providers";
+  const headers = protectionHeaders(env);
+  if (env.VERCEL_AUTOMATION_BYPASS_SECRET) {
+    // Vercel may set the cookie on a redirect. Never forward the header or
+    // follow Location. Playwright persists Set-Cookie in this context's jar.
+    const bootstrap = await context.request.get(endpoint, {
+      headers: { ...headers, "x-vercel-set-bypass-cookie": "true" },
+      maxRedirects: 0
+    });
+    assert.ok([200, 302, 303, 307, 308].includes(bootstrap.status()), "Preview cookie setup failed");
+  }
+  const response = await context.request.get(endpoint, { maxRedirects: 0 });
+  await assertCredentialsOrigin(base, { status: response.status(), json: () => response.json() });
 }
 
 module.exports={validateStagingOrigin,protectionHeaders,assertCredentialsOrigin,prepareBrowserContext,COMMUNITY_ORIGIN};

@@ -5,7 +5,7 @@ const { request } = require("playwright");
 const bcrypt = require("bcryptjs");
 const { freshTotp } = require("./staging-passkey-totp.cjs");
 const { verifyPasskeys } = require("./staging-passkeys-e2e.cjs");
-const { assertCredentialsOrigin, protectionHeaders } = require("./staging-target.cjs");
+const { assertCredentialsOrigin, prepareBrowserContext } = require("./staging-target.cjs");
 
 const base = "http://localhost:3102";
 const prefix = "ci-passkeys:";
@@ -14,8 +14,12 @@ const redis = "http://127.0.0.1:8079";
 async function enrollAuthenticator(base, email, password, id) {
   const client = await request.newContext({ baseURL: base, maxRedirects: 0 });
   try {
-    const providers = await client.get("/api/auth/providers", { headers: base.startsWith("https:") ? protectionHeaders() : {} });
-    await assertCredentialsOrigin(base, { status: providers.status(), json: () => providers.json() });
+    if (base === "http://localhost:3102") {
+      const providers = await client.get("/api/auth/providers");
+      await assertCredentialsOrigin(base, { status: providers.status(), json: () => providers.json() });
+    } else {
+      await prepareBrowserContext({ request: client }, base);
+    }
     const { csrfToken } = await (await client.get("/api/auth/csrf")).json();
     const login = await client.post("/api/auth/callback/credentials", {
       form: { csrfToken, email, password, callbackUrl: base + "/dashboard", json: "true" },

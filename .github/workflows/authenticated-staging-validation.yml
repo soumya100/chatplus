@@ -54,7 +54,6 @@ jobs:
     timeout-minutes: 20
     env:
       CHATAPP_STAGING_URL: ${{ vars.CHATAPP_STAGING_URL }}
-      VERCEL_AUTOMATION_BYPASS_SECRET: ${{ secrets.VERCEL_AUTOMATION_BYPASS_SECRET }}
       CHATAPP_STAGING_CONFIRMATION: ${{ inputs.confirm_staging }}
       CHATAPP_TEST_GROUP_ID: ${{ vars.CHATAPP_TEST_GROUP_ID }}
       CHATAPP_TEST_SECOND_GROUP_ID: ${{ vars.CHATAPP_TEST_SECOND_GROUP_ID }}
@@ -95,6 +94,7 @@ jobs:
       - name: Provision dedicated staging accounts and group
         if: inputs.provision_fixtures && github.ref == 'refs/heads/staging'
         env:
+          VERCEL_AUTOMATION_BYPASS_SECRET: ${{ secrets.VERCEL_AUTOMATION_BYPASS_SECRET }}
           CHATAPP_E2EE_REDIS_PREFIX: ${{ vars.CHATAPP_E2EE_REDIS_PREFIX }}
           CHATAPP_E2EE_REDIS_REST_URL: ${{ secrets.CHATAPP_STAGING_REDIS_URL }}
           PROVISION_ENCRYPTION_USERS: ${{ inputs.validate_e2ee }}
@@ -131,6 +131,7 @@ jobs:
 
       - name: Run authenticated community and SuperAdmin accessibility audit
         env:
+          VERCEL_AUTOMATION_BYPASS_SECRET: ${{ secrets.VERCEL_AUTOMATION_BYPASS_SECRET }}
           NODE_PATH: ${{ runner.temp }}/npm-global/lib/node_modules
         run: |
           export NODE_PATH="$(npm root -g)"
@@ -138,17 +139,21 @@ jobs:
 
       - name: Run authenticated cross-group community browser tests
         env:
+          VERCEL_AUTOMATION_BYPASS_SECRET: ${{ secrets.VERCEL_AUTOMATION_BYPASS_SECRET }}
           CHATAPP_ISOLATED_BLOB: ${{ inputs.isolated_blob }}
         run: |
           export NODE_PATH="$(npm root -g)"
           node scripts/staging-community-e2e.cjs
 
       - name: Run authenticated authorization, SuperAdmin, session and soak checks
+        env:
+          VERCEL_AUTOMATION_BYPASS_SECRET: ${{ secrets.VERCEL_AUTOMATION_BYPASS_SECRET }}
         run: node scripts/staging-validation.cjs
 
       - name: Test passkeys with two temporary staging accounts, with and without MFA
         if: inputs.validate_passkeys && inputs.provision_fixtures
         env:
+          VERCEL_AUTOMATION_BYPASS_SECRET: ${{ secrets.VERCEL_AUTOMATION_BYPASS_SECRET }}
           CHATAPP_E2EE_REDIS_PREFIX: ${{ vars.CHATAPP_E2EE_REDIS_PREFIX }}
           CHATAPP_E2EE_REDIS_REST_URL: ${{ secrets.CHATAPP_STAGING_REDIS_URL }}
           CHATAPP_FIXTURE_REDIS_TOKEN: ${{ secrets.CHATAPP_FIXTURE_REDIS_TOKEN }}
@@ -159,6 +164,7 @@ jobs:
       - name: Run dedicated passkey registration and revocation journey
         if: inputs.validate_passkeys && !inputs.provision_fixtures
         env:
+          VERCEL_AUTOMATION_BYPASS_SECRET: ${{ secrets.VERCEL_AUTOMATION_BYPASS_SECRET }}
           CHATAPP_PASSKEY_TEST_EMAIL: ${{ secrets.CHATAPP_PASSKEY_TEST_EMAIL }}
           CHATAPP_PASSKEY_TEST_PASSWORD: ${{ secrets.CHATAPP_PASSKEY_TEST_PASSWORD }}
         run: |
@@ -172,6 +178,7 @@ jobs:
       - name: Run dedicated MFA-enabled passkey journey
         if: inputs.validate_passkeys && !inputs.provision_fixtures
         env:
+          VERCEL_AUTOMATION_BYPASS_SECRET: ${{ secrets.VERCEL_AUTOMATION_BYPASS_SECRET }}
           CHATAPP_PASSKEY_TEST_EMAIL: ${{ secrets.CHATAPP_PASSKEY_MFA_TEST_EMAIL }}
           CHATAPP_PASSKEY_TEST_PASSWORD: ${{ secrets.CHATAPP_PASSKEY_MFA_TEST_PASSWORD }}
           CHATAPP_PASSKEY_TEST_TOTP_SECRET: ${{ secrets.CHATAPP_PASSKEY_MFA_TEST_TOTP_SECRET }}
@@ -189,6 +196,7 @@ jobs:
       - name: Run dedicated authenticated E2EE message journey
         if: inputs.validate_e2ee
         env:
+          VERCEL_AUTOMATION_BYPASS_SECRET: ${{ secrets.VERCEL_AUTOMATION_BYPASS_SECRET }}
           CHATAPP_E2EE_CONFIRMATION: dedicated-e2ee-fixtures
           CHATAPP_E2EE_VALIDATE_SAS: ${{ inputs.validate_sas }}
           CHATAPP_E2EE_ALICE_EMAIL: ${{ secrets.CHATAPP_E2EE_ALICE_EMAIL }}
