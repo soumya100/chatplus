@@ -36,7 +36,7 @@ async function main(scenario) {
     page.on("response", response => {
       const path = new URL(response.url()).pathname;
       if (path.startsWith("/api/e2ee/") && !response.ok()) {
-        console.log("Encryption API status", role, response.status());
+        console.log("Encryption API status", role, response.status(), /^\/api\/e2ee\/[a-z-]+$/.test(path) ? path : "other");
       }
     });
     page.on("pageerror", error => console.log("Encryption browser error", role, error.name));

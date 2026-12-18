@@ -53,14 +53,14 @@ const DashboardLayout: FC<DashBoardLayoutProps> = ({
           <li><ChatList friends={friends} sessionId={sessionId} initialUnreadCounts={initialUnreadCounts} /></li>
           <li>
             <div className="text-xs font-semibold leading-6 text-gray-400 dark:text-zinc-500 uppercase tracking-wider">Overview</div>
-            <ul role='list' className='mt-2 space-y-2'>
+            <div className='mt-2 space-y-2'>
               <Link href='/dashboard/ai' aria-current={isActiveRoute('/dashboard/ai') ? 'page' : undefined} className={navClass('/dashboard/ai')}><Sparkles size={16}/><span>AI Assistant</span></Link>
               <Link href='/dashboard/communities' aria-current={isActiveRoute('/dashboard/communities') ? 'page' : undefined} className={navClass('/dashboard/communities')}><Network size={16} /><span>Communities</span></Link>
               <Link href='/dashboard/security' aria-current={isActiveRoute('/dashboard/security') ? 'page' : undefined} className={navClass('/dashboard/security')}><KeyRound size={16} /><span>Security &amp; Login</span></Link>
               {isSuperAdmin && <Link href='/dashboard/superadmin' aria-current={isActiveRoute('/dashboard/superadmin') ? 'page' : undefined} className={navClass('/dashboard/superadmin')}><ShieldCheck size={16}/><span>SuperAdmin</span></Link>}
               <Button onClick={handleModalStateOpen} className='flex gap-3 items-center w-full justify-start px-3 py-2 text-sm'><UserPlus size={16} /><span>Add Friend</span></Button>
               <Button onClick={() => setOpenGroupModal(true)} variant='ghost' className='flex gap-3 items-center w-full justify-start px-3 py-2 text-sm border border-dashed border-gray-300 dark:border-zinc-700 hover:border-indigo-500 hover:text-indigo-600 dark:hover:text-indigo-400'><Users size={16} /><span>Create Group</span></Button>
-            </ul>
+            </div>
           </li>
           <li><FriendRequestsSideBarOption initialUnseenFriendRequests={unseenFriendRequests} sessionId={sessionId} /></li>
           <li className="-mx-6 mt-auto flex items-center border-t border-gray-200 dark:border-zinc-800 overflow-hidden">

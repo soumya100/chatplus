@@ -152,6 +152,9 @@ async function verifySas(alice,bob,base){
     });
     assert.equal(blocked,true,"Concurrent tab cannot acquire the live account lock");
   }finally{await competing.close();}
+  // Each ceremony performs many authenticated directory and signature checks.
+  // Start distinct scenarios in separate rate-limit windows without retrying actions.
+  const nextWindow = () => new Promise(resolve => setTimeout(resolve, 61000));
   const negativeFlow=await compareFlow();
   await advance(a,"Values do not match","Verification cancelled");
   await advance(b,"Refresh verification","Verification cancelled");
@@ -160,6 +163,7 @@ async function verifySas(alice,bob,base){
     assert.equal(await panel(page).getByText("Native SDK verification completed",{exact:true}).count(),0);
   }
   await closePair();
+  await nextWindow();
   await openPair();
   const positiveFlow=await compareFlow();
   assert.notEqual(positiveFlow,negativeFlow,"Fresh verification must not reuse cancelled transaction ID");
@@ -174,6 +178,7 @@ async function verifySas(alice,bob,base){
   if(await button(b,"Refresh verification").isVisible())await press(b,"Refresh verification");
   await status(b,"Native SDK verification completed");
   await closePair();
+  await nextWindow();
   // An aborted read is safe to simulate after terminal drain: it never
   // mutates the handshake. The controller must close rather than auto-retry.
   await openPair();
@@ -407,7 +412,7 @@ async function runJourney(base,redis,prefix,authenticate,scenario="staging"){
   } catch (error) {
     if (base === "http://localhost:3102") {
       // Map only known static messages to source lines. Never print page contents.
-      const files = ["src/lib/e2ee/browser-enrollment.ts", "src/components/security/EncryptionDeviceSettings.tsx", "src/components/security/ExperimentalSasDialog.tsx"];
+      const files = ["src/lib/e2ee/browser-enrollment.ts", "src/components/security/EncryptionDeviceSettings.tsx", "src/components/security/ExperimentalSasDialog.tsx", "src/lib/e2ee/device-event-contract.ts", "src/lib/e2ee/message-contract.ts"];
       const sources = files.map(file => require("node:fs").readFileSync(file, "utf8").split("\n"));
       for (const actor of [alice,bob]) {
         if (!actor) continue;
@@ -415,7 +420,10 @@ async function runJourney(base,redis,prefix,authenticate,scenario="staging"){
         for (const value of alerts) {
           if (!value.trim()) continue;
           const locations = sources.map(lines => lines.findIndex(line => line.includes(JSON.stringify(value.trim()))) + 1);
-          console.error("Encryption UI alert source lines", locations);
+          console.error("Encryption UI alert source lines", locations, {
+            wasm: /pointer|moved value|wasm|memory access|borrow|recursive use/i.test(value),
+            schema: /invalid_type|invalid_format|unrecognized_keys|invalid_value|invalid_string|too_small|too_big/.test(value)
+          });
         }
       }
     }

@@ -796,7 +796,8 @@ export async function shareExperimentalRoomKey(accountId: string, target: string
         if(!d.isLocallyTrusted())throw new Error("Native sibling trust failed.")
       }
     }
-    const users=[new sdk.UserId(directory.user),...(ownSnapshot.length?[new sdk.UserId(ownUser)]:[])]
+    // The WASM bridge consumes UserId wrappers passed in an array.
+    const recipients = () => [new sdk.UserId(directory.user), ...(ownSnapshot.length ? [new sdk.UserId(ownUser)] : [])]
     await pruneJournal()
     const generation=directory.context.generation
     const prepared=directPreparation?await directPreparationContext(machine,scope,identity,accountId,version,target,generation):null
@@ -861,7 +862,7 @@ export async function shareExperimentalRoomKey(accountId: string, target: string
           })
         }
       }
-      if (await machine.getMissingSessions(users)) throw new Error("Prepare peer and sibling sessions before exchanging a test room key.")
+      if (await machine.getMissingSessions(recipients())) throw new Error("Prepare peer and sibling sessions before exchanging a test room key.")
       signal?.throwIfAborted()
       const room = new sdk.RoomId(roomId)
       if(!activeRoom&&decision!=="restart")await readinessMaintenance(machine,scope,accountId,version,identity,target,generation,"invalidate")
@@ -874,7 +875,7 @@ export async function shareExperimentalRoomKey(accountId: string, target: string
       settings.historyVisibility = sdk.HistoryVisibility.Joined
       settings.sharingStrategy = sdk.CollectStrategy.onlyTrustedDevices()
       settings.rotationPeriodMessages = BigInt(100)
-      const requests = await machine.shareRoomKey(room,users,settings)
+      const requests = await machine.shareRoomKey(room,recipients(),settings)
       if (requests.some(request => request.type !== sdk.RequestType.ToDevice)) throw new Error("Unexpected SDK request type.")
       const packets = validateMultiAccountRoomKeyPackets(requests,identity.curve25519,[...snapshot.map(d=>({...d,user:directory.user})),...ownSnapshot.map(d=>({...d,user:ownUser}))])
       const createdAt = Date.now()
