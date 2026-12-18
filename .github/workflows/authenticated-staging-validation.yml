@@ -146,8 +146,18 @@ jobs:
       - name: Run authenticated authorization, SuperAdmin, session and soak checks
         run: node scripts/staging-validation.cjs
 
+      - name: Test passkeys with two temporary staging accounts, with and without MFA
+        if: inputs.validate_passkeys && inputs.provision_fixtures
+        env:
+          CHATAPP_E2EE_REDIS_PREFIX: ${{ vars.CHATAPP_E2EE_REDIS_PREFIX }}
+          CHATAPP_E2EE_REDIS_REST_URL: ${{ secrets.CHATAPP_STAGING_REDIS_URL }}
+          CHATAPP_FIXTURE_REDIS_TOKEN: ${{ secrets.CHATAPP_FIXTURE_REDIS_TOKEN }}
+        run: |
+          export NODE_PATH="$(npm root -g)"
+          node scripts/staging-passkey-fixtures.cjs
+
       - name: Run dedicated passkey registration and revocation journey
-        if: inputs.validate_passkeys
+        if: inputs.validate_passkeys && !inputs.provision_fixtures
         env:
           CHATAPP_PASSKEY_TEST_EMAIL: ${{ secrets.CHATAPP_PASSKEY_TEST_EMAIL }}
           CHATAPP_PASSKEY_TEST_PASSWORD: ${{ secrets.CHATAPP_PASSKEY_TEST_PASSWORD }}
@@ -160,7 +170,7 @@ jobs:
           node scripts/staging-passkeys-e2e.cjs
 
       - name: Run dedicated MFA-enabled passkey journey
-        if: inputs.validate_passkeys
+        if: inputs.validate_passkeys && !inputs.provision_fixtures
         env:
           CHATAPP_PASSKEY_TEST_EMAIL: ${{ secrets.CHATAPP_PASSKEY_MFA_TEST_EMAIL }}
           CHATAPP_PASSKEY_TEST_PASSWORD: ${{ secrets.CHATAPP_PASSKEY_MFA_TEST_PASSWORD }}

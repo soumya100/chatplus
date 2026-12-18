@@ -14,7 +14,7 @@ async function main() {
   return verifyPasskeys({ base, email, password, expectMfa, totpSecret });
 }
 
-async function verifyPasskeys({ base, email, password, expectMfa, totpSecret, lastCounter = -1 }) {
+async function verifyPasskeys({ base, email, password, expectMfa, totpSecret, expectedId, lastCounter = -1 }) {
   if (expectMfa) {
     assert.ok(totpSecret, "Dedicated MFA fixture requires an authenticator secret");
     totpAt(totpSecret, 1); // Validate the fixture configuration without logging it.
@@ -70,6 +70,7 @@ async function verifyPasskeys({ base, email, password, expectMfa, totpSecret, la
     else await page.waitForURL("**/dashboard**", { timeout: 30000 });
     const session = await readSession();
     assert.ok(session.user?.id && !session.user.mfaPending, "Fixture must have a full session");
+    if (expectedId) assert.ok(session.user.id === expectedId, "Unexpected passkey account");
     return session.user.id;
   }
   async function signOut() {
@@ -190,6 +191,6 @@ async function verifyPasskeys({ base, email, password, expectMfa, totpSecret, la
 // Playwright error call logs can contain typed credentials and TOTP values.
 module.exports = { verifyPasskeys };
 if (require.main === module) main().catch(error => {
-  console.error("Passkey staging E2E failed:", error.code === "ERR_ASSERTION" ? error.message : error.name);
+  console.error("Passkey staging E2E failed:", error.name);
   process.exitCode = 1;
 });
