@@ -1,6 +1,6 @@
 "use client"
 
-import { useCallback, useEffect, useState } from "react"
+import { useCallback, useEffect, useRef, useState } from "react"
 import { ShieldCheck, Smartphone, Loader2, RefreshCw } from "lucide-react"
 import { QRCodeSVG } from "qrcode.react"
 import { useSession } from "next-auth/react"
@@ -107,12 +107,19 @@ function SessionEncryptionDeviceSettings({sessionIdentity}:{sessionIdentity:stri
     void load().catch(() => { setError("Unable to load encryption devices."); setLoaded(true) })
   }, [load])
 
+  const lastMaintenance = useRef({ device: "", started: 0 })
   useEffect(() => {
     if (!distributionEnabled || !accountId || !localIdentity || busy) return
     let active = true
     let running = false
     const sync = async () => {
       if (running || document.visibilityState !== "visible") return
+      // Ending a foreground operation must not immediately reacquire the
+      // device lock ahead of the next user action (especially opening SAS).
+      const device = JSON.stringify([accountId, localIdentity.deviceId])
+      const started = Date.now()
+      if (lastMaintenance.current.device === device && started - lastMaintenance.current.started < 120000) return
+      lastMaintenance.current = { device, started }
       running = true
       try {
         const result = await replenishBrowserKeys(accountId)

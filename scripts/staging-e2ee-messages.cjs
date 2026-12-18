@@ -404,6 +404,22 @@ async function runJourney(base,redis,prefix,authenticate,scenario="staging"){
     await click(alice.page,"Encrypt and send test message");
     await waitText(alice.page,/Experimental message operation failed/);
     console.log("PASS: authenticated independent browsers, encrypted storage, lost-response retry, replay and outsider rejection, reload decryption, session rotation and revocation.");
+  } catch (error) {
+    if (base === "http://localhost:3102") {
+      // Map only known static messages to source lines. Never print page contents.
+      const files = ["src/lib/e2ee/browser-enrollment.ts", "src/components/security/EncryptionDeviceSettings.tsx", "src/components/security/ExperimentalSasDialog.tsx"];
+      const sources = files.map(file => require("node:fs").readFileSync(file, "utf8").split("\n"));
+      for (const actor of [alice,bob]) {
+        if (!actor) continue;
+        const alerts = await actor.page.getByRole("alert").allTextContents().catch(() => []);
+        for (const value of alerts) {
+          if (!value.trim()) continue;
+          const locations = sources.map(lines => lines.findIndex(line => line.includes(JSON.stringify(value.trim()))) + 1);
+          console.error("Encryption UI alert source lines", locations);
+        }
+      }
+    }
+    throw error;
   }finally{
     try{await revokeCreated(alice,base);}finally{
       try{await revokeCreated(bob,base);}finally{await browser.close();}
