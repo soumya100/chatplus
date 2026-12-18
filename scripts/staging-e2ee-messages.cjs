@@ -90,8 +90,9 @@ async function verifySas(alice,bob,base){
     const error = panel(page).getByRole("alert");
     if (await error.isVisible()) {
       const detail = await error.innerText();
-      const known = ["Native verification rejected the transaction.", "Verification transport rejected the request. Start a new session after expiry.", "Native verification did not establish local device trust.", "Invalid verification acknowledgement.", "Unexpected native verification flow.", "Verification transaction expired or invalidated.", "Unexpected verification receipt."];
+      const known = ["Verification identity changed.", "No confirmed native verification for final packet.", "Native verification did not complete.", "Native verification rejected the transaction.", "Verification transport rejected the request. Start a new session after expiry.", "Native verification did not establish local device trust.", "Invalid verification acknowledgement.", "Unexpected native verification flow.", "Verification transaction expired or invalidated.", "Unexpected verification receipt."];
       console.error("Verification stopped during", name, known.includes(detail) ? detail : "unclassified verification error");
+      throw new Error("Verification action failed");
     }
     await status(page,next);
   }
