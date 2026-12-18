@@ -7,12 +7,12 @@ const baseUrl = validateStagingOrigin();
 const email = process.env.CHATAPP_TEST_SUPERADMIN_EMAIL;
 const password = process.env.CHATAPP_TEST_SUPERADMIN_PASSWORD;
 const communityId = process.env.CHATAPP_TEST_COMMUNITY_ID;
-async function login(page) {
+async function login(page, accountEmail, accountPassword) {
   await page.goto(baseUrl + "/login", { waitUntil: "networkidle" });
   assert.equal(new URL(page.url()).origin, baseUrl, "Refusing to enter credentials after a cross-origin redirect");
-  await page.locator("#login-email").fill(email);
-  await page.locator("#login-password").fill(password);
-  await page.locator('button[type="submit"]').click();
+  await page.locator("#login-email").fill(accountEmail);
+  await page.locator("#login-password").fill(accountPassword);
+  await page.getByRole("button", { name:"Sign In with Password", exact:true }).click();
   await page.waitForURL(url => url.origin === baseUrl && url.pathname.startsWith("/dashboard"), { timeout: 30000 });
 }
 
@@ -29,9 +29,13 @@ async function main() {
   page.on("pageerror", error => pageErrors.push(error.message));
 
   try {
-    await login(page);
-
-    await auditScreens(baseUrl, communityId, page, page);
+    const owner = await browser.newContext();
+    await prepareBrowserContext(owner, baseUrl);
+    const ownerPage = await owner.newPage();
+    ownerPage.on("pageerror", error => pageErrors.push(error.name));
+    await login(ownerPage, process.env.CHATAPP_TEST_ADMIN_EMAIL, process.env.CHATAPP_TEST_ADMIN_PASSWORD);
+    await login(page, email, password);
+    await auditScreens(baseUrl, communityId, ownerPage, page);
     assert.deepEqual(pageErrors, [], "Authenticated admin screens must not throw uncaught browser errors");
   } finally {
     await browser.close();
@@ -39,6 +43,6 @@ async function main() {
 }
 
 main().catch(error => {
-  console.error("Authenticated staging accessibility audit failed:", error);
+  console.error("Authenticated staging accessibility audit failed:", error.name);
   process.exitCode = 1;
 });

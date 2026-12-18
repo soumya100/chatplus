@@ -3,6 +3,11 @@ name: Authenticated staging security and soak validation
 on:
   workflow_dispatch:
     inputs:
+      isolated_blob:
+        description: "Confirm staging uses a separate Blob store before live attachment writes"
+        required: false
+        default: false
+        type: boolean
       provision_fixtures:
         description: "Create or refresh only managed staging accounts and discover their group IDs"
         required: false
@@ -92,6 +97,7 @@ jobs:
         env:
           CHATAPP_E2EE_REDIS_PREFIX: ${{ vars.CHATAPP_E2EE_REDIS_PREFIX }}
           CHATAPP_E2EE_REDIS_REST_URL: ${{ secrets.CHATAPP_STAGING_REDIS_URL }}
+          PROVISION_ENCRYPTION_USERS: ${{ inputs.validate_e2ee }}
           CHATAPP_FIXTURE_REDIS_TOKEN: ${{ secrets.CHATAPP_FIXTURE_REDIS_TOKEN }}
         run: node scripts/staging-fixtures.cjs
 
@@ -131,6 +137,8 @@ jobs:
           node scripts/staging-accessibility.cjs
 
       - name: Run authenticated cross-group community browser tests
+        env:
+          CHATAPP_ISOLATED_BLOB: ${{ inputs.isolated_blob }}
         run: |
           export NODE_PATH="$(npm root -g)"
           node scripts/staging-community-e2e.cjs
@@ -186,4 +194,12 @@ jobs:
           set -euo pipefail
           test "$GITHUB_REF_NAME" = "staging"
           export NODE_PATH="$(npm root -g)"
+          if [ "${{ inputs.provision_fixtures }}" = "true" ]; then
+            for role in ALICE BOB OUTSIDER; do
+              for field in EMAIL PASSWORD; do
+                key="CHATAPP_TEST_E2EE_${role}_${field}"
+                export "CHATAPP_E2EE_${role}_${field}=${!key}"
+              done
+            done
+          fi
           node scripts/staging-e2ee-messages.cjs

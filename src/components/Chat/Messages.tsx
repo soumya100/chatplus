@@ -1037,7 +1037,7 @@ const Messages: FC<MessagesProps> = ({
                     <>
                       {message.text && message.featureType !== 'announcement' && (
                         <p className='break-words text-sm'>
-                          {message.text}
+                          <span data-message-body className="whitespace-pre-wrap">{message.text}</span>
                           {message.isEdited && !message.isDeleted && (
                             <span className='ml-1.5 text-[0.65rem] opacity-75'>(edited)</span>
                           )}

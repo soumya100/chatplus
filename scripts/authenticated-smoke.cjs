@@ -94,7 +94,7 @@ async function verifyComposer(engine, sender, recipient, chatId, kind) {
     });
     await page.goto(path, { waitUntil: "networkidle" });
     const editor = page.locator('textarea[aria-label^="Message "]');
-    const marker = "Delivery " + randomUUID();
+    const marker = "Delivery  " + randomUUID();
     stage = "draft";
     await editor.fill(marker);
     const send = page.getByRole("button", {name: "Send message", exact: true});
@@ -121,9 +121,11 @@ async function verifyComposer(engine, sender, recipient, chatId, kind) {
     const reader = await openActorPage(browser, recipient);
     reader.on("pageerror", error => errors.push(error.name));
     await reader.goto(path, {waitUntil:"domcontentloaded"});
-    await reader.locator(row).getByText(marker, {exact:true}).waitFor();
+    await reader.locator(row).locator("[data-message-body]").waitFor();
+    assert.equal(await reader.locator(row).locator("[data-message-body]").textContent(), marker);
     await reader.reload({waitUntil:"domcontentloaded"});
-    await reader.locator(row).getByText(marker, {exact:true}).waitFor();
+    await reader.locator(row).locator("[data-message-body]").waitFor();
+    assert.equal(await reader.locator(row).locator("[data-message-body]").textContent(), marker);
     const history = await recipient.client.get("/api/message/history?chatId="+encodeURIComponent(chatId)+"&limit=30");
     assert.equal(history.status(), 200);
     assert.equal((await history.json()).messages.filter(item => item.text === marker).length, 1);

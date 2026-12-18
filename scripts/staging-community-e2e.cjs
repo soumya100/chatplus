@@ -71,6 +71,10 @@ async function main() {
     }
     const marker = "QA "+randomUUID().slice(0,8);
     await verifyCommunityJourney({ base, admin, member, outsider, community, groupIds, marker });
+    if (process.env.CHATAPP_ISOLATED_BLOB !== "true") {
+      console.warn("::warning::Community polling and RSVP passed. Live attachment writes withheld until separate Blob storage is confirmed.");
+      return;
+    }
     const announcementEndpoint = "/api/community/"+encodeURIComponent(communityId)+"/announcements";
     const attachmentBytes = Buffer.from(marker+" attachment verification\n","utf8");
     const attachmentRequestId = requestId();
@@ -122,4 +126,4 @@ async function main() {
     console.log("Authenticated cross-group poll, RSVP, reload retry, attachment download and authorization checks passed.");
   } finally { await browser.close(); }
 }
-main().catch(error=>{ console.error("Staging community E2E failed:",error.message); process.exitCode=1; });
+main().catch(error=>{ console.error("Staging community E2E failed:",error.name); process.exitCode=1; });

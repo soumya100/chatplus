@@ -28,7 +28,7 @@ return 1`;
 
 async function fixture(db, prefix, role, suffix) {
   assert.match(suffix, /^[a-f0-9]{32}$/);
-  assert.ok(["admin","member","outsider","superadmin"].includes(role));
+  assert.ok(["admin","member","outsider","superadmin","alice","bob","observer"].includes(role));
   assert.ok(prefix === 'ci-smoke:' || prefix === 'staging:');
   const email = "qa-" + role + "-" + suffix + "@example.invalid";
   const marker = prefix + "qa:v1:" + email;
@@ -82,6 +82,24 @@ async function provision() {
         await login(owner,user.email,user.password);
         assert.equal(owner.id,user.id,"Staging application must use the selected database");
       }
+    }
+    if (env.PROVISION_ENCRYPTION_USERS === "true") {
+      const peers = {};
+      for (const [role, label] of [["alice","ALICE"],["bob","BOB"],["observer","OUTSIDER"]]) {
+        const user = await fixture(db, "staging:", role, suffix);
+        peers[role] = user.id;
+        publish("E2EE_"+label+"_EMAIL", user.email);
+        publish("E2EE_"+label+"_PASSWORD", user.password);
+      }
+      assert.equal(new Set(Object.values(peers)).size, 3);
+      for (const [role, id] of Object.entries(peers)) {
+        const friends = await db.smembers("staging:user:"+id+":friends");
+        const expected = role === "alice" ? peers.bob : role === "bob" ? peers.alice : null;
+        assert.ok(friends.every(friend => expected && friend === expected),
+          "Encryption fixtures must not have unrelated contacts");
+      }
+      await db.sadd("staging:user:"+peers.alice+":friends", peers.bob);
+      await db.sadd("staging:user:"+peers.bob+":friends", peers.alice);
     }
     async function api(path, body) {
       const response = await request(owner,path,body ? {
