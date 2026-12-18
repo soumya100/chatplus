@@ -238,6 +238,7 @@ const ChatInput: FC<ChatInputProps> = ({
           setAttachment(previous => previous ? { ...previous, uploaded: uploadRes } : previous)
         }
         mediaPayload = {
+          ...mediaPayload,
           mediaUrl: uploadRes.url,
           mediaType: uploadRes.mediaType,
           fileName: uploadRes.fileName,
@@ -271,6 +272,7 @@ const ChatInput: FC<ChatInputProps> = ({
   }
 
   const enterPress = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return
     if (e.key === 'Escape' && replyingTo) {
       e.preventDefault()
       setPendingRequestId(null)

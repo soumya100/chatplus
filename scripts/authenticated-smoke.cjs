@@ -4,7 +4,7 @@ const { verifyCommunityJourney } = require("./community-journey.cjs");
 const { verifyAttachmentDownload } = require("./verify-attachment-download.cjs");
 const assert = require("node:assert/strict");
 const { randomUUID, randomBytes, createDecipheriv, createHash } = require("node:crypto");
-const { request, chromium } = require("playwright");
+const { request, chromium, firefox, webkit } = require("playwright");
 const bcrypt = require("bcryptjs");
 const { Redis } = require("@upstash/redis");
 
@@ -23,6 +23,118 @@ async function openActorPage(browser, account) {
     await context.routeWebSocket("**/*", socket => socket.close());
     return context.newPage();
 
+}
+
+async function verifyOfflineOwnership(sender, other, groupChat) {
+  const browser = await chromium.launch();
+  try {
+    const page = await openActorPage(browser, sender);
+    const context = page.context();
+    const path = "/dashboard/chats/" + encodeURIComponent(groupChat);
+    const marker = "Offline " + randomUUID();
+    const sent = [];
+    let blocked = true;
+    await page.route("**/api/message/send", async route => {
+      sent.push(route.request().postDataJSON());
+      if (blocked) await route.abort("failed");
+      else await route.continue();
+    });
+    const editor = page.locator('textarea[aria-label^="Message "]');
+    await page.goto(path, {waitUntil:"networkidle"});
+    await editor.fill(marker);
+    await editor.press("Enter");
+    await page.waitForFunction(() => {
+      const area = document.querySelector('textarea[aria-label^="Message "]');
+      return area && !area.disabled && !area.value;
+    });
+    assert.equal(sent.length, 1);
+    async function switchTo(account) {
+      await page.goto("about:blank");
+      await context.clearCookies();
+      await context.addCookies((await account.client.storageState()).cookies);
+      await page.goto(path, {waitUntil:"networkidle"});
+      await editor.waitFor();
+      const session = await context.request.get("/api/auth/session");
+      assert.equal((await session.json()).user.id, account.id);
+    }
+    blocked = false;
+    await switchTo(other);
+    assert.equal(sent.length, 1, "another user must not replay this draft");
+    assert.equal(await page.getByText(marker,{exact:true}).count(), 0, "another user must not see this draft");
+    const [response] = await Promise.all([
+      page.waitForResponse(res => new URL(res.url()).pathname === "/api/message/send"),
+      switchTo(sender),
+    ]);
+    assert.equal(response.status(), 200);
+    assert.equal((await response.json()).senderId, sender.id);
+    assert.equal(sent.length, 2);
+    assert.deepEqual(sent[0], sent[1]);
+    console.log("Offline draft isolation and original-sender replay passed.");
+  } finally {
+    await browser.close();
+  }
+}
+
+async function verifyComposer(engine, sender, recipient, chatId, kind) {
+  const browser = await engine.launch({ headless: true });
+  let stage = "open";
+  try {
+    const page = await openActorPage(browser, sender);
+    const path = "/dashboard/chats/" + encodeURIComponent(chatId);
+    const errors = [];
+    page.on("pageerror", error => errors.push(error.name));
+    const attempts = [];
+    await page.route("**/api/message/send", async route => {
+      attempts.push(route.request().postDataJSON());
+      if (attempts.length === 1) {
+        await route.fulfill({ status: 503, contentType: "text/plain", body: "Temporary delivery failure" });
+      } else {
+        await route.continue();
+      }
+    });
+    await page.goto(path, { waitUntil: "networkidle" });
+    const editor = page.locator('textarea[aria-label^="Message "]');
+    const marker = "Delivery " + randomUUID();
+    stage = "draft";
+    await editor.fill(marker);
+    const send = page.getByRole("button", {name: "Send message", exact: true});
+    const response = () => page.waitForResponse(res => new URL(res.url()).pathname === "/api/message/send");
+    const [failed] = await Promise.all([response(), send.click()]);
+    assert.equal(failed.status(), 503);
+    stage = "resubmit";
+    await page.locator('textarea[aria-label^="Message "]:enabled').waitFor();
+    assert.equal(await editor.inputValue(), marker);
+    const [accepted] = await Promise.all([response(), editor.press("Enter")]);
+    assert.equal(accepted.status(), 200);
+    const saved = await accepted.json();
+    assert.equal(attempts.length, 2);
+    assert.equal(attempts[0].expectedSenderId, sender.id);
+    assert.ok(attempts[0].requestId);
+    assert.deepEqual(attempts[0], attempts[1]);
+    assert.equal(saved.senderId, sender.id);
+    stage = "single sender copy";
+    const row = '[id="message-' + saved.id + '"]';
+    await page.locator(row).first().waitFor();
+    assert.equal(await page.locator(row).count(), 1);
+    assert.equal(await editor.inputValue(), "");
+    stage = "recipient reload";
+    const reader = await openActorPage(browser, recipient);
+    reader.on("pageerror", error => errors.push(error.name));
+    await reader.goto(path, {waitUntil:"domcontentloaded"});
+    await reader.locator(row).getByText(marker, {exact:true}).waitFor();
+    await reader.reload({waitUntil:"domcontentloaded"});
+    await reader.locator(row).getByText(marker, {exact:true}).waitFor();
+    const history = await recipient.client.get("/api/message/history?chatId="+encodeURIComponent(chatId)+"&limit=30");
+    assert.equal(history.status(), 200);
+    assert.equal((await history.json()).messages.filter(item => item.text === marker).length, 1);
+    assert.deepEqual(errors, []);
+    console.log("Composer retry passed", engine.name(), kind);
+  } catch (error) {
+    console.error("Composer failure", engine.name(), kind, stage, error.name);
+    throw error;
+  } finally {
+    await browser.close();
+  }
 }
 
 async function checkAccessibility(owner, moderator, communityId) {
@@ -267,6 +379,14 @@ async function main() {
     });
 
     await checkAccessibility(owner, moderator, community.id);
+    await check(owner.client.post("/api/message/send", {data: {
+      text: "Wrong session", chatId: chat, requestId: randomUUID(), expectedSenderId: member.id,
+    }}), 412, "stale browser account");
+    await verifyOfflineOwnership(owner, member, chat);
+    for (const engine of [chromium, firefox, webkit]) {
+      await verifyComposer(engine, member, owner, direct, "direct");
+      await verifyComposer(engine, owner, member, chat, "group");
+    }
 
     // Route the real Blob SDK's PUT to a loopback-only receiver. The existing
     // download fixture serves the exact bytes captured here.

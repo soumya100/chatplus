@@ -232,7 +232,7 @@ jobs:
           yarn test:a11y
 
       - name: Authenticated group, community, session and passkey smoke with disposable Redis
-        timeout-minutes: 10
+        timeout-minutes: 15
         env:
           NEXTAUTH_URL: http://127.0.0.1:3101
           CHATAPP_SMOKE_URL: http://127.0.0.1:3101

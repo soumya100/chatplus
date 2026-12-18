@@ -2,6 +2,7 @@
 
 export interface OfflineMessageRecord {
   id: string
+  senderId: string
   chatId: string
   payload: {
     text: string
@@ -19,7 +20,7 @@ export interface OfflineMessageRecord {
 
 const DATABASE_NAME = "chatapp-offline-queue"
 const STORE_NAME = "messages"
-const DATABASE_VERSION = 1
+const DATABASE_VERSION = 2
 const MAX_QUEUED_MESSAGES_PER_CHAT = 200
 
 function openQueueDatabase(): Promise<IDBDatabase> {
@@ -32,8 +33,14 @@ function openQueueDatabase(): Promise<IDBDatabase> {
         const store = database.createObjectStore(STORE_NAME, { keyPath: "id" })
         store.createIndex("chatId", "chatId", { unique: false })
       }
+      // Old entries have no proven owner. Retain them without replaying them.
+      const messages = request.transaction!.objectStore(STORE_NAME)
+      messages.createIndex("senderChat", ["senderId", "chatId"])
     }
-    request.onsuccess = () => resolve(request.result)
+    request.onsuccess = () => {
+      request.result.onversionchange = () => request.result.close()
+      resolve(request.result)
+    }
     request.onerror = () => reject(request.error || new Error("Unable to open offline queue"))
     request.onblocked = () => reject(new Error("Offline queue upgrade is blocked by another tab"))
   })
@@ -49,10 +56,14 @@ export async function enqueueOfflineMessage(record: OfflineMessageRecord): Promi
       const existing = store.get(record.id)
       existing.onsuccess = () => {
         if (existing.result) {
+          if (existing.result.senderId !== record.senderId || existing.result.chatId !== record.chatId) {
+            transaction.abort()
+            return
+          }
           store.put(record)
           return
         }
-        const count = store.index("chatId").count(record.chatId)
+        const count = store.index("senderChat").count([record.senderId, record.chatId])
         count.onsuccess = () => {
           if (count.result >= MAX_QUEUED_MESSAGES_PER_CHAT) {
             queueFull = true
@@ -71,12 +82,12 @@ export async function enqueueOfflineMessage(record: OfflineMessageRecord): Promi
   }
 }
 
-export async function listOfflineMessages(chatId: string): Promise<OfflineMessageRecord[]> {
+export async function listOfflineMessages(chatId: string, senderId: string): Promise<OfflineMessageRecord[]> {
   const database = await openQueueDatabase()
   try {
     return await new Promise((resolve, reject) => {
       const transaction = database.transaction(STORE_NAME, "readonly")
-      const request = transaction.objectStore(STORE_NAME).index("chatId").getAll(chatId)
+      const request = transaction.objectStore(STORE_NAME).index("senderChat").getAll([senderId, chatId])
       request.onsuccess = () => resolve((request.result as OfflineMessageRecord[]).sort((a, b) => a.createdAt - b.createdAt))
       request.onerror = () => reject(request.error || new Error("Unable to read offline messages"))
     })
@@ -85,12 +96,16 @@ export async function listOfflineMessages(chatId: string): Promise<OfflineMessag
   }
 }
 
-export async function removeOfflineMessage(id: string): Promise<void> {
+export async function removeOfflineMessage(id: string, senderId: string): Promise<void> {
   const database = await openQueueDatabase()
   try {
     await new Promise<void>((resolve, reject) => {
       const transaction = database.transaction(STORE_NAME, "readwrite")
-      transaction.objectStore(STORE_NAME).delete(id)
+      const store = transaction.objectStore(STORE_NAME)
+      const entry = store.get(id)
+      entry.onsuccess = () => {
+        if (entry.result?.senderId === senderId) store.delete(id)
+      }
       transaction.oncomplete = () => resolve()
       transaction.onerror = () => reject(transaction.error || new Error("Unable to remove offline message"))
     })

@@ -19,6 +19,7 @@ import { legacyUploadScopeSchema } from "@/lib/e2ee/legacy-upload-contract"
 const sendMessagePayloadValidator = z.object({
     text: z.string().max(2000).default(''),
     chatId: z.string().min(1).max(256),
+    expectedSenderId: z.string().min(1).max(128).optional(),
     requestId: z.string().min(8).max(128).optional(),
     mediaUrl: z.string().optional(),
     forwardedFrom: z.object({chatId:z.string().min(1).max(256),messageId:z.string().min(1).max(128)}).strict().optional(),
@@ -261,6 +262,10 @@ export async function POST(req: Request) {
             return new Response('Unauthorized', { status: 401 })
         }
 
+        // A tab can outlive a cookie change. Never send a queued draft under a different login.
+        if (payload.expectedSenderId && payload.expectedSenderId !== session.user.id) {
+            return new Response('Account changed. Reload the conversation.', { status: 412 })
+        }
         const requestId = payload.requestId || nanoid()
         let fingerprint = createHash("sha256").update(JSON.stringify({ text, mediaUrl: payload.mediaUrl, mediaType: payload.mediaType, fileName: payload.fileName, fileSize: payload.fileSize, duration: payload.duration, replyTo: payload.replyTo, forwardedFrom: payload.forwardedFrom })).digest("hex")
         operation = 'load sender profile'
