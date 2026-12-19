@@ -51,7 +51,7 @@ jobs:
     if: inputs.confirm_staging == 'staging-only' && github.ref == 'refs/heads/staging'
     runs-on: ubuntu-latest
     environment: staging
-    timeout-minutes: 20
+    timeout-minutes: 30
     env:
       CHATAPP_STAGING_URL: ${{ vars.CHATAPP_STAGING_URL }}
       CHATAPP_STAGING_CONFIRMATION: ${{ inputs.confirm_staging }}
@@ -123,7 +123,9 @@ jobs:
           node -e 'require("./scripts/staging-target.cjs").validateStagingOrigin()'
           echo "Staging origin and four role-specific test accounts are configured."
 
+      # Only independent checks may continue after a failure. A failed check still fails the job.
       - name: Install pinned browser and accessibility tooling
+        id: browser_setup
         run: |
           npm install --global playwright@1.65.1 axe-core@4.10.3
           playwright install chromium
@@ -146,12 +148,13 @@ jobs:
           node scripts/staging-community-e2e.cjs
 
       - name: Run authenticated authorization, SuperAdmin, session and soak checks
+        if: ${{ !cancelled() && steps.browser_setup.outcome == 'success' }}
         env:
           VERCEL_AUTOMATION_BYPASS_SECRET: ${{ secrets.VERCEL_AUTOMATION_BYPASS_SECRET }}
         run: node scripts/staging-validation.cjs
 
       - name: Test passkeys with two temporary staging accounts, with and without MFA
-        if: inputs.validate_passkeys && inputs.provision_fixtures
+        if: ${{ !cancelled() && steps.browser_setup.outcome == 'success' && inputs.validate_passkeys && inputs.provision_fixtures }}
         env:
           VERCEL_AUTOMATION_BYPASS_SECRET: ${{ secrets.VERCEL_AUTOMATION_BYPASS_SECRET }}
           CHATAPP_E2EE_REDIS_PREFIX: ${{ vars.CHATAPP_E2EE_REDIS_PREFIX }}
@@ -162,7 +165,7 @@ jobs:
           node scripts/staging-passkey-fixtures.cjs
 
       - name: Run dedicated passkey registration and revocation journey
-        if: inputs.validate_passkeys && !inputs.provision_fixtures
+        if: ${{ !cancelled() && steps.browser_setup.outcome == 'success' && inputs.validate_passkeys && !inputs.provision_fixtures }}
         env:
           VERCEL_AUTOMATION_BYPASS_SECRET: ${{ secrets.VERCEL_AUTOMATION_BYPASS_SECRET }}
           CHATAPP_PASSKEY_TEST_EMAIL: ${{ secrets.CHATAPP_PASSKEY_TEST_EMAIL }}
@@ -176,7 +179,7 @@ jobs:
           node scripts/staging-passkeys-e2e.cjs
 
       - name: Run dedicated MFA-enabled passkey journey
-        if: inputs.validate_passkeys && !inputs.provision_fixtures
+        if: ${{ !cancelled() && steps.browser_setup.outcome == 'success' && inputs.validate_passkeys && !inputs.provision_fixtures }}
         env:
           VERCEL_AUTOMATION_BYPASS_SECRET: ${{ secrets.VERCEL_AUTOMATION_BYPASS_SECRET }}
           CHATAPP_PASSKEY_TEST_EMAIL: ${{ secrets.CHATAPP_PASSKEY_MFA_TEST_EMAIL }}
@@ -194,7 +197,7 @@ jobs:
 
 
       - name: Run dedicated authenticated E2EE message journey
-        if: inputs.validate_e2ee
+        if: ${{ !cancelled() && steps.browser_setup.outcome == 'success' && inputs.validate_e2ee }}
         env:
           VERCEL_AUTOMATION_BYPASS_SECRET: ${{ secrets.VERCEL_AUTOMATION_BYPASS_SECRET }}
           CHATAPP_E2EE_CONFIRMATION: dedicated-e2ee-fixtures

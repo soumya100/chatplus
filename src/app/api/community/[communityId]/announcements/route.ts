@@ -221,7 +221,13 @@ export async function POST(req: Request, { params }: { params: Promise<{ communi
       try {
         storedAttachment = await storeCommunityAttachment(communityId, announcement.attachment.id, fileBytes, metadata)
         await db.zadd("media:orphans", { score: Date.now(), member: storedAttachment.blobUrl })
-      } catch {
+      } catch (error) {
+        // Only fixed categories are safe here. SDK errors can contain URLs or credentials.
+        const reason = storedAttachment ? "retention index"
+          : error instanceof Error && error.message === "Community attachment encryption is not configured" ? "encryption configuration"
+          : error instanceof Error && error.message === "Unexpected attachment storage URL" ? "storage URL validation"
+          : "encrypted upload"
+        console.error("[community-attachment] failed stage:", reason)
         if (storedAttachment) await del(storedAttachment.blobUrl).catch(() => { console.warn("[community-attachment] failed to clean unregistered encrypted object") })
         return Response.json({ message: "Encrypted attachment storage unavailable" }, { status: 503 })
       }
