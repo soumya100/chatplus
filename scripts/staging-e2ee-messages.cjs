@@ -37,12 +37,46 @@ async function login(browser,base,role){
   assert.ok(session.user?.id&&!session.user.mfaPending,"Dedicated QA account must have a complete authenticated session");
   return {context,page,id:session.user.id};
 }
-async function ensureFixture(account,peer,base){
+async function checkFriends(account,peer,base){
   const friends=await responseJson(await account.context.request.get(base+"/api/friends/list",{maxRedirects:0}),200,"Friend list");
   assert.ok(Array.isArray(friends)&&friends.length===1&&friends[0].id===peer.id,"Use dedicated mutually connected fixture accounts only");
-  const devices=await registry(account,base);
-  assert.ok(devices.every(d=>d.revokedAt!==null),"Refusing to use account with existing active devices");
-  assert.ok(devices.length<63,"Fixture lifetime registration limit nearly exhausted; provision new fixtures");
+}
+
+function managedOrphan(account,role,devices,env,now){
+  const active=devices.filter(d=>d.revokedAt===null);
+  if(!active.length)return null;
+  const suffix=/^qa-superadmin-([a-f0-9]{32})@example\.invalid$/.exec(env.CHATAPP_TEST_SUPERADMIN_EMAIL||"")?.[1];
+  const key="CHATAPP_TEST_E2EE_"+role;
+  assert.ok(env.GITHUB_ACTIONS==="true" && env.GITHUB_EVENT_NAME==="workflow_dispatch" &&
+    env.GITHUB_REPOSITORY==="soumya100/chatplus" && env.GITHUB_REF==="refs/heads/staging" &&
+    env.CHATAPP_E2EE_REDIS_PREFIX==="staging:" && suffix && ["ALICE","BOB"].includes(role) &&
+    account.id && account.id===env[key+"_ID"] &&
+    env[key+"_EMAIL"]==="qa-"+role.toLowerCase()+"-"+suffix+"@example.invalid" &&
+    env["CHATAPP_E2EE_"+role+"_EMAIL"]===env[key+"_EMAIL"],"Unmanaged device owner");
+  assert.equal(active.length,1,"Ambiguous active devices");
+  const d=active[0];
+  assert.ok(typeof d.name==="string" && /^QA E2EE [a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12} [AB]$/.test(d.name) &&
+    d.name.endsWith(" "+role[0]) && typeof d.deviceId==="string" && /^[a-zA-Z0-9_-]{8,64}$/.test(d.deviceId) &&
+    Number.isSafeInteger(d.createdAt) && d.createdAt>0 && now-d.createdAt>=30*60*1000,
+    "Refusing to revoke an unknown or recent device");
+  return d;
+}
+
+async function ensureFixtures(alice,bob,base,env=process.env,now=Date.now()){
+  // Validate both owners and registries before any change. Only the protected
+  // fixture installer publishes masked IDs after checking private ownership.
+  const plan=[];
+  for(const [account,role] of [[alice,"ALICE"],[bob,"BOB"]]){
+    const devices=await registry(account,base);
+    assert.ok(devices.length<63,"Fixture lifetime registration limit nearly exhausted; provision new fixtures");
+    assert.ok(devices.every(d=>d.revokedAt===null||Number.isSafeInteger(d.revokedAt)&&d.revokedAt>0));
+    const orphan=managedOrphan(account,role,devices,env,now);
+    if(orphan)plan.push([account,orphan]);
+  }
+  for(const [account,orphan] of plan){
+    const devices=await revokeAndVerify(account,base,orphan);
+    assert.ok(devices.every(d=>d.revokedAt!==null),"Refusing to use account with existing active devices");
+  }
 }
 async function enroll(account,base,name){
   const {page}=account;
@@ -256,8 +290,16 @@ async function revokeCreated(account,base){
   const devices=await registry(account,base);
   const created=devices.find(d=>d.name===account.createdName&&d.revokedAt===null);
   if(!created)return;
+  if(account.deviceId)assert.equal(created.deviceId,account.deviceId);
+  await revokeAndVerify(account,base,created);
+}
+async function revokeAndVerify(account,base,created){
   const response=await account.context.request.post(base+"/api/e2ee/devices",{headers:{origin:base},data:{action:"revoke",deviceId:created.deviceId},maxRedirects:0});
-  assert.equal(response.status(),200,"Fixture device cleanup failed; revoke the uniquely named QA device manually");
+  const result=await responseJson(response,200,"Fixture device cleanup");
+  assert.equal(result.success,true);
+  const devices=await registry(account,base);
+  assert.ok(devices.some(d=>d.deviceId===created.deviceId&&Number.isSafeInteger(d.revokedAt)&&d.revokedAt>0),"Device revocation was not persisted");
+  return devices;
 }
 async function auditStorage(redis,prefix,base,alice,bob,send,sentinel){
   const response=await alice.context.request.get(base+endpoint+"?peerAccountId="+encodeURIComponent(bob.id));
@@ -305,10 +347,11 @@ async function runJourney(base,redis,prefix,authenticate,scenario="staging"){
     bob=await authenticate(browser,base,"BOB");
     outsider=await authenticate(browser,base,"OUTSIDER");
     assert.equal(new Set([alice.id,bob.id,outsider.id]).size,3,"Fixture accounts must be distinct");
-    await ensureFixture(alice,bob,base);
-    await ensureFixture(bob,alice,base);
+    await checkFriends(alice,bob,base);
+    await checkFriends(bob,alice,base);
     const outsiderFriends=await responseJson(await outsider.context.request.get(base+"/api/friends/list",{maxRedirects:0}),200,"Outsider friend list");
     assert.ok(Array.isArray(outsiderFriends)&&outsiderFriends.every(f=>f.id!==alice.id&&f.id!==bob.id),"Outsider must not be connected to either fixture");
+    await ensureFixtures(alice,bob,base);
     await enroll(alice,base,run+" A");
     await enroll(bob,base,run+" B");
     if (scenario === "sas") return await verifySas(alice,bob,base);
@@ -449,7 +492,7 @@ async function runLocalJourney(redis,authenticate,scenario){
   assert.equal(process.env.REDIS_KEY_PREFIX,"ci-passkeys:");
   return runJourney("http://localhost:3102",redis,"ci-passkeys:",authenticate,scenario);
 }
-module.exports = { auditStorage, runLocalJourney };
+module.exports = { auditStorage, runLocalJourney, ensureFixtures };
 if (require.main === module) main().catch(error=>{
   console.error("Authenticated E2EE staging validation failed ("+error.name+"). Inspect the failing step without exposing credentials; revoke uniquely named QA devices if cleanup failed.", failureLocation(error));
   process.exitCode=1;
