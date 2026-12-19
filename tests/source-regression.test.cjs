@@ -932,7 +932,9 @@ test("authenticated E2EE validation is explicitly staging-only and checks cipher
   const workflow=read(".github/workflows/authenticated-staging-validation.yml");
   const script=read("scripts/staging-e2ee-messages.cjs");
   assert.match(workflow,/validate_e2ee:/);
-  assert.match(workflow,/if: inputs\.validate_e2ee/);
+  assert.match(workflow,/if: \$\{\{ !cancelled\(\) && steps\.browser_setup\.outcome == 'success' && inputs\.validate_e2ee \}\}/);
+  assert.match(workflow,/Install pinned browser and accessibility tooling\s+id: browser_setup/);
+  assert.doesNotMatch(workflow,/continue-on-error:\s*true/);
   assert.match(workflow,/CHATAPP_E2EE_REDIS_READONLY_TOKEN/);
   assert.match(script,/validateStagingOrigin\(\)/);
   assert.match(script,/GITHUB_REF_NAME,"staging"/);
