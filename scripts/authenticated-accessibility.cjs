@@ -72,6 +72,7 @@ async function auditScreens(baseUrl, communityId, ownerPage, moderatorPage) {
       const response = await fetch("/api/superadmin/overview");
       return response.status;
     });
+    if (overview !== 200) console.error("Protected SuperAdmin overview check: expected HTTP 200, received HTTP", overview);
     assert.equal(overview, 200, "allowlisted SuperAdmin must access the protected platform overview");
   }
   assert.deepEqual(failed, [], "Authenticated screens with accessibility violations");
