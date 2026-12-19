@@ -129,6 +129,19 @@ export async function PATCH(req: Request) {
       }
 
       const now = Date.now()
+      // Invalidate existing sessions in the same atomic write as moderation.
+      // Restoring a previously suspended account must also retire legacy sessions.
+      if (Boolean(user.suspendedAt) !== (action === "suspend")) {
+        const auth = user.auth ?? {}
+        if (typeof auth !== "object" || Array.isArray(auth)) {
+          return Response.json({ message: "Invalid account authentication state" }, { status: 409 })
+        }
+        const version = Number((auth as Record<string, unknown>).sessionVersion ?? 0)
+        if (!Number.isSafeInteger(version) || version < 0 || version >= Number.MAX_SAFE_INTEGER) {
+          return Response.json({ message: "Invalid account session version" }, { status: 409 })
+        }
+        user.auth = { ...auth, sessionVersion: version + 1 }
+      }
       if (action === "suspend") user.suspendedAt = now
       else delete user.suspendedAt
       const auditKey = `superadmin:audit:${now}:${nanoid(8)}`

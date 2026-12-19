@@ -21,26 +21,22 @@ test.describe('Module F & G: Groups, Communities & Form Boundaries', () => {
     test.use({ storageState: hasAuth ? authFile : undefined });
 
     test('TC-FRM-001: Add Friend dialog boundary validation', async ({ page }) => {
-      await page.goto('/dashboard', { waitUntil: 'networkidle' });
+      await page.goto('/dashboard', { waitUntil: 'domcontentloaded' });
 
       // Open Add Friend dialog
       const addFriendBtn = page.getByRole('button', { name: /add friend/i });
       await addFriendBtn.click();
 
-      // Dialog should open
-      await expect(page.getByRole('heading', { name: /add friend/i })).toBeVisible();
-
-      // Submit with 1 character (below minimum length 2)
-      const input = page.getByPlaceholder(/email or username/i);
-      await input.fill('a');
-      await page.getByRole('button', { name: /^add$/i }).click();
-
-      // Validation error displayed
-      await expect(page.getByText(/please enter at least 2 characters/i)).toBeVisible();
+      await expect(page.getByRole('heading', { name: /add a friend/i })).toBeVisible();
+      const input = page.getByRole('textbox', { name: /search users by name/i });
+      await input.fill(' ');
+      await expect(page.getByRole('region', { name: 'User search results' })).toContainText('Type at least 1 character');
+      await input.press('Escape');
+      await expect(input).toBeHidden();
     });
 
     test('TC-GRP-001: Create Group modal opens and requires name', async ({ page }) => {
-      await page.goto('/dashboard', { waitUntil: 'networkidle' });
+      await page.goto('/dashboard', { waitUntil: 'domcontentloaded' });
 
       // Open Create Group modal
       const createGroupBtn = page.getByRole('button', { name: /create group/i });
@@ -48,8 +44,23 @@ test.describe('Module F & G: Groups, Communities & Form Boundaries', () => {
 
       // Verify modal elements
       await expect(page.getByRole('heading', { name: /create new group|create group/i })).toBeVisible();
-      const groupNameInput = page.getByPlaceholder(/group name/i);
-      await expect(groupNameInput).toBeVisible();
+      const dialog = page.getByRole('dialog');
+      const input = dialog.getByRole('textbox', { name: 'Group Name' });
+      const submit = dialog.getByRole('button', { name: 'Create Group', exact: true });
+      await input.fill('   ');
+      await expect(submit).toBeDisabled();
+      await input.fill('QA draft');
+      await expect(submit).toBeEnabled();
+      const member = dialog.locator('button[aria-pressed]').first();
+      if (await member.count()) {
+        await member.focus();
+        await member.press('Space');
+        await expect(member).toHaveAttribute('aria-pressed', 'true');
+        await member.press('Enter');
+        await expect(member).toHaveAttribute('aria-pressed', 'false');
+      }
+      await dialog.getByRole('button', { name: 'Close create group dialog' }).click();
+      await expect(dialog).toBeHidden();
     });
   });
 });

@@ -1,0 +1,14 @@
+{
+  "name": "chatplus-e2ee-spike",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --experimental-strip-types browser-spike.mjs"
+  },
+  "dependencies": {
+    "@matrix-org/matrix-sdk-crypto-wasm": "19.1.0",
+    "playwright": "1.65.1",
+    "zod": "4.6.6"
+  }
+}

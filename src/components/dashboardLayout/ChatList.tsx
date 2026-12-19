@@ -2,6 +2,7 @@
 import { Avatar, UnSeenChatToast } from '@/common'
 import { pusherClient } from '@/lib/pusher'
 import { chatHrefConstructor, cn, toPusherKey } from '@/lib/utils'
+import { fetchChatEncryptionStatus, requireLegacyMode } from '@/lib/e2ee/chat-status-contract'
 import axios from 'axios'
 import { Bell, Search, Users } from 'lucide-react'
 import Image from 'next/image'
@@ -141,9 +142,24 @@ const ChatList: FC<ChatListProps> = ({ friends, sessionId, initialUnreadCounts =
       setGroups(prev => prev.filter(item => item.id !== groupId))
     }
 
-    const chatHandler = (message: ExtendedMessage, durable = false) => {
-      const isGroup = message.receiverId?.startsWith('group--')
+    const notificationAbort = new AbortController()
+    const pendingDirectNotifications = new Set<string>()
+    const chatHandler = async (message: ExtendedMessage, durable = false) => {
+      if (groupSubscriptionDisposed || !message || typeof message.senderId !== 'string' || typeof message.receiverId !== 'string') return
+      const isGroup = message.receiverId.startsWith('group--')
       const chatId = isGroup ? message.receiverId : chatHrefConstructor(sessionId, message.senderId)
+      if (!isGroup) {
+        if (message.receiverId !== sessionId || message.senderId === sessionId || typeof message.id !== 'string' || pendingDirectNotifications.has(message.id) || pendingDirectNotifications.size >= 32) return
+        pendingDirectNotifications.add(message.id)
+        try {
+          const security = await fetchChatEncryptionStatus(chatId, AbortSignal.any([notificationAbort.signal, AbortSignal.timeout(5000)]))
+          requireLegacyMode(security)
+        } catch {
+          // A reserved or unavailable policy is not a plaintext notification.
+          return
+        } finally { pendingDirectNotifications.delete(message.id) }
+        if (groupSubscriptionDisposed || notificationAbort.signal.aborted) return
+      }
       const isCurrentlyViewingChat = pathName === `/dashboard/chats/${chatId}`
 
       if (!isCurrentlyViewingChat) {
@@ -156,15 +172,17 @@ const ChatList: FC<ChatListProps> = ({ friends, sessionId, initialUnreadCounts =
         // Play gentle audio chime
         playNotificationSound()
 
-        const msgBody =
-          message.text ||
-          (message.mediaType ? `Sent an attachment (${message.mediaType})` : 'New message')
+        // Never display direct-message text even if a stale publisher sends
+        // an old full-message event. Group previews retain existing behavior.
+        const msgBody = isGroup
+          ? message.text || (message.mediaType ? `Sent an attachment (${message.mediaType})` : 'New message')
+          : 'New message — open conversation to view'
 
         // 1. Show interactive in-browser toast with instant reply support
         toast.custom((t) => (
           <UnSeenChatToast
             senderId={message.senderId}
-            senderImg={message.senderImg}
+            senderImg={isGroup ? message.senderImg : ''}
             senderMessage={msgBody}
             senderName={message.senderName}
             sessionId={sessionId}
@@ -182,7 +200,7 @@ const ChatList: FC<ChatListProps> = ({ friends, sessionId, initialUnreadCounts =
           try {
             const notif = new Notification(message.senderName || 'New Message', {
               body: msgBody,
-              icon: message.senderImg || '/favicon.ico',
+              icon: (isGroup && message.senderImg) || '/favicon.ico',
               tag: chatId,
             })
             notif.onclick = () => {
@@ -209,7 +227,7 @@ const ChatList: FC<ChatListProps> = ({ friends, sessionId, initialUnreadCounts =
           const receipts: string[] = []
           for (const { message, receipt } of data.notifications) {
             if (!seenCommunityNotifications.current.has(message.id)) {
-              chatHandler(message, true)
+              await chatHandler(message, true)
               seenCommunityNotifications.current.add(message.id)
             }
             receipts.push(receipt)
@@ -271,6 +289,7 @@ const ChatList: FC<ChatListProps> = ({ friends, sessionId, initialUnreadCounts =
       pusherClient.unbind('new_message', chatHandler)
       pusherClient.unbind('new_friend', newFriendHandler)
       groupSubscriptionDisposed = true
+      notificationAbort.abort()
       window.clearInterval(notificationTimer)
       window.removeEventListener("online", wakeCommunityNotifications)
       window.removeEventListener("focus", wakeCommunityNotifications)
@@ -286,14 +305,21 @@ const ChatList: FC<ChatListProps> = ({ friends, sessionId, initialUnreadCounts =
     if (pathName?.startsWith('/dashboard/chats/')) {
       const activeChatId = pathName.split('/dashboard/chats/')[1]
       if (activeChatId && unreadCounts[activeChatId]) {
-        setUnreadCounts((prev) => {
-          const updated = { ...prev }
-          delete updated[activeChatId]
-          return updated
-        })
-
-        // Persist clearing to Redis
-        axios.post('/api/message/read', { chatId: activeChatId }).catch(() => {})
+        const abort = new AbortController()
+        // Only clear the local badge after the authorized legacy read succeeds.
+        void (async () => {
+          try {
+            if (!activeChatId.startsWith('group--')) requireLegacyMode(await fetchChatEncryptionStatus(activeChatId, abort.signal))
+            await axios.post('/api/message/read', { chatId: activeChatId }, { signal: abort.signal })
+            if (abort.signal.aborted) return
+            setUnreadCounts((prev) => {
+              const updated = { ...prev }
+              delete updated[activeChatId]
+              return updated
+            })
+          } catch { /* Reserved/unknown policy retains the unread badge. */ }
+        })()
+        return () => abort.abort()
       }
     }
   }, [pathName, unreadCounts])

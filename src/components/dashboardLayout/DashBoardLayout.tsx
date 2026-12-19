@@ -42,7 +42,7 @@ const DashboardLayout: FC<DashBoardLayoutProps> = ({
   )
 
   return <>
-    <div className="hidden md:flex h-full w-full min-w-[22rem] max-w-[22rem] grow flex-col gap-y-5 overflow-y-auto overflow-x-hidden border-r border-gray-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 px-6">
+    <div role="complementary" aria-label="Chat sidebar" className="hidden md:flex h-full w-full min-w-[22rem] max-w-[22rem] grow flex-col gap-y-5 overflow-y-auto overflow-x-hidden border-r border-gray-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 px-6">
       <Link href="/dashboard" className='flex h-16 shrink-0 items-center gap-5'>
         <MessageCircleCode size={38} className='text-indigo-600 dark:text-indigo-400' />
         <h1 className='text-2xl font-bold text-slate-800 dark:text-slate-100'>Chat+</h1>
@@ -53,14 +53,14 @@ const DashboardLayout: FC<DashBoardLayoutProps> = ({
           <li><ChatList friends={friends} sessionId={sessionId} initialUnreadCounts={initialUnreadCounts} /></li>
           <li>
             <div className="text-xs font-semibold leading-6 text-gray-400 dark:text-zinc-500 uppercase tracking-wider">Overview</div>
-            <ul role='list' className='mt-2 space-y-2'>
+            <div className='mt-2 space-y-2'>
               <Link href='/dashboard/ai' aria-current={isActiveRoute('/dashboard/ai') ? 'page' : undefined} className={navClass('/dashboard/ai')}><Sparkles size={16}/><span>AI Assistant</span></Link>
               <Link href='/dashboard/communities' aria-current={isActiveRoute('/dashboard/communities') ? 'page' : undefined} className={navClass('/dashboard/communities')}><Network size={16} /><span>Communities</span></Link>
               <Link href='/dashboard/security' aria-current={isActiveRoute('/dashboard/security') ? 'page' : undefined} className={navClass('/dashboard/security')}><KeyRound size={16} /><span>Security &amp; Login</span></Link>
               {isSuperAdmin && <Link href='/dashboard/superadmin' aria-current={isActiveRoute('/dashboard/superadmin') ? 'page' : undefined} className={navClass('/dashboard/superadmin')}><ShieldCheck size={16}/><span>SuperAdmin</span></Link>}
               <Button onClick={handleModalStateOpen} className='flex gap-3 items-center w-full justify-start px-3 py-2 text-sm'><UserPlus size={16} /><span>Add Friend</span></Button>
               <Button onClick={() => setOpenGroupModal(true)} variant='ghost' className='flex gap-3 items-center w-full justify-start px-3 py-2 text-sm border border-dashed border-gray-300 dark:border-zinc-700 hover:border-indigo-500 hover:text-indigo-600 dark:hover:text-indigo-400'><Users size={16} /><span>Create Group</span></Button>
-            </ul>
+            </div>
           </li>
           <li><FriendRequestsSideBarOption initialUnseenFriendRequests={unseenFriendRequests} sessionId={sessionId} /></li>
           <li className="-mx-6 mt-auto flex items-center border-t border-gray-200 dark:border-zinc-800 overflow-hidden">

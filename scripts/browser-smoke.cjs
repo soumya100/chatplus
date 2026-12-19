@@ -141,7 +141,8 @@ async function launchSmokeContext(browserType, name) {
   const viewport = { width: 390, height: 844 };
   if (name !== "chromium") {
     const browser = await browserType.launch({ headless: true, args: [] });
-    const page = await browser.newPage({ viewport, deviceScaleFactor: 1 });
+    const context = await browser.newContext({ viewport, deviceScaleFactor: 1 });
+    const page = await context.newPage();
     return { page, close: () => browser.close() };
   }
   const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "chatapp-smoke-chromium-"));
@@ -167,6 +168,23 @@ async function launchSmokeContext(browserType, name) {
 
 async function exerciseBrowser(name, browserType) {
   const { page, close } = await launchSmokeContext(browserType, name);
+  // SessionProvider starts after hydration. A server-rendered heading can
+  // appear earlier, so navigating on visibility alone may cancel the session
+  // fetch in WebKit. Subscribe before navigation and consume the full body.
+  async function visitAuthPage(pathname) {
+    const [session] = await Promise.all([
+      page.waitForResponse(response =>
+        response.url() === baseUrl + "/api/auth/session" &&
+        response.request().method() === "GET" &&
+        response.request().frame() === page.mainFrame(),
+        { timeout: 20_000 }
+      ),
+      page.goto(baseUrl + pathname, { waitUntil: "domcontentloaded" }),
+    ]);
+    assert.equal(session.status(), 200, `${name}: session HTTP status on ${pathname}`);
+    await session.json();
+  }
+
   const pageErrors = [];
   const failedRequests = [];
   page.on("pageerror", error => pageErrors.push(error.message));
@@ -219,7 +237,7 @@ async function exerciseBrowser(name, browserType) {
       const payload = request.postDataJSON();
       await route.fulfill({ status: payload?.code === "123456" ? 200 : 400, contentType: "application/json", body: JSON.stringify(payload?.code === "123456" ? { verified: true } : { message: "Invalid code." }) });
     });
-    await page.goto(`${baseUrl}/login`, { waitUntil: "domcontentloaded" });
+    await visitAuthPage("/login");
     await page.getByRole("heading", { name: /welcome to chat\+/i }).waitFor();
     await page.locator('input[type="email"]').waitFor({ state: "visible" });
     const passwordSelector = 'input[autocomplete="current-password"]';
@@ -256,7 +274,7 @@ async function exerciseBrowser(name, browserType) {
         expires: new Date(Date.now() + 300000).toISOString()
       } });
     });
-    await page.goto(`${baseUrl}/login`, { waitUntil: "domcontentloaded" });
+    await visitAuthPage("/login");
     await page.getByRole("heading", { name: "Verify it's you" }).waitFor();
     assert.equal(await page.locator("#login-password").count(), 0);
     await page.locator("#mfa-code").fill("123456");
@@ -268,16 +286,16 @@ async function exerciseBrowser(name, browserType) {
     assert.equal(await page.locator("#mfa-code").inputValue(), "");
     await page.unroute("**/api/auth/session");
 
-    await page.goto(`${baseUrl}/forgot-password`, { waitUntil: "domcontentloaded" });
+    await visitAuthPage("/forgot-password");
     await page.getByRole("heading", { name: /forgot your password/i }).waitFor();
     await page.locator("#reset-request-email").waitFor({ state: "visible" });
-    await page.goto(`${baseUrl}/reset-password?token=invalid&email=smoke%40example.test`, { waitUntil: "domcontentloaded" });
+    await visitAuthPage("/reset-password?token=invalid&email=smoke%40example.test");
     await page.getByRole("heading", { name: /choose a new password/i }).waitFor();
 
     const loginWidth = await page.evaluate(() => document.documentElement.scrollWidth);
     assert.ok(loginWidth <= 391, `${name}: login page overflows mobile viewport: ${loginWidth}px`);
 
-    await page.goto(`${baseUrl}/signup`, { waitUntil: "domcontentloaded" });
+    await visitAuthPage("/signup");
     await page.getByRole("heading", { name: /create an account/i }).waitFor();
     await page.locator('form[data-hydrated="true"]').waitFor({ state: "visible" });
     for (const { selector, value, label } of SIGNUP_FIELDS) {
@@ -311,20 +329,21 @@ async function exerciseBrowser(name, browserType) {
     // viewport; horizontal overflow is a frequent accessibility failure.
     for (const width of [320, 768]) {
       await page.setViewportSize({ width, height: width < 400 ? 740 : 1024 });
-      await page.goto(`${baseUrl}/login`, { waitUntil: "domcontentloaded" });
+      await visitAuthPage("/login");
       await page.getByRole("heading", { name: /welcome to chat\+/i }).waitFor();
       const documentWidth = await page.evaluate(() => document.documentElement.scrollWidth);
       assert.ok(documentWidth <= width, `${name}: login page overflows ${width}px viewport: ${documentWidth}px`);
     }
 
     await page.setViewportSize({ width: 1440, height: 900 });
-    await page.goto(`${baseUrl}/login`, { waitUntil: "domcontentloaded" });
+    await visitAuthPage("/login");
     const desktopHeading = page.getByRole("heading", { name: /welcome to chat\+/i });
     await desktopHeading.waitFor({ state: "visible", timeout: 15_000 });
     assert.equal(await desktopHeading.isVisible(), true, `${name}: login heading should be visible on desktop`);
 
     assert.deepEqual(pageErrors, [], `${name}: no uncaught browser errors should occur during authentication journeys`);
     assert.deepEqual(failedRequests, [], `${name}: no network requests should fail during authentication journeys; failed requests: ${JSON.stringify(failedRequests)}`);
+    await require("./generated-image-smoke.cjs")(page.context());
     console.log(`${name}: login, password toggle, signup validation, responsive viewports passed`);
   } finally {
     await close();

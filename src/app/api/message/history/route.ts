@@ -1,5 +1,7 @@
+import {groupMembershipGeneration} from "@/lib/group"
+import { conversationPolicyKey, PLAINTEXT_POLICY_ERROR } from "@/lib/e2ee/conversation-policy"
 import { authOptions } from "@/lib/auth"
-import { hasCurrentChatAccess } from "@/lib/chat-access"
+import { hasCurrentChatAccess, getDirectChatAuthorization, directChatAuthorizationCurrent, groupRosterFingerprint } from "@/lib/chat-access"
 import { db } from "@/lib/db"
 import { groupPreferencesKey, parseStoredGroupPreferences } from "@/lib/group-preferences"
 import { messageValidator } from "@/lib/validations/message"
@@ -17,7 +19,7 @@ const historyQueryValidator = z.object({
 export async function GET(req: Request) {
     try {
         const session = await getServerSession(authOptions)
-        if (!session?.user?.id) {
+        if (!session?.user?.id || session.user.mfaPending) {
             return new Response('Unauthorized', { status: 401 })
         }
 
@@ -26,6 +28,11 @@ export async function GET(req: Request) {
         const { chatId, cursor, limit } = historyQueryValidator.parse(params)
 
         if (!(await hasCurrentChatAccess(db, chatId, session.user.id))) return new Response("Forbidden", { status: 403 })
+        const direct=chatId.startsWith("group--")?null:await getDirectChatAuthorization(db,chatId,session.user.id)
+        if(!chatId.startsWith("group--")&&!direct)return new Response("Forbidden",{status:403})
+        const accessCurrent=()=>direct?directChatAuthorizationCurrent(db,chatId,direct):hasCurrentChatAccess(db,chatId,session.user.id)
+        const policyKey = conversationPolicyKey(chatId)
+        if (await db.exists(policyKey)) return new Response(PLAINTEXT_POLICY_ERROR, { status: 409 })
 
         // A message and its outbox event are persisted atomically. If the
         // original Pusher publish failed, any authorized history reconnect
@@ -35,8 +42,30 @@ export async function GET(req: Request) {
         for (const raw of pendingDeliveries) {
             const serialized = typeof raw === "string" ? raw : JSON.stringify(raw)
             try {
-                const delivery = JSON.parse(serialized) as { event: string; payload: unknown }
+                const delivery = JSON.parse(serialized) as { event: string; payload: unknown; friendshipGeneration?:string; groupRoster?:string; groupGeneration?:number }
                 if (delivery.event !== "incoming-message" || !delivery.payload) continue
+                if (await db.exists(policyKey)) return new Response(PLAINTEXT_POLICY_ERROR, { status: 409 })
+                if(!(await accessCurrent()))return new Response("Forbidden",{status:403})
+                if(direct&&(delivery.friendshipGeneration??"")!==direct.generation){
+                    // Remove obsolete queued delivery, not the stored message.
+                    await db.zrem(deliveryKey,serialized)
+                    continue
+                }
+                if(chatId.startsWith("group--")){
+                    const groupId=chatId.slice(7)
+                    const members=await db.smembers(`group:${groupId}:members`) as string[]
+                    const rawGroup=await db.get(`group:${groupId}`)
+                    const group=typeof rawGroup==="string"?JSON.parse(rawGroup):rawGroup
+                    const generation=groupMembershipGeneration(group)
+                    if(generation===null)return new Response("Group unavailable",{status:409})
+                    if(delivery.groupRoster!==groupRosterFingerprint(members)||delivery.groupGeneration!==generation){
+                        // Old/unbound group events are not replayed to a changed audience.
+                        await db.zrem(deliveryKey,serialized)
+                        continue
+                    }
+                    if(!(await db.exists(`group:${groupId}`))||!(await accessCurrent()))return new Response("Forbidden",{status:403})
+                }
+                if(await db.exists(policyKey))return new Response(PLAINTEXT_POLICY_ERROR,{status:409})
                 await pusherServer.trigger(toPusherKey(`private-chat:${chatId}`), delivery.event, delivery.payload)
                 await db.zrem(deliveryKey, serialized)
             } catch (deliveryError) {
@@ -109,11 +138,14 @@ export async function GET(req: Request) {
             }
         }
 
+        if (await db.exists(policyKey)) return new Response(PLAINTEXT_POLICY_ERROR, { status: 409 })
+        if(!(await accessCurrent()))return new Response("Forbidden",{status:403})
+        if(await db.exists(policyKey))return new Response(PLAINTEXT_POLICY_ERROR,{status:409})
         return Response.json({
             messages,
             hasMore: rawMessages.length === limit,
             nextCursor
-        })
+        }, { headers: { "Cache-Control": "private, no-store" } })
 
     } catch (error) {
         if (error instanceof z.ZodError) {

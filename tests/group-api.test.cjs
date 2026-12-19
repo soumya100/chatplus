@@ -684,3 +684,81 @@ test("group profile: restricted member and outsider cannot change photo", async 
   h.setSession("outsider");
   assert.equal((await read(await post(manage, { action: "update", image: "" }))).status, 403);
 });
+
+
+test("group retirement cannot bypass a reserved policy or MFA and archives history only on successful last leave",async()=>{
+  const {conversationPolicyKey}=h.loadRoute("src/lib/e2ee/conversation-policy.ts");
+  const policy=conversationPolicyKey("group--g1");
+  for(const scenario of ["mfa","reserved","race","allowed"]){
+    h.reset({group:{creatorId:"owner",memberIds:["owner"],adminIds:["owner"]}});
+    h.setMessages([{id:"m1",senderId:"owner",timestamp:1,text:"legacy"}]);
+    if(scenario==="mfa")h.setSession("owner","Owner",{mfaPending:true});
+    if(scenario==="reserved")h.seedKv(policy,"reserved");
+    if(scenario==="race")h.setScriptRaceHook(script=>{if(script.includes("local deleteGroup = ARGV[8]"))h.seedKv(policy,"reserved");});
+    const result=await read(await post(manage,{action:"leave"}));
+    assert.equal(result.status,scenario==="mfa"?401:scenario==="allowed"?200:409,scenario);
+    if(scenario==="allowed"){
+      assert.equal(h.getGroup(),undefined);
+      assert.equal(h.getMessages().length,0);
+      assert.equal(h.getZset("media:retired-group:g1:messages").length,1);
+      assert.deepEqual(await h.db.zrange("media:retired-groups",0,-1),["g1"]);
+    }else{
+      assert.ok(h.getGroup());assert.equal(h.getMessages().length,1);
+      assert.equal(h.pusherEvents.length,0);
+    }
+  }
+});
+
+
+test("reserved group blocks membership events, features, pins and their reads, including policy races",async()=>{
+  const {conversationPolicyKey}=h.loadRoute("src/lib/e2ee/conversation-policy.ts");
+  const policy=conversationPolicyKey("group--g1");
+  for(const scenario of ["reserved","race","mfa"]){
+    for(const kind of ["members","feature","pin"]){
+      h.reset({group:{memberIds:["owner"],adminIds:["owner"],creatorId:"owner"}});
+      h.seedSet("group:g1:members",["owner"]);
+      h.setMessages([{id:"m1",senderId:"owner",text:"fixture",timestamp:1,isPinned:true}]);
+      if(scenario==="reserved")h.seedKv(policy,"reserved");
+      if(scenario==="mfa")h.setSession("owner","Owner",{mfaPending:true});
+      if(scenario==="race")h.setScriptRaceHook(script=>{if(script.includes("PLAINTEXT_POLICY_BLOCKED")||script.includes("local addedIds = cjson.decode"))h.seedKv(policy,"reserved");});
+      const response=kind==="members"?await addMembers.POST(h.request({groupId:"g1",memberIds:["member"]})):kind==="feature"?await post(features,{action:"announce",text:"fixture"}):await post(pins,{messageId:"m1",pinned:false});
+      assert.equal(response.status,scenario==="mfa"?401:409,scenario+" "+kind);
+      assert.deepEqual(h.getGroup().memberIds,["owner"]);
+      assert.equal(h.getMessages().length,1);
+      assert.equal(h.getMessages()[0].isPinned,true);
+      assert.equal(h.pusherEvents.length,0);
+    }
+  }
+  h.reset();h.seedSet("group:g1:members",["owner"]);h.seedKv(policy,"reserved");
+  assert.equal((await get(features)).status,409);
+  assert.equal((await get(pins)).status,409);
+});
+
+
+test("group membership generation increases with removal, re-addition and settings changes",async()=>{
+  h.reset({group:{memberIds:["owner","member"],adminIds:["owner"],creatorId:"owner"}});
+  h.seedSet("group:g1:members",["owner","member"]);
+  const remove=await post(manage,{action:"remove",memberId:"member"});
+  assert.equal(remove.status,200);
+  assert.equal(h.getGroup().membershipGeneration,1);
+  const restored=await addMembers.POST(h.request({groupId:"g1",memberIds:["member"]}));
+  assert.equal(restored.status,200);
+  assert.equal(h.getGroup().membershipGeneration,2);
+  assert.deepEqual(h.getGroup().memberIds.sort(),["member","owner"]);
+  assert.equal((await post(manage,{action:"update",name:"Updated group"})).status,200);
+  assert.equal(h.getGroup().membershipGeneration,3);
+  h.setGroup({...h.getGroup(),membershipGeneration:Number.MAX_SAFE_INTEGER});
+  assert.equal((await post(manage,{action:"remove",memberId:"member"})).status,409);
+  assert.equal(h.getGroup().membershipGeneration,Number.MAX_SAFE_INTEGER);
+  assert.deepEqual(h.getGroup().memberIds.sort(),["member","owner"]);
+});
+
+test("standalone group creation rejects a retired generated ID without fanout",async()=>{
+  h.reset();
+  const create=h.loadRoute("src/app/api/group/create/route.ts");
+  h.seedKv("group:retired-identity:test-id-1","retired-v1");
+  const response=await create.POST(h.request({name:"New room",memberIds:["member"]}));
+  assert.equal(response.status,409);
+  assert.equal(h.getGroup("test-id-1"),undefined);
+  assert.equal(h.pusherEvents.length,0);
+});

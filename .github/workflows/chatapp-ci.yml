@@ -88,6 +88,7 @@ jobs:
           node --check scripts/staging-validation.cjs
           node --check scripts/staging-accessibility.cjs
           node --check scripts/staging-community-e2e.cjs
+          node --check scripts/staging-e2ee-messages.cjs
 
   redis-lua-integration:
     name: Real Redis Lua integration tests
@@ -229,6 +230,65 @@ jobs:
         run: |
           export NODE_PATH="$(npm root -g)"
           yarn test:a11y
+
+      - name: Authenticated group, community, session and passkey smoke with disposable Redis
+        timeout-minutes: 15
+        env:
+          NEXTAUTH_URL: http://127.0.0.1:3101
+          CHATAPP_SMOKE_URL: http://127.0.0.1:3101
+          UPSTASH_REDIS_REST_URL: http://127.0.0.1:8079
+          REDIS_KEY_PREFIX: "ci-smoke:"
+          SUPERADMIN_EMAILS: "ci-moderator@example.invalid"
+        run: |
+          set -euo pipefail
+          cleanup() {
+            if [[ -n "${server_pid:-}" ]]; then kill "$server_pid" || true; fi
+            docker rm -f smoke-http smoke-redis || true
+            docker network rm smoke-net || true
+          }
+          trap cleanup EXIT
+          docker network create smoke-net
+          docker run -d --name smoke-redis --network smoke-net redis:7.4-alpine
+          export SRH_TOKEN="$UPSTASH_REDIS_REST_TOKEN"
+          docker run -d --name smoke-http --network smoke-net -p 127.0.0.1:8079:80 \
+            -e SRH_MODE=env -e SRH_TOKEN -e SRH_CONNECTION_STRING=redis://smoke-redis:6379 \
+            hiett/serverless-redis-http:0.0.10
+          # Exercise durable notification delivery without contacting Pusher.
+          unset PUSHER_APP_SECRET
+          export VERCEL_BLOB_API_URL=http://127.0.0.1:8089
+          export VERCEL_BLOB_RETRIES=0
+          COMMUNITY_ATTACHMENT_ENCRYPTION_KEY="$(openssl rand -hex 32)"
+          echo "::add-mask::$COMMUNITY_ATTACHMENT_ENCRYPTION_KEY"
+          export COMMUNITY_ATTACHMENT_ENCRYPTION_KEY
+          node --require ./scripts/ci-community-blob.cjs node_modules/next/dist/bin/next start --hostname 127.0.0.1 --port 3101 > "$RUNNER_TEMP/auth-smoke.log" 2>&1 &
+          server_pid=$!
+          node scripts/wait-for-server.cjs
+          export NODE_PATH="$(npm root -g)"
+          chat_status=0
+          node scripts/authenticated-smoke.cjs || chat_status=$?
+
+          # WebAuthn requires a hostname. Keep passkey state separate from chat data.
+          kill "$server_pid"
+          wait "$server_pid" || true
+          server_pid=""
+          export NEXTAUTH_URL=http://localhost:3102
+          export CHATAPP_SMOKE_URL="$NEXTAUTH_URL" PASSKEY_ORIGIN="$NEXTAUTH_URL"
+          export PASSKEYS_ENABLED=true REDIS_KEY_PREFIX=ci-passkeys:
+          export E2EE_DEVICE_REGISTRY_ENABLED=true E2EE_KEY_DISTRIBUTION_ENABLED=true
+          export E2EE_DEVICE_EVENTS_ENABLED=true E2EE_EXPERIMENTAL_MESSAGES_ENABLED=true
+          export E2EE_SAS_ENABLED=true CHATAPP_E2EE_VALIDATE_SAS=true
+          export NODE_OPTIONS="--dns-result-order=ipv4first"
+          CHATPLUS_TOTP_ENCRYPTION_KEY="$(openssl rand -hex 32)"
+          echo "::add-mask::$CHATPLUS_TOTP_ENCRYPTION_KEY"
+          export CHATPLUS_TOTP_ENCRYPTION_KEY
+          node node_modules/next/dist/bin/next start --hostname 127.0.0.1 --port 3102 > "$RUNNER_TEMP/passkeys.log" 2>&1 &
+          server_pid=$!
+          node scripts/wait-for-server.cjs
+          passkey_status=0
+          node scripts/ci-passkeys.cjs || passkey_status=$?
+          node scripts/ci-encrypted-chat.cjs
+          test "$passkey_status" -eq 0
+          exit "$chat_status"
 
       - name: Upload production server log on failure
         if: failure()
@@ -648,6 +708,15 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
+      # The SHA checkout above is detached. Vercel uses the local branch
+      # for preview overrides and aliases. Keep PR previews on their own ref.
+      - name: Preserve staging branch identity for Vercel
+        if: github.event_name == 'push' && github.ref == 'refs/heads/staging'
+        run: |
+          git switch --create staging "$GITHUB_SHA"
+          test "$(git branch --show-current)" = staging
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+
       - name: Set up Node.js
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
         with:
@@ -667,8 +736,14 @@ jobs:
 
       - name: Deploy Preview with Vercel remote build
         env:
+          VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
+          VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
           VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
-        run: vercel deploy --yes --token="$VERCEL_TOKEN"
+        run: |
+          set -euo pipefail
+          deployment_url=$(vercel deploy --yes --token="$VERCEL_TOKEN")
+          printf '%s\n' "$deployment_url"
+          node scripts/update-staging-alias.cjs "$deployment_url"
 
   deploy-vercel-production:
     name: Deploy Vercel Production (independent of CI result)

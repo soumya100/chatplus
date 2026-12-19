@@ -1,9 +1,9 @@
 "use client"
 
-import { FC, useState } from "react"
+import { FC, useId, useState } from "react"
 import { Dialog, Transition } from "@headlessui/react"
 import { Fragment } from "react"
-import { Avatar, Button } from "@/common"
+import { Avatar } from "@/common"
 import { Check, Loader2, Users, X } from "lucide-react"
 import toast from "react-hot-toast"
 import axios from "axios"
@@ -25,6 +25,8 @@ const CreateGroupModal: FC<CreateGroupModalProps> = ({
     onGroupCreated
 }) => {
     const router = useRouter()
+    const groupNameId = useId()
+    const membersId = useId()
     const [groupName, setGroupName] = useState("")
     const [selectedFriendIds, setSelectedFriendIds] = useState<string[]>([])
     const [isLoading, setIsLoading] = useState(false)
@@ -98,6 +100,7 @@ const CreateGroupModal: FC<CreateGroupModalProps> = ({
                             <Dialog.Panel className="relative transform overflow-hidden rounded-2xl bg-white dark:bg-slate-900 border border-gray-200 dark:border-slate-800 text-left shadow-2xl transition-all sm:my-8 sm:w-full sm:max-w-md p-6 text-gray-900 dark:text-gray-100">
                                 <button
                                     type="button"
+                                    aria-label="Close create group dialog"
                                     onClick={onClose}
                                     className="absolute top-4 right-4 text-gray-400 hover:text-gray-600 dark:hover:text-gray-200 p-1.5 rounded-lg hover:bg-gray-100 dark:hover:bg-slate-800 transition"
                                 >
@@ -120,10 +123,11 @@ const CreateGroupModal: FC<CreateGroupModalProps> = ({
 
                                 <form onSubmit={handleCreateGroup} className="space-y-4">
                                     <div>
-                                        <label className="block text-xs font-semibold text-gray-700 dark:text-gray-300 mb-1.5">
+                                        <label htmlFor={groupNameId} className="block text-xs font-semibold text-gray-700 dark:text-gray-300 mb-1.5">
                                             Group Name
                                         </label>
                                         <input
+                                            id={groupNameId}
                                             type="text"
                                             required
                                             value={groupName}
@@ -135,9 +139,9 @@ const CreateGroupModal: FC<CreateGroupModalProps> = ({
 
                                     <div>
                                         <div className="flex items-center justify-between mb-1.5">
-                                            <label className="block text-xs font-semibold text-gray-700 dark:text-gray-300">
+                                            <span id={membersId} className="block text-xs font-semibold text-gray-700 dark:text-gray-300">
                                                 Add Members ({selectedFriendIds.length} selected)
-                                            </label>
+                                            </span>
                                         </div>
 
                                         {friends.length === 0 ? (
@@ -145,36 +149,38 @@ const CreateGroupModal: FC<CreateGroupModalProps> = ({
                                                 You haven&apos;t added any friends yet. Add friends first to invite them to groups.
                                             </p>
                                         ) : (
-                                            <div className="max-h-52 overflow-y-auto space-y-1.5 p-1 border border-gray-100 dark:border-slate-800 rounded-xl">
+                                            <div role="group" aria-labelledby={membersId} className="max-h-52 overflow-y-auto space-y-1.5 p-1 border border-gray-100 dark:border-slate-800 rounded-xl">
                                                 {friends.map((friend) => {
                                                     const isSelected = selectedFriendIds.includes(friend.id)
                                                     return (
-                                                        <div
+                                                        <button
+                                                            type="button"
+                                                            aria-pressed={isSelected}
                                                             key={friend.id}
                                                             onClick={() => toggleFriend(friend.id)}
-                                                            className={`flex items-center justify-between p-2 rounded-xl cursor-pointer transition ${
+                                                            className={`flex w-full items-center justify-between text-left focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-indigo-500 p-2 rounded-xl cursor-pointer transition ${
                                                                 isSelected
                                                                     ? "bg-indigo-50 dark:bg-indigo-950/40 border border-indigo-200 dark:border-indigo-800"
                                                                     : "hover:bg-gray-50 dark:hover:bg-slate-800/60 border border-transparent"
                                                             }`}
                                                         >
-                                                            <div className="flex items-center gap-3">
+                                                            <span className="flex items-center gap-3">
                                                                 <Avatar
                                                                     src={friend.image}
                                                                     name={friend.name}
                                                                     sizeClassName="w-8 h-8"
                                                                 />
-                                                                <div className="truncate text-xs">
-                                                                    <p className="font-semibold text-gray-900 dark:text-gray-100 truncate">
+                                                                <span className="truncate text-xs">
+                                                                    <span className="block font-semibold text-gray-900 dark:text-gray-100 truncate">
                                                                         {friend.name}
-                                                                    </p>
-                                                                    <p className="text-gray-400 text-[11px] truncate">
+                                                                    </span>
+                                                                    <span className="block text-gray-400 text-[11px] truncate">
                                                                         {friend.email}
-                                                                    </p>
-                                                                </div>
-                                                            </div>
+                                                                    </span>
+                                                                </span>
+                                                            </span>
 
-                                                            <div
+                                                            <span
                                                                 className={`w-5 h-5 rounded-md flex items-center justify-center border transition ${
                                                                     isSelected
                                                                         ? "bg-indigo-600 border-indigo-600 text-white"
@@ -182,8 +188,8 @@ const CreateGroupModal: FC<CreateGroupModalProps> = ({
                                                                 }`}
                                                             >
                                                                 {isSelected && <Check className="w-3.5 h-3.5" />}
-                                                            </div>
-                                                        </div>
+                                                            </span>
+                                                        </button>
                                                     )
                                                 })}
                                             </div>

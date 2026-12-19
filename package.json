@@ -24,6 +24,7 @@
     "test:a11y": "node scripts/accessibility-smoke.cjs"
   },
   "dependencies": {
+    "@matrix-org/matrix-sdk-crypto-wasm": "19.1.0",
     "@simplewebauthn/server": "^13.2.2",
     "@simplewebauthn/browser": "^13.2.2",
     "@headlessui/react": "^1.7.19",
