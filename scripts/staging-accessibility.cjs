@@ -2,6 +2,7 @@ const assert = require("node:assert/strict");
 
 const { chromium } = require("playwright");
 const { auditScreens } = require("./authenticated-accessibility.cjs");
+const { failureLocation, safeErrorName, browserErrorSummary } = require("./staging-check-failure.cjs");
 const { validateStagingOrigin, prepareBrowserContext } = require("./staging-target.cjs");
 const baseUrl = validateStagingOrigin();
 const email = process.env.CHATAPP_TEST_SUPERADMIN_EMAIL;
@@ -22,27 +23,29 @@ async function main() {
   assert.ok(communityId, "CHATAPP_TEST_COMMUNITY_ID must identify a dedicated staging community");
   assert.equal(new URL(baseUrl).protocol, "https:", "Staging accessibility checks require HTTPS");
   const browser = await chromium.launch({ headless: true, args: ["--no-sandbox"] });
-  const context = await browser.newContext({ viewport: { width: 390, height: 844 } });
-  await prepareBrowserContext(context, baseUrl);
-  const page = await context.newPage();
   const pageErrors = [];
-  page.on("pageerror", error => pageErrors.push(error.message));
-
   try {
+    const context = await browser.newContext({ viewport: { width: 390, height: 844 } });
+    await prepareBrowserContext(context, baseUrl);
+    const page = await context.newPage();
+    page.on("pageerror", error => pageErrors.push(browserErrorSummary("moderator", error, page.url())));
     const owner = await browser.newContext();
     await prepareBrowserContext(owner, baseUrl);
     const ownerPage = await owner.newPage();
-    ownerPage.on("pageerror", error => pageErrors.push(error.name));
+    ownerPage.on("pageerror", error => pageErrors.push(browserErrorSummary("owner", error, ownerPage.url())));
     await login(ownerPage, process.env.CHATAPP_TEST_ADMIN_EMAIL, process.env.CHATAPP_TEST_ADMIN_PASSWORD);
     await login(page, email, password);
     await auditScreens(baseUrl, communityId, ownerPage, page);
-    assert.deepEqual(pageErrors, [], "Authenticated admin screens must not throw uncaught browser errors");
+    assert.equal(pageErrors.length, 0, "Authenticated admin screens must not throw uncaught browser errors");
   } finally {
+    if (pageErrors.length) {
+      console.error("Authenticated browser errors:", pageErrors.length, JSON.stringify(pageErrors.slice(0, 10)));
+    }
     await browser.close();
   }
 }
 
 main().catch(error => {
-  console.error("Authenticated staging accessibility audit failed:", error.name);
+  console.error("Authenticated staging accessibility audit failed:", safeErrorName(error), failureLocation(error));
   process.exitCode = 1;
 });
