@@ -93,6 +93,7 @@ async function provision() {
       for (const [role, label] of [["alice","ALICE"],["bob","BOB"],["observer","OUTSIDER"]]) {
         const user = await fixture(db, "staging:", role, suffix);
         peers[role] = user.id;
+        publish("E2EE_"+label+"_ID", user.id);
         publish("E2EE_"+label+"_EMAIL", user.email);
         publish("E2EE_"+label+"_PASSWORD", user.password);
       }
