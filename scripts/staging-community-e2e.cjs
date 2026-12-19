@@ -1,3 +1,4 @@
+const { failureLocation } = require("./staging-check-failure.cjs");
 const { verifyCommunityJourney } = require("./community-journey.cjs");
 const { verifyAttachmentDownload } = require("./verify-attachment-download.cjs");
 const assert = require("node:assert/strict");
@@ -29,6 +30,12 @@ async function login(browser, role) {
   assert.ok(session.user?.id && !session.user.mfaPending,role+" must be fully authenticated");
   return {page,id:session.user.id};
 }
+function checkStatus(label, response, expected) {
+  const status = response.status();
+  if (status !== expected) console.error("Staging attachment check:", label, "expected", expected, "received", status);
+  assert.equal(status, expected, label);
+}
+
 async function main() {
   assert.equal(process.env.CHATAPP_STAGING_CONFIRMATION,"staging-only");
   assert.equal(new URL(base).protocol,"https:");
@@ -81,9 +88,9 @@ async function main() {
     const multipart = (buffer=attachmentBytes) => ({text:marker+" attachment",requestId:attachmentRequestId,file:{name:"qa-notes.txt",mimeType:"text/plain",buffer}});
     const publishAttachment = (page,buffer) => page.request.post(base+announcementEndpoint,{multipart:multipart(buffer)});
     const denied = await publishAttachment(member.page);
-    assert.equal(denied.status(),403);
+    checkStatus("member upload", denied, 403);
     const uploaded = await publishAttachment(admin.page);
-    assert.equal(uploaded.status(),201,"Encrypted attachment upload must succeed in staging");
+    checkStatus("admin upload", uploaded, 201);
     const {announcement} = await uploaded.json();
     assert.ok(announcement.attachment?.id);
     assert.equal(announcement.attachment.fileSize,attachmentBytes.length);
@@ -101,17 +108,17 @@ async function main() {
     assert.equal(announcement.attachment.fileName,"qa-notes.txt");
     assert.equal(announcement.attachment.digest,createHash("sha256").update(attachmentBytes).digest("hex"));
     const replayed = await publishAttachment(admin.page);
-    assert.equal(replayed.status(),200);
+    checkStatus("idempotent replay", replayed, 200);
     assert.deepEqual((await replayed.json()).announcement,announcement,"Replay must return only the same public metadata");
     const feed = await api(member.page,announcementEndpoint);
     assert.deepEqual(feed.announcements.find(item=>item.id===announcement.id),announcement,"Announcement feed must expose only the verified public metadata");
     const conflict = await publishAttachment(admin.page,Buffer.from("Different bytes"));
-    assert.equal(conflict.status(),409);
+    checkStatus("conflicting replay", conflict, 409);
     const downloadPath=announcementEndpoint+"?attachment="+encodeURIComponent(announcement.attachment.id);
     const forbidden=await outsider.page.request.get(base+downloadPath);
-    assert.equal(forbidden.status(),403);
+    checkStatus("outsider download", forbidden, 403);
     const authorized=await member.page.request.get(base+downloadPath);
-    assert.equal(authorized.status(),200);
+    checkStatus("member download", authorized, 200);
     assert.match(authorized.headers()["content-disposition"],/^attachment;/);
     assert.equal(authorized.headers()["cache-control"],"private, no-store");
     assert.deepEqual(await authorized.body(),attachmentBytes);
@@ -126,4 +133,4 @@ async function main() {
     console.log("Authenticated cross-group poll, RSVP, reload retry, attachment download and authorization checks passed.");
   } finally { await browser.close(); }
 }
-main().catch(error=>{ console.error("Staging community E2E failed:",error.name); process.exitCode=1; });
+main().catch(error=>{ console.error("Staging community E2E failed:",error.name, failureLocation(error)); process.exitCode=1; });

@@ -1,3 +1,4 @@
+const { failureLocation } = require("./staging-check-failure.cjs");
 // Dedicated, opt-in staging test. Never log credentials, keys, ciphertext,
 // plaintext, or Playwright traces. All message content is synthetic.
 const assert = require("node:assert/strict");
@@ -11,6 +12,7 @@ const timeout = 60000;
 const click = (page,name) => page.getByRole("button",{name,exact:true}).click({timeout});
 const waitText = (page,pattern) => page.getByText(pattern).first().waitFor({state:"visible",timeout});
 async function responseJson(response,expected,label) {
+  if (response.status() !== expected) console.error("E2EE status mismatch", expected, response.status());
   assert.equal(response.status(),expected,label+" HTTP status");
   return response.json();
 }
@@ -449,6 +451,6 @@ async function runLocalJourney(redis,authenticate,scenario){
 }
 module.exports = { auditStorage, runLocalJourney };
 if (require.main === module) main().catch(error=>{
-  console.error("Authenticated E2EE staging validation failed ("+error.name+"). Inspect the failing step without exposing credentials; revoke uniquely named QA devices if cleanup failed.");
+  console.error("Authenticated E2EE staging validation failed ("+error.name+"). Inspect the failing step without exposing credentials; revoke uniquely named QA devices if cleanup failed.", failureLocation(error));
   process.exitCode=1;
 });
