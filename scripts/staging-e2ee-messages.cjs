@@ -1,4 +1,5 @@
-const { failureLocation } = require("./staging-check-failure.cjs");
+const { failureLocation, safeErrorName } = require("./staging-check-failure.cjs");
+const { signInFixture } = require("./staging-browser-login.cjs");
 // Dedicated, opt-in staging test. Never log credentials, keys, ciphertext,
 // plaintext, or Playwright traces. All message content is synthetic.
 const assert = require("node:assert/strict");
@@ -27,15 +28,12 @@ async function login(browser,base,role){
   const context=await browser.newContext();
   await prepareBrowserContext(context,base);
   const page=await context.newPage();
-  await page.goto(base+"/login",{waitUntil:"domcontentloaded"});
-  assert.equal(new URL(page.url()).origin,base,"Credentials origin mismatch");
-  await page.locator("#login-email").fill(required("CHATAPP_E2EE_"+role+"_EMAIL"));
-  await page.locator("#login-password").fill(required("CHATAPP_E2EE_"+role+"_PASSWORD"));
-  await click(page,"Sign In with Password");
-  await page.waitForURL(url=>url.origin===base&&url.pathname.startsWith("/dashboard"),{timeout});
-  const session=await responseJson(await context.request.get(base+"/api/auth/session",{maxRedirects:0}),200,"Session");
-  assert.ok(session.user?.id&&!session.user.mfaPending,"Dedicated QA account must have a complete authenticated session");
-  return {context,page,id:session.user.id};
+  return signInFixture(page,context,{
+    base,role,timeout,
+    email:required("CHATAPP_E2EE_"+role+"_EMAIL"),
+    password:required("CHATAPP_E2EE_"+role+"_PASSWORD"),
+    expectedId:process.env["CHATAPP_TEST_E2EE_"+role+"_ID"],
+  });
 }
 async function checkFriends(account,peer,base){
   const friends=await responseJson(await account.context.request.get(base+"/api/friends/list",{maxRedirects:0}),200,"Friend list");
@@ -494,6 +492,6 @@ async function runLocalJourney(redis,authenticate,scenario){
 }
 module.exports = { auditStorage, runLocalJourney, ensureFixtures };
 if (require.main === module) main().catch(error=>{
-  console.error("Authenticated E2EE staging validation failed ("+error.name+"). Inspect the failing step without exposing credentials; revoke uniquely named QA devices if cleanup failed.", failureLocation(error));
+  console.error("Authenticated E2EE staging validation failed ("+safeErrorName(error)+"). Inspect the failing step without exposing credentials; revoke uniquely named QA devices if cleanup failed.", failureLocation(error));
   process.exitCode=1;
 });

@@ -140,6 +140,7 @@ jobs:
           node scripts/staging-accessibility.cjs
 
       - name: Run authenticated cross-group community browser tests
+        if: ${{ !cancelled() && steps.browser_setup.outcome == 'success' }}
         env:
           VERCEL_AUTOMATION_BYPASS_SECRET: ${{ secrets.VERCEL_AUTOMATION_BYPASS_SECRET }}
           CHATAPP_ISOLATED_BLOB: ${{ inputs.isolated_blob }}
