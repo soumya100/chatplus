@@ -18,3 +18,11 @@ Inventory project, team and branch settings by name and scope only. A staging ov
 6. Repeat authenticated staging validation including attachment authorization, passkeys, E2EE and SAS. Keep experimental encryption and migration flags disabled in production. Verify unrelated previews and development have no production credentials.
 
 Record deployment IDs, test run links and variable names only. Never paste secret values into logs, issues or pull requests.
+
+## Opt-in pull request previews
+
+A push to staging uses the existing staging branch overrides. A same-repository PR targeting staging with the `deploy-preview` label uses a separate project after the quality gate passes. Ordinary PRs require no preview credentials.
+
+Before using the label, configure GitHub Actions secrets `VERCEL_PR_PROJECT_ID`, `VERCEL_PR_ORG_ID` and `VERCEL_PR_TOKEN`. Use a separate project with disposable services, no inherited production credentials and a token limited to the preview resources. Confirm the token's actual permissions with the provider. The workflow checks for distinct project IDs and token strings, which cannot prove permission scope. Do not copy the primary project's variables or connect the staging alias.
+
+A missing configuration or reused project or token fails the requested preview. Remove the label to run validation alone. This job does not isolate existing deployments, change the primary project's shared secrets or protect against changes to the workflow itself. Review workflow changes before running them with secrets.
