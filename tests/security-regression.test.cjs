@@ -301,3 +301,27 @@ test("legacy MFA migration preserves recovery hashes and rejects conflicting enr
   assert.match(migration, /user.security.twoFactorEnabled then return -1/);
   assert.match(auth, /await migrateLegacyMfa\(user.id, persisted\)/);
 });
+
+test("opt-in PR previews use separate credentials and cannot publish the staging alias", () => {
+  const workflow = read(".github/workflows/chatapp-ci.yml");
+  const start = workflow.indexOf("  deploy-vercel-preview:");
+  const split = workflow.indexOf("  deploy-isolated-pr-preview:");
+  const end = workflow.indexOf("  deploy-vercel-production:");
+  assert.ok(start > 0 && split > start && end > split);
+  const staging = workflow.slice(start, split);
+  const preview = workflow.slice(split, end);
+  assert.ok(staging.includes("always() && github.event_name == 'push' && github.ref == 'refs/heads/staging'"));
+  assert.ok(staging.includes("node scripts/update-staging-alias.cjs"));
+  assert.ok(preview.includes("needs: pr-quality-gate"));
+  assert.ok(preview.includes("github.event.pull_request.head.repo.full_name == github.repository"));
+  assert.ok(preview.includes("contains(github.event.pull_request.labels.*.name, 'deploy-preview')"));
+  assert.ok(preview.includes("secrets.VERCEL_PR_PROJECT_ID != secrets.VERCEL_PROJECT_ID"));
+  assert.ok(preview.includes("secrets.VERCEL_PR_TOKEN != secrets.VERCEL_TOKEN"));
+  assert.ok(preview.includes('if [[ "$ISOLATED" != true'));
+  assert.ok(preview.includes("persist-credentials: false"));
+  assert.doesNotMatch(preview, /update-staging-alias|--prod|always\(\)/);
+  for (const key of ["TOKEN", "PROJECT_ID", "ORG_ID"]) {
+    assert.ok(preview.includes("VERCEL_" + key + ": ${{ secrets.VERCEL_PR_" + key + " }}"));
+    assert.ok(!preview.includes("VERCEL_" + key + ": ${{ secrets.VERCEL_" + key + " }}"));
+  }
+});

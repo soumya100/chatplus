@@ -675,16 +675,7 @@ jobs:
       group: vercel-preview-${{ github.event.pull_request.number || github.ref }}
       cancel-in-progress: true
     if: >-
-      always() &&
-      (
-        (github.event_name == 'push' && github.ref == 'refs/heads/staging') ||
-        (github.event_name == 'pull_request' &&
-         github.event.pull_request.base.ref == 'staging' &&
-         github.event.pull_request.head.repo.full_name == github.repository &&
-         contains(github.event.pull_request.labels.*.name, 'deploy-preview') &&
-         (github.event.action != 'labeled' || github.event.label.name == 'deploy-preview') &&
-         github.event.action != 'unlabeled')
-      )
+      always() && github.event_name == 'push' && github.ref == 'refs/heads/staging'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     permissions:
@@ -703,13 +694,13 @@ jobs:
             fi
           done
 
-      - name: Checkout staging commit (branch push or PR head)
+      - name: Checkout staging commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          ref: ${{ github.sha }}
 
       # The SHA checkout above is detached. Vercel uses the local branch
-      # for preview overrides and aliases. Keep PR previews on their own ref.
+      # for preview overrides and aliases.
       - name: Preserve staging branch identity for Vercel
         if: github.event_name == 'push' && github.ref == 'refs/heads/staging'
         run: |
@@ -744,6 +735,65 @@ jobs:
           deployment_url=$(vercel deploy --yes --token="$VERCEL_TOKEN")
           printf '%s\n' "$deployment_url"
           node scripts/update-staging-alias.cjs "$deployment_url"
+
+  deploy-isolated-pr-preview:
+    name: Deploy isolated PR preview
+    needs: pr-quality-gate
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.base.ref == 'staging' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      contains(github.event.pull_request.labels.*.name, 'deploy-preview') &&
+      (github.event.action != 'labeled' || github.event.label.name == 'deploy-preview') &&
+      github.event.action != 'unlabeled'
+    concurrency:
+      group: vercel-isolated-pr-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - name: Require a separate preview project and scoped credentials
+        env:
+          ISOLATED: ${{ secrets.VERCEL_PROJECT_ID != '' && secrets.VERCEL_PR_PROJECT_ID != secrets.VERCEL_PROJECT_ID && secrets.VERCEL_PR_TOKEN != secrets.VERCEL_TOKEN }}
+          PR_PROJECT: ${{ secrets.VERCEL_PR_PROJECT_ID }}
+          PR_ORG: ${{ secrets.VERCEL_PR_ORG_ID }}
+          PR_TOKEN: ${{ secrets.VERCEL_PR_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ "$ISOLATED" != true || -z "$PR_PROJECT" || -z "$PR_ORG" || -z "$PR_TOKEN" ]]; then
+            echo "::error::Configure isolated PR preview credentials or remove the deploy-preview label."
+            exit 1
+          fi
+
+      - name: Checkout the requested PR revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: 22
+          package-manager-cache: false
+
+      - name: Install pinned Vercel CLI
+        run: npm install --global vercel@68.0.0
+
+      - name: Deploy only to the isolated preview project
+        env:
+          VERCEL_ORG_ID: ${{ secrets.VERCEL_PR_ORG_ID }}
+          VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PR_PROJECT_ID }}
+          VERCEL_TOKEN: ${{ secrets.VERCEL_PR_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ -e .vercel || -L .vercel ]]; then
+            echo "::error::PR previews cannot supply Vercel project links."
+            exit 1
+          fi
+          vercel deploy --yes --token="$VERCEL_TOKEN"
 
   deploy-vercel-production:
     name: Deploy Vercel Production after validation
