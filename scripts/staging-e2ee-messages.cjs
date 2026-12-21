@@ -25,15 +25,21 @@ async function registry(account,base) {
   return result.devices;
 }
 async function login(browser,base,role){
+  const started=Date.now();
   const context=await browser.newContext();
   await prepareBrowserContext(context,base);
   const page=await context.newPage();
-  return signInFixture(page,context,{
+  const account=await signInFixture(page,context,{
     base,role,timeout,
     email:required("CHATAPP_E2EE_"+role+"_EMAIL"),
     password:required("CHATAPP_E2EE_"+role+"_PASSWORD"),
     expectedId:process.env["CHATAPP_TEST_E2EE_"+role+"_ID"],
   });
+  // The registry requires a sign-in within ten minutes. Leave time for
+  // network latency and keep the original browser for the denial check.
+  account.refreshForRevocation=()=>Date.now()-started>=8*60_000
+    ? login(browser,base,role) : null;
+  return account;
 }
 async function checkFriends(account,peer,base){
   const friends=await responseJson(await account.context.request.get(base+"/api/friends/list",{maxRedirects:0}),200,"Friend list");
@@ -283,13 +289,24 @@ async function rotate(account,peer){
 async function requestMessage(account,base,payload){
   return account.context.request.post(base+endpoint,{headers:{origin:base},data:payload,maxRedirects:0});
 }
-async function revokeCreated(account,base){
-  if(!account?.createdName)return;
+async function revokeCreated(account,base,requiredDevice=false){
+  if(!requiredDevice&&!account?.createdName)return;
+  assert.ok(account?.createdName,"Missing test device name");
   const devices=await registry(account,base);
   const created=devices.find(d=>d.name===account.createdName&&d.revokedAt===null);
-  if(!created)return;
+  if(!created){
+    assert.ok(!requiredDevice,"Expected an active test device before the revocation check");
+    return;
+  }
   if(account.deviceId)assert.equal(created.deviceId,account.deviceId);
-  await revokeAndVerify(account,base,created);
+  const fresh=await account.refreshForRevocation?.();
+  if(!fresh)return revokeAndVerify(account,base,created);
+  try{
+    assert.ok(fresh.id===account.id,"Refusing to revoke under a different account");
+    await revokeAndVerify(fresh,base,created);
+  }finally{
+    await fresh.context.close();
+  }
 }
 async function revokeAndVerify(account,base,created){
   const response=await account.context.request.post(base+"/api/e2ee/devices",{headers:{origin:base},data:{action:"revoke",deviceId:created.deviceId},maxRedirects:0});
@@ -338,7 +355,7 @@ async function main(){
 async function runJourney(base,redis,prefix,authenticate,scenario="staging"){
   const { chromium } = require("playwright");
   const browser=await chromium.launch({headless:true});
-  let alice,bob,outsider;
+  let alice,bob,outsider,journeyFailed=false;
   const run="QA E2EE "+randomUUID();
   try{
     alice=await authenticate(browser,base,"ALICE");
@@ -447,13 +464,14 @@ async function runJourney(base,redis,prefix,authenticate,scenario="staging"){
     await click(bob.page,"Retrieve and decrypt history");
     await bob.page.getByText(next,{exact:true}).waitFor({timeout});
     assert.equal(networkLeak,false,"Synthetic plaintext appeared in an outgoing browser request");
-    await revokeCreated(bob,base);
+    await revokeCreated(bob,base,true);
     assert.equal((await requestMessage(bob,base,historyRequest)).status(),403,"Revoked device must not retrieve history");
     await alice.page.locator("#e2ee-test-text").fill("synthetic revoked-device check");
     await click(alice.page,"Encrypt and send test message");
     await waitText(alice.page,/Experimental message operation failed/);
     console.log("PASS: authenticated independent browsers, encrypted storage, lost-response retry, replay and outsider rejection, reload decryption, session rotation and revocation.");
   } catch (error) {
+    journeyFailed=true;
     if (base === "http://localhost:3102") {
       // Map only known static messages to source lines. Never print page contents.
       const files = ["src/lib/e2ee/browser-enrollment.ts", "src/components/security/EncryptionDeviceSettings.tsx", "src/components/security/ExperimentalSasDialog.tsx", "src/lib/e2ee/device-event-contract.ts", "src/lib/e2ee/message-contract.ts"];
@@ -473,9 +491,15 @@ async function runJourney(base,redis,prefix,authenticate,scenario="staging"){
     }
     throw error;
   }finally{
-    try{await revokeCreated(alice,base);}finally{
-      try{await revokeCreated(bob,base);}finally{await browser.close();}
+    let cleanupFailure;
+    for(const account of [alice,bob]){
+      try{await revokeCreated(account,base);}catch(error){
+        console.error("Fixture cleanup failed",safeErrorName(error),failureLocation(error));
+        cleanupFailure??=error;
+      }
     }
+    await browser.close();
+    if(cleanupFailure&&!journeyFailed)throw cleanupFailure;
   }
 }
 // Never print Playwright call logs or response bodies, which may contain
@@ -490,7 +514,7 @@ async function runLocalJourney(redis,authenticate,scenario){
   assert.equal(process.env.REDIS_KEY_PREFIX,"ci-passkeys:");
   return runJourney("http://localhost:3102",redis,"ci-passkeys:",authenticate,scenario);
 }
-module.exports = { auditStorage, runLocalJourney, ensureFixtures };
+module.exports = { auditStorage, runLocalJourney, ensureFixtures, revokeCreated };
 if (require.main === module) main().catch(error=>{
   console.error("Authenticated E2EE staging validation failed ("+safeErrorName(error)+"). Inspect the failing step without exposing credentials; revoke uniquely named QA devices if cleanup failed.", failureLocation(error));
   process.exitCode=1;
