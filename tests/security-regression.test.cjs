@@ -139,7 +139,7 @@ test("CI installs no OS packages and the Redis suites use the in-repo RESP clien
   assert.ok(fs.existsSync(path.join(root, "tests", "helpers", "resp-redis-client.cjs")), "the RESP client helper must exist");
 });
 
-test("GitHub validation stays tokenless and Vercel deployment is independent", () => {
+test("GitHub validation stays tokenless and production requires the quality gate", () => {
   const workflow = read(".github/workflows/chatapp-ci.yml");
   const previewIndex = workflow.indexOf("  deploy-vercel-preview:");
   const productionIndex = workflow.indexOf("  deploy-vercel-production:");
@@ -148,17 +148,30 @@ test("GitHub validation stays tokenless and Vercel deployment is independent", (
   const validationJobs = workflow.slice(0, previewIndex);
   assert.equal(validationJobs.includes("secrets."), false, "validation jobs must not consume Vercel credentials");
   const deploymentJobs = workflow.slice(previewIndex);
-  assert.ok(deploymentJobs.includes("always()"), "deployments must run even after failed validation");
+  const production = workflow.slice(productionIndex);
+  assert.match(production, /^    needs: pr-quality-gate$/m);
+  assert.ok(production.includes("needs.pr-quality-gate.result == 'success'"));
+  assert.ok(production.includes("github.event_name == 'push'"));
+  assert.ok(production.includes("github.ref == 'refs/heads/main'"));
+  assert.doesNotMatch(production, /always\(\)/);
+  assert.equal(JSON.parse(read("vercel.json")).git.deploymentEnabled, false);
   assert.ok(deploymentJobs.includes("vercel deploy --yes --token="), "Preview must use Vercel remote build");
   assert.ok(deploymentJobs.includes("vercel deploy --yes --prod --token="), "Production must use Vercel remote build");
   assert.equal(deploymentJobs.includes("vercel pull "), false, "masked secrets must not be pulled into CI");
   assert.equal(deploymentJobs.includes("vercel build"), false, "the CI runner must not build with masked secrets");
-  assert.equal(deploymentJobs.includes("needs:"), false, "deployment jobs must not depend on validation jobs");
 });
-test("production recovery deployment is manual and cannot be triggered by CI status", () => {
+test("production recovery requires successful main validation and manual dispatch", () => {
   const workflow = read(".github/workflows/deploy-production.yml");
   assert.ok(workflow.includes("workflow_dispatch:"), "manual recovery deployment must remain available");
-  assert.equal(workflow.includes("workflow_run:"), false, "production recovery must not depend on CI status");
+  assert.ok(workflow.includes("branch=main&event=push&head_sha=$GITHUB_SHA"));
+  assert.match(workflow, /^    needs: verify$/m);
+  assert.ok(workflow.includes('test "$gate" = success'));
+  for (const file of ["chatapp-ci.yml", "deploy-production.yml"]) {
+    const source = read(".github/workflows/" + file);
+    const check = source.indexOf("git/ref/heads/main");
+    assert.ok(check > 0 && check < source.indexOf("vercel deploy --yes --prod"));
+    assert.ok(source.includes("group: chatapp-production-deploy"));
+  }
 });
 test("dashboard authorization remains enforced at the middleware boundary", () => {
   const middleware = read("src/middleware.ts");

@@ -746,9 +746,14 @@ jobs:
           node scripts/update-staging-alias.cjs "$deployment_url"
 
   deploy-vercel-production:
-    name: Deploy Vercel Production (independent of CI result)
+    name: Deploy Vercel Production after validation
+    needs: pr-quality-gate
+    environment: production
+    concurrency:
+      group: chatapp-production-deploy
+      cancel-in-progress: false
     if: >-
-      always() &&
+      success() && needs.pr-quality-gate.result == 'success' &&
       github.event_name == 'push' &&
       github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
@@ -790,6 +795,13 @@ jobs:
         run: |
           mkdir -p .vercel
           printf '{"orgId":"%s","projectId":"%s"}\n' "$VERCEL_ORG_ID" "$VERCEL_PROJECT_ID" > .vercel/project.json
+
+      - name: Verify current main revision
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')" = "$GITHUB_SHA"
 
       - name: Deploy Production with Vercel remote build
         env:
