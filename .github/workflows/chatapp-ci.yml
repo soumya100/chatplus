@@ -211,6 +211,11 @@ jobs:
           CHATAPP_SMOKE_URL: http://127.0.0.1:3100
         run: node scripts/wait-for-server.cjs
 
+      - name: Verify signed-out routing and NextAuth callback isolation
+        env:
+          CHATAPP_SMOKE_URL: http://127.0.0.1:3100
+        run: node scripts/smoke-test.cjs --signed-out-only
+
       - name: HTTP smoke and unauthenticated API matrix
         env:
           CHATAPP_SMOKE_URL: http://127.0.0.1:3100
