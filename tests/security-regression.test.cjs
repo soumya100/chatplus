@@ -325,3 +325,19 @@ test("opt-in PR previews use separate credentials and cannot publish the staging
     assert.ok(!preview.includes("VERCEL_" + key + ": ${{ secrets.VERCEL_" + key + " }}"));
   }
 });
+
+test("manual recovery uses the tested production project IDs without a Vercel account lookup", () => {
+  function productionLink(file) {
+    const source = read(".github/workflows/" + file);
+    const start = source.lastIndexOf("      - name: Link Vercel project");
+    const end = source.lastIndexOf("      - name: Verify current main revision");
+    assert.ok(start > 0 && end > start, file);
+    const step = source.slice(start, end).trim();
+    assert.ok(step.includes("VERCEL_ORG_ID") && step.includes("VERCEL_PROJECT_ID"));
+    assert.ok(step.includes(".vercel/project.json"));
+    assert.doesNotMatch(step, /VERCEL_TOKEN|vercel link/);
+    return step;
+  }
+  assert.equal(productionLink("deploy-production.yml"), productionLink("chatapp-ci.yml"));
+  assert.doesNotMatch(read(".github/workflows/deploy-production.yml"), /\bvercel link\b/);
+});
