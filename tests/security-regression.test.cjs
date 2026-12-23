@@ -341,3 +341,14 @@ test("manual recovery uses the tested production project IDs without a Vercel ac
   assert.equal(productionLink("deploy-production.yml"), productionLink("chatapp-ci.yml"));
   assert.doesNotMatch(read(".github/workflows/deploy-production.yml"), /\bvercel link\b/);
 });
+
+test("production smoke requires a confirmed public alias and keeps redirect checks strict", () => {
+  const workflow = read(".github/workflows/deploy-production.yml");
+  const deploy = workflow.indexOf("vercel deploy --yes --prod");
+  const alias = workflow.indexOf('$(NF-1) == "Aliased" && $NF == origin');
+  const smoke = workflow.indexOf('CHATAPP_SMOKE_URL: ${{ vars.CHATAPP_BASE_URL }}');
+  assert.ok(deploy > 0 && deploy < alias && alias < smoke);
+  assert.ok(workflow.includes('CHATAPP_BASE_URL: ${{ vars.CHATAPP_BASE_URL }}'));
+  assert.doesNotMatch(workflow,/steps\.deploy\.outputs\.url/);
+  assert.ok(read("scripts/smoke-test.cjs").includes('redirect: "manual"'));
+});

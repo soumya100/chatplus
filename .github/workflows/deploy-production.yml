@@ -79,20 +79,25 @@ jobs:
           test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')" = "$GITHUB_SHA"
 
       - name: Deploy production with Vercel remote build
-        id: deploy
         env:
           VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          CHATAPP_BASE_URL: ${{ vars.CHATAPP_BASE_URL }}
         shell: bash
         run: |
-          vercel deploy --yes --prod --token "$VERCEL_TOKEN" | tee /tmp/vercel-deploy.log
-          deployment_url="$(grep -Eo 'https://[^[:space:]]+\.vercel\.app' /tmp/vercel-deploy.log | head -n 1)"
-          if [ -z "$deployment_url" ]; then
-            echo "Could not extract the Vercel deployment URL from CLI output."
+          set -euo pipefail
+          origin="${CHATAPP_BASE_URL%/}"
+          [[ "$origin" =~ ^https://[a-zA-Z0-9.-]+$ ]] || { echo "::error::Invalid production origin"; exit 1; }
+          log="$(mktemp)"
+          trap 'rm -f "$log"' EXIT
+          vercel deploy --yes --prod --token="$VERCEL_TOKEN" 2>&1 | tee "$log"
+          # The deployment-specific URL can redirect to Vercel authentication.
+          # Only smoke the configured public origin after the CLI confirms cutover.
+          awk -v origin="$origin" 'NF >= 2 && $(NF-1) == "Aliased" && $NF == origin { found=1 } END { exit !found }' "$log" || {
+            echo "::error::Vercel did not confirm the expected production alias"
             exit 1
-          fi
-          echo "url=$deployment_url" >> "$GITHUB_OUTPUT"
+          }
 
       - name: Verify deployed application
         env:
-          CHATAPP_SMOKE_URL: ${{ steps.deploy.outputs.url }}
+          CHATAPP_SMOKE_URL: ${{ vars.CHATAPP_BASE_URL }}
         run: node scripts/smoke-test.cjs
