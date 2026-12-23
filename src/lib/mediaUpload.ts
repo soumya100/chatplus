@@ -56,6 +56,7 @@ export async function uploadMedia(file: File, chatId: string): Promise<UploadedM
 
   const stored = await prepareUpload(file.name, uploadBody)
   const blob = await upload(stored.path, stored.body, {
+    contentType: stored.body.type || undefined,
     access: "public",
     handleUploadUrl: "/api/upload",
     clientPayload: JSON.stringify(scope),

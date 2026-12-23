@@ -81,6 +81,7 @@ export async function uploadAIAttachment(
   const kind = classifyAIAttachment(mimeType, fileName)
   const stored = kind === "image" ? { path: fileName, body: uploadBody } : await prepareUpload(fileName, uploadBody)
   const blob = await upload(stored.path, stored.body, {
+    contentType: stored.body.type || undefined,
     access: "public",
     handleUploadUrl: "/api/ai/attachments/upload",
     clientPayload: JSON.stringify({ contentType: mimeType, fileName }),

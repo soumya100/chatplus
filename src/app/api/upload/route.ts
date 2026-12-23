@@ -146,13 +146,14 @@ export async function POST(request: Request) {
                 if(validUntil===-1)throw new Error("UPLOAD_POLICY_BLOCKED")
                 if(validUntil===-3)throw new Error("UPLOAD_FORBIDDEN")
                 if(!Number.isSafeInteger(validUntil)||validUntil<=Date.now())throw new Error("UPLOAD_WINDOW_UNAVAILABLE")
-                return {
+                const token = {
                     validUntil,
-                    allowedContentTypes: packed ? [gzipMime] : ALLOWED_CONTENT_TYPES,
+                    allowedContentTypes: ALLOWED_CONTENT_TYPES,
                     maximumSizeInBytes: MAX_UPLOAD_SIZE,
                     addRandomSuffix: true,
                     tokenPayload: JSON.stringify({ userId: session.user.id, chatId, purpose: "legacy-chat-attachment-v1" })
                 }
+                return packed ? { ...token, allowedContentTypes: [gzipMime] } : token
             },
             onUploadCompleted: async ({blob,tokenPayload}) => {
                 let metadata
