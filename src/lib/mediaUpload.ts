@@ -1,3 +1,4 @@
+import { prepareUpload } from "@/lib/attachment-compression"
 import { upload } from "@vercel/blob/client"
 import { legacyUploadScopeSchema } from "./e2ee/legacy-upload-contract"
 
@@ -53,7 +54,8 @@ export async function uploadMedia(file: File, chatId: string): Promise<UploadedM
       ? file.slice(0, file.size, canonicalDocumentMimeTypes[extension])
       : file
 
-  const blob = await upload(file.name, uploadBody, {
+  const stored = await prepareUpload(file.name, uploadBody)
+  const blob = await upload(stored.path, stored.body, {
     access: "public",
     handleUploadUrl: "/api/upload",
     clientPayload: JSON.stringify(scope),

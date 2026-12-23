@@ -1,3 +1,4 @@
+import { packedPath, gzipMime } from "@/lib/attachment-compression"
 import { handleUpload } from "@vercel/blob/client"
 import { getServerSession } from "next-auth"
 import { authOptions } from "@/lib/auth"
@@ -103,12 +104,16 @@ export async function POST(request: Request) {
           .split(";")[0].trim().toLowerCase()
         if (!ALLOWED_TYPES.has(contentType)) throw new Error("Unsupported file content type")
 
+        const packed = packedPath(pathname, MAX_FILE_SIZE)
+        if (packed && (packed.type !== contentType || contentType.startsWith("image/"))) {
+          throw new Error("Unsupported file content type")
+        }
         const filename = safeFilename(uploadMetadata.fileName || pathname)
         const extension = filename.includes(".") ? filename.split(".").pop()?.toLowerCase() || "" : ""
         if (BLOCKED_EXTENSIONS.has(extension)) throw new Error("This active or executable file format cannot be uploaded")
 
         return {
-          allowedContentTypes: [contentType],
+          allowedContentTypes: [packed ? gzipMime : contentType],
           maximumSizeInBytes: MAX_FILE_SIZE,
           addRandomSuffix: true,
           tokenPayload: JSON.stringify({
