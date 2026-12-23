@@ -1,10 +1,11 @@
+import { smallerGzip, restoreGzip } from "@/lib/attachment-compression"
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto"
 import { put } from "@vercel/blob"
 
 export const MAX_COMMUNITY_ATTACHMENT_BYTES = 3 * 1024 * 1024
 export const COMMUNITY_ATTACHMENT_RETENTION_SECONDS = 90 * 86400
 export type CommunityAttachment = { id: string; fileName: string; fileSize: number; digest: string }
-export type StoredCommunityAttachment = CommunityAttachment & { blobUrl: string; communityId: string; expiresAt: number }
+export type StoredCommunityAttachment = CommunityAttachment & { gzipSize?: number; blobUrl: string; communityId: string; expiresAt: number }
 
 export function attachmentKey(communityId: string, id: string) {
   return `community:${communityId}:attachment:${id}`
@@ -58,17 +59,37 @@ export function isCommunityEncryptedBlobUrl(value: unknown): value is string {
 }
 
 export async function storeCommunityAttachment(communityId: string, id: string, bytes: Buffer, metadata: Omit<CommunityAttachment,"id">): Promise<StoredCommunityAttachment> {
-  const encrypted = encryptCommunityAttachment(bytes,communityId,id)
+  const compressed = await smallerGzip(new Blob([new Uint8Array(bytes)]))
+  const payload = compressed ? Buffer.from(await compressed.arrayBuffer()) : bytes
+  const encrypted = encryptCommunityAttachment(payload,communityId,id)
   const blob = await put(`community-encrypted/${id}.bin`,encrypted,{ access:"public", contentType:"application/octet-stream", addRandomSuffix:true })
   if (!isCommunityEncryptedBlobUrl(blob.url)) throw new Error("Unexpected attachment storage URL")
-  return { ...metadata,id,communityId,blobUrl:blob.url,expiresAt:Date.now()+COMMUNITY_ATTACHMENT_RETENTION_SECONDS*1000 }
+  return { ...metadata,...(compressed ? {gzipSize: payload.length} : {}),id,communityId,blobUrl:blob.url,expiresAt:Date.now()+COMMUNITY_ATTACHMENT_RETENTION_SECONDS*1000 }
+}
+
+export async function readCommunityAttachment(response: Response, stored: StoredCommunityAttachment) {
+  const { fileSize, gzipSize, communityId, id } = stored
+  const size = gzipSize ?? fileSize
+  const length = Number(response.headers.get("content-length"))
+  if (!Number.isSafeInteger(fileSize) || fileSize < 1 || fileSize > MAX_COMMUNITY_ATTACHMENT_BYTES ||
+      !Number.isSafeInteger(size) || size < 1 || size > fileSize || length !== size + 28 || !response.body) {
+    throw new Error("Invalid attachment length")
+  }
+  const encrypted = await readBoundedCommunityBody(response, length)
+  if (encrypted.length !== length) throw new Error("Incomplete attachment")
+  // Authenticate before expanding. Legacy records have no gzipSize.
+  const payload = decryptCommunityAttachment(Buffer.from(encrypted), communityId, id)
+  if (gzipSize === undefined) return payload
+  const bytes = await restoreGzip(new Blob([new Uint8Array(payload)]).stream(), fileSize, MAX_COMMUNITY_ATTACHMENT_BYTES)
+  if (createHash("sha256").update(bytes).digest("hex") !== stored.digest) throw new Error("Attachment digest mismatch")
+  return Buffer.from(bytes)
 }
 
 export class CommunityBodyTooLarge extends Error {}
 
 // Enforce actual streamed bytes as well as advertised Content-Length; do
 // not allow a missing or false header to bypass the multipart limit.
-export async function readBoundedCommunityBody(request: Request, maxBytes: number): Promise<Uint8Array> {
+export async function readBoundedCommunityBody(request: Request | Response, maxBytes: number): Promise<Uint8Array> {
   const advertised = request.headers.get("content-length")
   if (advertised !== null && (!/^\d+$/.test(advertised) || Number(advertised) > maxBytes)) throw new CommunityBodyTooLarge()
   const reader = request.body?.getReader()

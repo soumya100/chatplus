@@ -1,3 +1,4 @@
+import { packedUrl, gzipMime, restoreGzip } from "@/lib/attachment-compression"
 import { inflateRawSync } from "node:zlib"
 import { extractText } from "pdfnative"
 import * as XLSX from "xlsx"
@@ -309,8 +310,14 @@ export async function processAIAttachment(
 
   const head = await fetch(blobUrl, { method: "HEAD", redirect: "error", signal, cache: "no-store" })
   if (!head.ok) throw new Error("Unable to read " + attachment.fileName + " from file storage.")
-  const actualMime = (head.headers.get("content-type") || "application/octet-stream").split(";")[0].trim().toLowerCase()
-  const actualSize = Number(head.headers.get("content-length") || attachment.fileSize)
+  const storedMime = (head.headers.get("content-type") || "application/octet-stream").split(";")[0].trim().toLowerCase()
+  const packed = packedUrl(blobUrl, MAX_FILE_SIZE)
+  if (packed && (storedMime !== gzipMime || packed.type !== attachment.mimeType ||
+      packed.size !== attachment.fileSize || attachment.kind === "image")) {
+    throw new Error("Inconsistent compressed attachment metadata.")
+  }
+  const actualMime = packed?.type ?? storedMime
+  const actualSize = packed?.size ?? Number(head.headers.get("content-length") || attachment.fileSize)
   if (!Number.isFinite(actualSize) || actualSize < 1 || actualSize > MAX_FILE_SIZE) {
     throw new Error(attachment.fileName + " exceeds the 15 MiB processing limit.")
   }
@@ -340,7 +347,10 @@ export async function processAIAttachment(
 
   const response = await fetch(blobUrl, { redirect: "error", signal, cache: "no-store" })
   if (!response.ok) throw new Error("Unable to download " + attachment.fileName + " for processing.")
-  const bytes = Buffer.from(await response.arrayBuffer())
+  if (!response.body) throw new Error("Attachment has no content.")
+  const bytes = packed
+    ? Buffer.from(await restoreGzip(response.body, packed.size, MAX_FILE_SIZE))
+    : Buffer.from(await response.arrayBuffer())
   if (bytes.length > MAX_FILE_SIZE) throw new Error(attachment.fileName + " exceeds the 15 MiB processing limit.")
 
   let extracted = ""

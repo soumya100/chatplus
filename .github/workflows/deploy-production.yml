@@ -1,11 +1,6 @@
 name: Manually Redeploy ChatApp to Vercel Production
 
-# Automatic production deployment is intentionally independent of CI status.
-# This workflow is a manual recovery/redeploy path, with a post-deploy smoke test.
-
-# Automatic main-branch production deploy is handled by ChatApp CI's
-# independent deploy-vercel-production job. Keep this workflow as a manual
-# recovery/redeploy entry point only.
+# Recovery is limited to the current main revision with a successful quality gate.
 on:
   workflow_dispatch:
 
@@ -17,21 +12,37 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  verify:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - name: Require the latest main push quality gate for this revision
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          api="repos/$GITHUB_REPOSITORY/actions"
+          run_id=$(gh api "$api/workflows/chatapp-ci.yml/runs?branch=main&event=push&head_sha=$GITHUB_SHA&per_page=1" --jq '.workflow_runs[0].id // empty')
+          [[ "$run_id" =~ ^[0-9]+$ ]]
+          gate=$(gh api "$api/runs/$run_id/jobs?filter=latest&per_page=100" --jq '[.jobs[] | select(.name == "PR quality gate")] | if length == 1 then .[0].conclusion else "missing" end')
+          test "$gate" = success
+
   deploy:
+    needs: verify
     name: Manual production redeploy
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     environment: production
     timeout-minutes: 30
-    env:
-      VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
-      VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
-      VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
     steps:
       - name: Checkout the tested commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
+          ref: ${{ github.sha }}
 
       - name: Set up Node.js
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
@@ -40,29 +51,36 @@ jobs:
           package-manager-cache: false
 
       - name: Check deployment credentials
-        id: config
-        shell: bash
+        env:
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
+          VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
         run: |
-          if [ -n "$VERCEL_TOKEN" ] && [ -n "$VERCEL_ORG_ID" ] && [ -n "$VERCEL_PROJECT_ID" ]; then
-            echo "configured=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "configured=false" >> "$GITHUB_OUTPUT"
-            echo "Vercel deployment skipped: configure VERCEL_TOKEN, VERCEL_ORG_ID and VERCEL_PROJECT_ID in the production environment."
-          fi
+          test -n "$VERCEL_TOKEN" && test -n "$VERCEL_ORG_ID" && test -n "$VERCEL_PROJECT_ID"
 
       - name: Install Vercel CLI
-        if: steps.config.outputs.configured == 'true'
         # Pinned CLI version: an unpinned install would run whatever was published
         # to npm at deploy time with production credentials in reach.
         run: npm install --global vercel@68.0.0
 
       - name: Link the Vercel project
-        if: steps.config.outputs.configured == 'true'
+        env:
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
+          VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
         run: vercel link --yes --project "$VERCEL_PROJECT_ID" --scope "$VERCEL_ORG_ID" --token "$VERCEL_TOKEN"
 
+      - name: Verify current main revision
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')" = "$GITHUB_SHA"
+
       - name: Deploy production with Vercel remote build
-        if: steps.config.outputs.configured == 'true'
         id: deploy
+        env:
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
         shell: bash
         run: |
           vercel deploy --yes --prod --token "$VERCEL_TOKEN" | tee /tmp/vercel-deploy.log
@@ -74,11 +92,6 @@ jobs:
           echo "url=$deployment_url" >> "$GITHUB_OUTPUT"
 
       - name: Verify deployed application
-        if: steps.config.outputs.configured == 'true'
         env:
           CHATAPP_SMOKE_URL: ${{ steps.deploy.outputs.url }}
         run: node scripts/smoke-test.cjs
-
-      - name: Deployment was not configured
-        if: steps.config.outputs.configured != 'true'
-        run: echo "No production deployment was attempted. Configure the production environment secrets to enable release."

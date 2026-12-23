@@ -1,6 +1,7 @@
 import Chat from '@/components/Chat'
 import { authOptions } from '@/lib/auth'
 import { db } from '@/lib/db'
+import { conversationPolicyKey } from '@/lib/e2ee/conversation-policy'
 import { messageValidator } from '@/lib/validations/message'
 import { generateInitialsAvatar } from '@/lib/avatars'
 import { toPublicUserProfile } from '@/lib/user-profile'
@@ -64,7 +65,7 @@ const page = async ({ params }: PageProps) => {
   const { chatId } = await params
 
   const session = await getServerSession(authOptions)
-  if (!session) return notFound()
+  if (!session?.user?.id || session.user.mfaPending) return notFound()
 
   const { user } = session
 
@@ -125,11 +126,15 @@ const page = async ({ params }: PageProps) => {
   const chatPartner = toPublicUserProfile(chatPartnerRaw)
   if (!chatPartner) return notFound()
 
-  const initialMessages = await getChatMessages(chatId)
+  // Reserved conversations must not hydrate the legacy history/composer.
+  // The client rechecks status even if this initial snapshot is legacy.
+  const initialPolicy = await db.exists(conversationPolicyKey(chatId)) ? 'reserved' : 'legacy'
+  const initialMessages = initialPolicy === 'legacy' ? await getChatMessages(chatId) : []
 
   return (
     <Chat 
       chatPartner={chatPartner} 
+      initialPolicy={initialPolicy}
       chatId={chatId}
       initialMessages={initialMessages}
       sessionId={session.user.id}

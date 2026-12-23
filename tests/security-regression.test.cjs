@@ -139,7 +139,7 @@ test("CI installs no OS packages and the Redis suites use the in-repo RESP clien
   assert.ok(fs.existsSync(path.join(root, "tests", "helpers", "resp-redis-client.cjs")), "the RESP client helper must exist");
 });
 
-test("GitHub validation stays tokenless and Vercel deployment is independent", () => {
+test("GitHub validation stays tokenless and production requires the quality gate", () => {
   const workflow = read(".github/workflows/chatapp-ci.yml");
   const previewIndex = workflow.indexOf("  deploy-vercel-preview:");
   const productionIndex = workflow.indexOf("  deploy-vercel-production:");
@@ -148,17 +148,30 @@ test("GitHub validation stays tokenless and Vercel deployment is independent", (
   const validationJobs = workflow.slice(0, previewIndex);
   assert.equal(validationJobs.includes("secrets."), false, "validation jobs must not consume Vercel credentials");
   const deploymentJobs = workflow.slice(previewIndex);
-  assert.ok(deploymentJobs.includes("always()"), "deployments must run even after failed validation");
+  const production = workflow.slice(productionIndex);
+  assert.match(production, /^    needs: pr-quality-gate$/m);
+  assert.ok(production.includes("needs.pr-quality-gate.result == 'success'"));
+  assert.ok(production.includes("github.event_name == 'push'"));
+  assert.ok(production.includes("github.ref == 'refs/heads/main'"));
+  assert.doesNotMatch(production, /always\(\)/);
+  assert.equal(JSON.parse(read("vercel.json")).git.deploymentEnabled, false);
   assert.ok(deploymentJobs.includes("vercel deploy --yes --token="), "Preview must use Vercel remote build");
   assert.ok(deploymentJobs.includes("vercel deploy --yes --prod --token="), "Production must use Vercel remote build");
   assert.equal(deploymentJobs.includes("vercel pull "), false, "masked secrets must not be pulled into CI");
   assert.equal(deploymentJobs.includes("vercel build"), false, "the CI runner must not build with masked secrets");
-  assert.equal(deploymentJobs.includes("needs:"), false, "deployment jobs must not depend on validation jobs");
 });
-test("production recovery deployment is manual and cannot be triggered by CI status", () => {
+test("production recovery requires successful main validation and manual dispatch", () => {
   const workflow = read(".github/workflows/deploy-production.yml");
   assert.ok(workflow.includes("workflow_dispatch:"), "manual recovery deployment must remain available");
-  assert.equal(workflow.includes("workflow_run:"), false, "production recovery must not depend on CI status");
+  assert.ok(workflow.includes("branch=main&event=push&head_sha=$GITHUB_SHA"));
+  assert.match(workflow, /^    needs: verify$/m);
+  assert.ok(workflow.includes('test "$gate" = success'));
+  for (const file of ["chatapp-ci.yml", "deploy-production.yml"]) {
+    const source = read(".github/workflows/" + file);
+    const check = source.indexOf("git/ref/heads/main");
+    assert.ok(check > 0 && check < source.indexOf("vercel deploy --yes --prod"));
+    assert.ok(source.includes("group: chatapp-production-deploy"));
+  }
 });
 test("dashboard authorization remains enforced at the middleware boundary", () => {
   const middleware = read("src/middleware.ts");
@@ -287,4 +300,28 @@ test("legacy MFA migration preserves recovery hashes and rejects conflicting enr
   assert.match(migration, /user.security.legacyRecoveryCodeHashes = hashes/);
   assert.match(migration, /user.security.twoFactorEnabled then return -1/);
   assert.match(auth, /await migrateLegacyMfa\(user.id, persisted\)/);
+});
+
+test("opt-in PR previews use separate credentials and cannot publish the staging alias", () => {
+  const workflow = read(".github/workflows/chatapp-ci.yml");
+  const start = workflow.indexOf("  deploy-vercel-preview:");
+  const split = workflow.indexOf("  deploy-isolated-pr-preview:");
+  const end = workflow.indexOf("  deploy-vercel-production:");
+  assert.ok(start > 0 && split > start && end > split);
+  const staging = workflow.slice(start, split);
+  const preview = workflow.slice(split, end);
+  assert.ok(staging.includes("always() && github.event_name == 'push' && github.ref == 'refs/heads/staging'"));
+  assert.ok(staging.includes("node scripts/update-staging-alias.cjs"));
+  assert.ok(preview.includes("needs: pr-quality-gate"));
+  assert.ok(preview.includes("github.event.pull_request.head.repo.full_name == github.repository"));
+  assert.ok(preview.includes("contains(github.event.pull_request.labels.*.name, 'deploy-preview')"));
+  assert.ok(preview.includes("secrets.VERCEL_PR_PROJECT_ID != secrets.VERCEL_PROJECT_ID"));
+  assert.ok(preview.includes("secrets.VERCEL_PR_TOKEN != secrets.VERCEL_TOKEN"));
+  assert.ok(preview.includes('if [[ "$ISOLATED" != true'));
+  assert.ok(preview.includes("persist-credentials: false"));
+  assert.doesNotMatch(preview, /update-staging-alias|--prod|always\(\)/);
+  for (const key of ["TOKEN", "PROJECT_ID", "ORG_ID"]) {
+    assert.ok(preview.includes("VERCEL_" + key + ": ${{ secrets.VERCEL_PR_" + key + " }}"));
+    assert.ok(!preview.includes("VERCEL_" + key + ": ${{ secrets.VERCEL_" + key + " }}"));
+  }
 });

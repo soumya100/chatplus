@@ -88,6 +88,7 @@ jobs:
           node --check scripts/staging-validation.cjs
           node --check scripts/staging-accessibility.cjs
           node --check scripts/staging-community-e2e.cjs
+          node --check scripts/staging-e2ee-messages.cjs
 
   redis-lua-integration:
     name: Real Redis Lua integration tests
@@ -229,6 +230,65 @@ jobs:
         run: |
           export NODE_PATH="$(npm root -g)"
           yarn test:a11y
+
+      - name: Authenticated group, community, session and passkey smoke with disposable Redis
+        timeout-minutes: 15
+        env:
+          NEXTAUTH_URL: http://127.0.0.1:3101
+          CHATAPP_SMOKE_URL: http://127.0.0.1:3101
+          UPSTASH_REDIS_REST_URL: http://127.0.0.1:8079
+          REDIS_KEY_PREFIX: "ci-smoke:"
+          SUPERADMIN_EMAILS: "ci-moderator@example.invalid"
+        run: |
+          set -euo pipefail
+          cleanup() {
+            if [[ -n "${server_pid:-}" ]]; then kill "$server_pid" || true; fi
+            docker rm -f smoke-http smoke-redis || true
+            docker network rm smoke-net || true
+          }
+          trap cleanup EXIT
+          docker network create smoke-net
+          docker run -d --name smoke-redis --network smoke-net redis:7.4-alpine
+          export SRH_TOKEN="$UPSTASH_REDIS_REST_TOKEN"
+          docker run -d --name smoke-http --network smoke-net -p 127.0.0.1:8079:80 \
+            -e SRH_MODE=env -e SRH_TOKEN -e SRH_CONNECTION_STRING=redis://smoke-redis:6379 \
+            hiett/serverless-redis-http:0.0.10
+          # Exercise durable notification delivery without contacting Pusher.
+          unset PUSHER_APP_SECRET
+          export VERCEL_BLOB_API_URL=http://127.0.0.1:8089
+          export VERCEL_BLOB_RETRIES=0
+          COMMUNITY_ATTACHMENT_ENCRYPTION_KEY="$(openssl rand -hex 32)"
+          echo "::add-mask::$COMMUNITY_ATTACHMENT_ENCRYPTION_KEY"
+          export COMMUNITY_ATTACHMENT_ENCRYPTION_KEY
+          node --require ./scripts/ci-community-blob.cjs node_modules/next/dist/bin/next start --hostname 127.0.0.1 --port 3101 > "$RUNNER_TEMP/auth-smoke.log" 2>&1 &
+          server_pid=$!
+          node scripts/wait-for-server.cjs
+          export NODE_PATH="$(npm root -g)"
+          chat_status=0
+          node scripts/authenticated-smoke.cjs || chat_status=$?
+
+          # WebAuthn requires a hostname. Keep passkey state separate from chat data.
+          kill "$server_pid"
+          wait "$server_pid" || true
+          server_pid=""
+          export NEXTAUTH_URL=http://localhost:3102
+          export CHATAPP_SMOKE_URL="$NEXTAUTH_URL" PASSKEY_ORIGIN="$NEXTAUTH_URL"
+          export PASSKEYS_ENABLED=true REDIS_KEY_PREFIX=ci-passkeys:
+          export E2EE_DEVICE_REGISTRY_ENABLED=true E2EE_KEY_DISTRIBUTION_ENABLED=true
+          export E2EE_DEVICE_EVENTS_ENABLED=true E2EE_EXPERIMENTAL_MESSAGES_ENABLED=true
+          export E2EE_SAS_ENABLED=true CHATAPP_E2EE_VALIDATE_SAS=true
+          export NODE_OPTIONS="--dns-result-order=ipv4first"
+          CHATPLUS_TOTP_ENCRYPTION_KEY="$(openssl rand -hex 32)"
+          echo "::add-mask::$CHATPLUS_TOTP_ENCRYPTION_KEY"
+          export CHATPLUS_TOTP_ENCRYPTION_KEY
+          node node_modules/next/dist/bin/next start --hostname 127.0.0.1 --port 3102 > "$RUNNER_TEMP/passkeys.log" 2>&1 &
+          server_pid=$!
+          node scripts/wait-for-server.cjs
+          passkey_status=0
+          node scripts/ci-passkeys.cjs || passkey_status=$?
+          node scripts/ci-encrypted-chat.cjs
+          test "$passkey_status" -eq 0
+          exit "$chat_status"
 
       - name: Upload production server log on failure
         if: failure()
@@ -615,16 +675,7 @@ jobs:
       group: vercel-preview-${{ github.event.pull_request.number || github.ref }}
       cancel-in-progress: true
     if: >-
-      always() &&
-      (
-        (github.event_name == 'push' && github.ref == 'refs/heads/staging') ||
-        (github.event_name == 'pull_request' &&
-         github.event.pull_request.base.ref == 'staging' &&
-         github.event.pull_request.head.repo.full_name == github.repository &&
-         contains(github.event.pull_request.labels.*.name, 'deploy-preview') &&
-         (github.event.action != 'labeled' || github.event.label.name == 'deploy-preview') &&
-         github.event.action != 'unlabeled')
-      )
+      always() && github.event_name == 'push' && github.ref == 'refs/heads/staging'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     permissions:
@@ -643,10 +694,19 @@ jobs:
             fi
           done
 
-      - name: Checkout staging commit (branch push or PR head)
+      - name: Checkout staging commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          ref: ${{ github.sha }}
+
+      # The SHA checkout above is detached. Vercel uses the local branch
+      # for preview overrides and aliases.
+      - name: Preserve staging branch identity for Vercel
+        if: github.event_name == 'push' && github.ref == 'refs/heads/staging'
+        run: |
+          git switch --create staging "$GITHUB_SHA"
+          test "$(git branch --show-current)" = staging
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
 
       - name: Set up Node.js
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
@@ -667,13 +727,83 @@ jobs:
 
       - name: Deploy Preview with Vercel remote build
         env:
+          VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
+          VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
           VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
-        run: vercel deploy --yes --token="$VERCEL_TOKEN"
+        run: |
+          set -euo pipefail
+          deployment_url=$(vercel deploy --yes --token="$VERCEL_TOKEN")
+          printf '%s\n' "$deployment_url"
+          node scripts/update-staging-alias.cjs "$deployment_url"
+
+  deploy-isolated-pr-preview:
+    name: Deploy isolated PR preview
+    needs: pr-quality-gate
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.base.ref == 'staging' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      contains(github.event.pull_request.labels.*.name, 'deploy-preview') &&
+      (github.event.action != 'labeled' || github.event.label.name == 'deploy-preview') &&
+      github.event.action != 'unlabeled'
+    concurrency:
+      group: vercel-isolated-pr-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - name: Require a separate preview project and scoped credentials
+        env:
+          ISOLATED: ${{ secrets.VERCEL_PROJECT_ID != '' && secrets.VERCEL_PR_PROJECT_ID != secrets.VERCEL_PROJECT_ID && secrets.VERCEL_PR_TOKEN != secrets.VERCEL_TOKEN }}
+          PR_PROJECT: ${{ secrets.VERCEL_PR_PROJECT_ID }}
+          PR_ORG: ${{ secrets.VERCEL_PR_ORG_ID }}
+          PR_TOKEN: ${{ secrets.VERCEL_PR_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ "$ISOLATED" != true || -z "$PR_PROJECT" || -z "$PR_ORG" || -z "$PR_TOKEN" ]]; then
+            echo "::error::Configure isolated PR preview credentials or remove the deploy-preview label."
+            exit 1
+          fi
+
+      - name: Checkout the requested PR revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: 22
+          package-manager-cache: false
+
+      - name: Install pinned Vercel CLI
+        run: npm install --global vercel@68.0.0
+
+      - name: Deploy only to the isolated preview project
+        env:
+          VERCEL_ORG_ID: ${{ secrets.VERCEL_PR_ORG_ID }}
+          VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PR_PROJECT_ID }}
+          VERCEL_TOKEN: ${{ secrets.VERCEL_PR_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ -e .vercel || -L .vercel ]]; then
+            echo "::error::PR previews cannot supply Vercel project links."
+            exit 1
+          fi
+          vercel deploy --yes --token="$VERCEL_TOKEN"
 
   deploy-vercel-production:
-    name: Deploy Vercel Production (independent of CI result)
+    name: Deploy Vercel Production after validation
+    needs: pr-quality-gate
+    environment: production
+    concurrency:
+      group: chatapp-production-deploy
+      cancel-in-progress: false
     if: >-
-      always() &&
+      success() && needs.pr-quality-gate.result == 'success' &&
       github.event_name == 'push' &&
       github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
@@ -715,6 +845,13 @@ jobs:
         run: |
           mkdir -p .vercel
           printf '{"orgId":"%s","projectId":"%s"}\n' "$VERCEL_ORG_ID" "$VERCEL_PROJECT_ID" > .vercel/project.json
+
+      - name: Verify current main revision
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')" = "$GITHUB_SHA"
 
       - name: Deploy Production with Vercel remote build
         env:

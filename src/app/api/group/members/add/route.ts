@@ -1,3 +1,5 @@
+import {nextGroupMembershipGeneration} from "@/lib/group"
+import { conversationPolicyKey, PLAINTEXT_POLICY_ERROR } from "@/lib/e2ee/conversation-policy"
 import { authOptions } from "@/lib/auth"
 import { db } from "@/lib/db"
 import { fetchRedis } from "@/helpers/redis"
@@ -15,7 +17,7 @@ import { z } from "zod"
 export const dynamic = "force-dynamic"
 
 const addMembersSchema = z.object({
-    groupId: z.string().min(1),
+    groupId: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/),
     memberIds: z.array(z.string().min(1)).min(1).max(100)
 })
 
@@ -38,7 +40,7 @@ function sanitizeLogDetail(detail: string): string {
 export async function POST(req: Request) {
     try {
         const session = await getServerSession(authOptions)
-        if (!session?.user?.id) return Response.json({ message: "Unauthorized" }, { status: 401 })
+        if (!session?.user?.id || session.user.mfaPending) return Response.json({ message: "Unauthorized" }, { status: 401 })
         const isSuperAdmin = Boolean(session.user.isSuperAdmin)
 
         let body: unknown
@@ -55,6 +57,7 @@ export async function POST(req: Request) {
         }
 
         const { groupId, memberIds } = parsed.data
+        const policyKey=conversationPolicyKey(`group--${groupId}`)
         const groupKey = `group:${groupId}`
         const membersSetKey = `group:${groupId}:members`
         const messagesKey = `chat:group--${groupId}:messages`
@@ -71,6 +74,7 @@ export async function POST(req: Request) {
             const isMember = existingMemberIds.includes(session.user.id) || isSuperAdmin
             if (!isMember) return Response.json({ message: "You are not a member of this group" }, { status: 403 })
 
+            if(await db.exists(policyKey))return Response.json({message:PLAINTEXT_POLICY_ERROR},{status:409})
             const isAdmin = resolveAdminIds(group).includes(session.user.id) || isSuperAdmin
 
             // Authorization contract (stated requirement R-AUTH-1 of this PR's
@@ -133,8 +137,11 @@ export async function POST(req: Request) {
             }
             const addedNames = validMembers.map(member => member.name)
 
+            const generation=nextGroupMembershipGeneration(group)
+            if(generation===null)return Response.json({message:"Group generation unavailable"},{status:409})
             const updatedGroup: Group = {
                 ...group,
+                membershipGeneration:generation,
                 memberIds: [...existingMemberIds, ...validMemberIds],
                 updatedAt: Date.now()
             }
@@ -187,6 +194,7 @@ export async function POST(req: Request) {
                 community
             })
 
+            if(Number(result)===-1)return Response.json({message:PLAINTEXT_POLICY_ERROR},{status:409})
             if (Number(result) === 1) {
                 committed = { group: updatedGroup, addedCount: validMemberIds.length, addedIds: validMemberIds, systemMessage }
             }
@@ -201,6 +209,7 @@ export async function POST(req: Request) {
 
         const { group: updatedGroup, addedCount, addedIds, systemMessage } = committed
 
+        if(await db.exists(policyKey)||!(await db.exists(groupKey)))return Response.json({message:PLAINTEXT_POLICY_ERROR},{status:409})
         const fanoutResults = await Promise.allSettled([
             ...addedIds.map(id => pusherServer.trigger(
                 toPusherKey(`private-user:${id}:groups`), "new_group", updatedGroup

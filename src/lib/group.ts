@@ -25,3 +25,15 @@ export function memberInvitesAllowed(
     if (settings.allowMemberInvites === false) return false
     return true
 }
+
+/** Missing generation is the legacy baseline. Malformed values fail closed. */
+export function groupMembershipGeneration(group:unknown):number|null {
+    if(!group||typeof group!=="object"||Array.isArray(group))return null
+    const value=(group as {membershipGeneration?:unknown}).membershipGeneration
+    if(value===undefined)return 0
+    return typeof value==="number"&&Number.isSafeInteger(value)&&value>=0?value:null
+}
+export function nextGroupMembershipGeneration(group:unknown):number|null {
+    const current=groupMembershipGeneration(group)
+    return current===null||current===Number.MAX_SAFE_INTEGER?null:current+1
+}

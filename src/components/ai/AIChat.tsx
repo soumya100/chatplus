@@ -1,5 +1,6 @@
 "use client"
 
+import { AttachmentLink } from "@/components/StoredAttachment"
 import { ClipboardEvent, FormEvent, Fragment, useEffect, useRef, useState } from "react"
 import { Menu, Popover, Transition } from "@headlessui/react"
 import TextareaAutosize from "react-textarea-autosize"
@@ -17,6 +18,41 @@ type ChatMessage = { role: "user" | "assistant"; content: string; artifact?: AIA
 type PendingAttachment = AIAttachment & { status: "uploading" | "uploaded" | "error"; progress: number; previewUrl?: string; sourceFile?: File; error?: string }
 type Model = "lightning" | "super"
 type AssistantMode = "general" | "coding"
+
+function GeneratedImageCard({ src, busy, onDownload, onRegenerate }: {
+  src: string
+  busy: boolean
+  onDownload: () => void
+  onRegenerate?: () => void
+}) {
+  const [failed, setFailed] = useState(false)
+  const actionClass = "inline-flex items-center gap-2 rounded-lg border border-slate-200 px-3 py-2 text-xs font-semibold text-slate-600 transition hover:bg-slate-50 dark:border-white/10 dark:text-slate-200 dark:hover:bg-white/5 disabled:opacity-40"
+  return (
+    <div className="w-full max-w-xl overflow-hidden rounded-2xl border border-slate-200 bg-white p-2 shadow-sm dark:border-white/10 dark:bg-zinc-950">
+      {failed ? (
+        <p role="status" className="rounded-xl bg-slate-50 p-4 text-sm text-slate-700 dark:bg-zinc-900 dark:text-slate-200">
+          This saved image is unavailable. Try loading it again.
+          {onRegenerate && " Regenerate creates a new image from the original prompt."}
+        </p>
+      ) : (
+        <Image src={src} alt="AI-generated image" width={1024} height={1024} unoptimized
+          onError={() => setFailed(true)} className="h-auto max-h-[560px] w-full rounded-xl object-contain"/>
+      )}
+      <div className="mt-2 flex flex-wrap gap-2">
+        {failed ? (
+          <button type="button" onClick={() => setFailed(false)} className={actionClass}>Retry loading</button>
+        ) : (
+          <>
+            <button type="button" onClick={onDownload} className={actionClass}><Download size={14}/> Download</button>
+            <a href={src} target="_blank" rel="noopener noreferrer" className={actionClass}><ImageIcon size={14}/> Open full size</a>
+          </>
+        )}
+        {onRegenerate && <button type="button" onClick={onRegenerate} disabled={busy} className={actionClass}><Wand2 size={14}/> Regenerate</button>}
+      </div>
+      {!failed && <p className="mt-2 text-[10px] text-slate-400">Generated with NVIDIA FLUX.2 Klein 4B. AI-generated content may contain inaccuracies.</p>}
+    </div>
+  )
+}
 
 export default function AIChat() {
   const [messages, setMessages] = useState<ChatMessage[]>([])
@@ -564,7 +600,7 @@ export default function AIChat() {
       ? [...messages, { role: "user", content: "Create an image: " + prompt, createdAt }]
       : messages
     setMessages([...nextMessages, { role: "assistant", content: "", imagePending: true, createdAt }])
-    setInput("")
+    if (appendUserMessage) setInput("")
     setError("")
     setLastImagePrompt(prompt)
     setBusy(true)
@@ -775,11 +811,11 @@ export default function AIChat() {
                   {message.attachments.map(attachment => <div key={attachment.id} className="max-w-[260px]">
                     {attachment.kind === "image"
                       ? <a href={attachment.url} target="_blank" rel="noopener noreferrer" className="block overflow-hidden rounded-xl border border-slate-200 shadow-sm dark:border-white/10"><Image src={attachment.url} alt={attachment.fileName} width={180} height={140} unoptimized className="h-28 w-36 object-cover"/></a>
-                      : <a href={attachment.url} target="_blank" rel="noopener noreferrer" className="flex items-center gap-2 rounded-xl border border-slate-200 bg-white px-3 py-2.5 text-xs shadow-sm transition hover:border-indigo-300 dark:border-white/10 dark:bg-zinc-900">
+                      : <AttachmentLink src={attachment.url} name={attachment.fileName} open limit={15 * 1024 * 1024} className="flex items-center gap-2 rounded-xl border border-slate-200 bg-white px-3 py-2.5 text-xs shadow-sm transition hover:border-indigo-300 dark:border-white/10 dark:bg-zinc-900">
                           <FileText size={17} className="shrink-0 text-indigo-500"/>
                           <span className="min-w-0 truncate font-medium text-slate-700 dark:text-slate-200">{attachment.fileName}</span>
                           <span className="shrink-0 text-[10px] text-slate-400">{(attachment.fileSize / 1024).toFixed(0)} KB</span>
-                        </a>}
+                        </AttachmentLink>}
                     {attachment.kind === "generic" && <p className="mt-1 text-[10px] text-amber-600 dark:text-amber-300">Attached, but this format cannot be analyzed by the model.</p>}
                     {attachment.kind === "spreadsheet" && attachment.fileName.toLowerCase().endsWith(".xls") && <p className="mt-1 text-[10px] text-amber-600 dark:text-amber-300">Legacy XLS workbook is parsed into a compact sheet summary.</p>}
                   </div>)}
@@ -788,15 +824,13 @@ export default function AIChat() {
                   <div className="aspect-square w-full animate-pulse rounded-xl bg-gradient-to-br from-indigo-500/10 via-violet-500/15 to-slate-400/10"/>
                   <p className="mt-3 flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400"><Loader2 size={14} className="animate-spin"/> Creating your image with FLUX.2 Klein 4B…</p>
                 </div>}
-                {message.imageData && <div className="w-full max-w-xl overflow-hidden rounded-2xl border border-slate-200 bg-white p-2 shadow-sm dark:border-white/10 dark:bg-zinc-950">
-                  <Image src={message.imageData} alt="AI-generated image" width={1024} height={1024} unoptimized className="h-auto max-h-[560px] w-full rounded-xl object-contain"/>
-                  <div className="mt-2 flex flex-wrap gap-2">
-                    <button type="button" onClick={() => void downloadImage(message.imageData as string)} className="inline-flex items-center gap-2 rounded-lg border border-slate-200 px-3 py-2 text-xs font-semibold text-slate-600 transition hover:bg-slate-50 dark:border-white/10 dark:text-slate-200 dark:hover:bg-white/5"><Download size={14}/> Download</button>
-                    <a href={message.imageData} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-2 rounded-lg border border-slate-200 px-3 py-2 text-xs font-semibold text-slate-600 transition hover:bg-slate-50 dark:border-white/10 dark:text-slate-200 dark:hover:bg-white/5"><ImageIcon size={14}/> Open full size</a>
-                    <button type="button" onClick={() => void generateImage(message.imagePrompt || "", false)} disabled={busy || !message.imagePrompt} className="inline-flex items-center gap-2 rounded-lg border border-slate-200 px-3 py-2 text-xs font-semibold text-slate-600 transition hover:bg-slate-50 disabled:opacity-40 dark:border-white/10 dark:text-slate-200 dark:hover:bg-white/5"><Wand2 size={14}/> Regenerate</button>
-                  </div>
-                  <p className="mt-2 text-[10px] text-slate-400">Generated with NVIDIA FLUX.2 Klein 4B. AI-generated content may contain inaccuracies.</p>
-                </div>}
+                {message.imageData && <GeneratedImageCard
+                  key={message.imageData}
+                  src={message.imageData}
+                  busy={busy}
+                  onDownload={() => void downloadImage(message.imageData as string)}
+                  onRegenerate={message.imagePrompt?.trim() ? () => void generateImage(message.imagePrompt as string, false) : undefined}
+                />}
                 {message.sources?.length ? <div className="w-full rounded-xl border border-slate-200 bg-white p-3 dark:border-white/10 dark:bg-zinc-950">
                   <p className="mb-2 flex items-center gap-2 text-xs font-semibold text-slate-600 dark:text-slate-300"><Globe2 size={13}/> Sources</p>
                   <div className="space-y-2">{message.sources.map((source, sourceIndex) => <a key={source.url} href={source.url} target="_blank" rel="noopener noreferrer" className="block rounded-lg p-2 transition hover:bg-slate-50 dark:hover:bg-white/5">

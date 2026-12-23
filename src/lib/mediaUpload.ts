@@ -1,4 +1,6 @@
+import { prepareUpload } from "@/lib/attachment-compression"
 import { upload } from "@vercel/blob/client"
+import { legacyUploadScopeSchema } from "./e2ee/legacy-upload-contract"
 
 export interface UploadedMediaResponse {
   url: string
@@ -12,7 +14,8 @@ export interface UploadedMediaResponse {
  * The API route only authorizes the upload; file bytes never pass through
  * the Next.js serverless function.
  */
-export async function uploadMedia(file: File): Promise<UploadedMediaResponse> {
+export async function uploadMedia(file: File, chatId: string): Promise<UploadedMediaResponse> {
+  const scope = legacyUploadScopeSchema.parse({version:1,chatId})
   const maxUploadSize = 30 * 1024 * 1024
   if (file.size > maxUploadSize) {
     throw new Error('Media files cannot exceed 30MB. Please record a shorter video note.')
@@ -51,9 +54,12 @@ export async function uploadMedia(file: File): Promise<UploadedMediaResponse> {
       ? file.slice(0, file.size, canonicalDocumentMimeTypes[extension])
       : file
 
-  const blob = await upload(file.name, uploadBody, {
+  const stored = await prepareUpload(file.name, uploadBody)
+  const blob = await upload(stored.path, stored.body, {
+    contentType: stored.body.type || undefined,
     access: "public",
     handleUploadUrl: "/api/upload",
+    clientPayload: JSON.stringify(scope),
   })
 
   let mediaType: UploadedMediaResponse["mediaType"] = "file"

@@ -55,8 +55,13 @@ test("TOTP secrets are authenticated-encrypted and fail closed after tampering",
     const encrypted = encryptTotpSecret(RFC_TOTP_SECRET);
     assert.equal(decryptTotpSecret(encrypted), RFC_TOTP_SECRET);
     const [iv, tag, ciphertext] = encrypted.split(".");
-    const altered = ciphertext.slice(0, -2) + (ciphertext.endsWith("AA") ? "AB" : "AA");
-    assert.throws(() => decryptTotpSecret([iv, tag, altered].join(".")));
+    const altered = Buffer.from(ciphertext, "base64url");
+    altered[0] ^= 1;
+    assert.throws(() => decryptTotpSecret([iv, tag, altered.toString("base64url")].join(".")));
+    const shortTag = Buffer.from(tag, "base64url").subarray(0, 12).toString("base64url");
+    assert.throws(() => decryptTotpSecret([iv, shortTag, ciphertext].join(".")));
+    assert.throws(() => decryptTotpSecret(encrypted + "="));
+    assert.throws(() => decryptTotpSecret(encrypted + ".extra"));
   } finally {
     if (previous === undefined) delete process.env.CHATPLUS_TOTP_ENCRYPTION_KEY;
     else process.env.CHATPLUS_TOTP_ENCRYPTION_KEY = previous;

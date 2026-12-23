@@ -19,6 +19,16 @@ async function main() {
   const resetPassword = await check("reset password page", "/reset-password?token=invalid&email=smoke%40example.test", {}, 200);
   assert.match(resetPassword.headers.get("content-type") || "", /text\/html/);
 
+  for (const page of [login, signup, forgotPassword, resetPassword]) {
+    assert.equal(page.headers.has("x-powered-by"), false, "Framework disclosure on auth page");
+    assert.equal(page.headers.get("cross-origin-resource-policy"), "same-origin");
+    assert.equal(page.headers.get("cross-origin-opener-policy"), "same-origin-allow-popups");
+    const policy = (page.headers.get("content-security-policy") || "").split(";").map(part => part.trim());
+    for (const directive of ["base-uri", "object-src", "frame-ancestors", "script-src-attr"]) {
+      assert.ok(policy.includes(directive + " 'none'"), "Missing auth page restriction: " + directive);
+    }
+  }
+
   const dashboard = await fetch(`${baseUrl}/dashboard`, { redirect: "manual" });
   assert.ok([302, 303, 307, 308].includes(dashboard.status), "unauthenticated dashboard access must redirect");
   assert.match(dashboard.headers.get("location") || "", /login/);

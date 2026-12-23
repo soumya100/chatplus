@@ -1,3 +1,4 @@
+import { prepareUpload } from "@/lib/attachment-compression"
 import { upload } from "@vercel/blob/client"
 
 export const AI_ATTACHMENT_MAX_FILE_SIZE = 15 * 1024 * 1024
@@ -76,11 +77,15 @@ export async function uploadAIAttachment(
     : mappedMime || "application/octet-stream"
   const uploadBody = file.type === mimeType ? file : file.slice(0, file.size, mimeType)
 
-  const blob = await upload(fileName, uploadBody, {
+  // The vision provider reads raster images directly from the original URL.
+  const kind = classifyAIAttachment(mimeType, fileName)
+  const stored = kind === "image" ? { path: fileName, body: uploadBody } : await prepareUpload(fileName, uploadBody)
+  const blob = await upload(stored.path, stored.body, {
+    contentType: stored.body.type || undefined,
     access: "public",
     handleUploadUrl: "/api/ai/attachments/upload",
     clientPayload: JSON.stringify({ contentType: mimeType, fileName }),
-    multipart: file.size > 5 * 1024 * 1024,
+    multipart: stored.body.size > 5 * 1024 * 1024,
     onUploadProgress: event => onProgress?.(Math.round(event.percentage)),
   })
 
@@ -90,6 +95,6 @@ export async function uploadAIAttachment(
     fileName,
     fileSize: file.size,
     mimeType,
-    kind: classifyAIAttachment(mimeType, fileName),
+    kind,
   }
 }

@@ -1,3 +1,6 @@
+const { failureLocation } = require("./staging-check-failure.cjs");
+const { verifyCommunityJourney } = require("./community-journey.cjs");
+const { verifyAttachmentDownload } = require("./verify-attachment-download.cjs");
 const assert = require("node:assert/strict");
 const { randomUUID, createHash } = require("node:crypto");
 const { chromium } = require("playwright");
@@ -27,20 +30,93 @@ async function login(browser, role) {
   assert.ok(session.user?.id && !session.user.mfaPending,role+" must be fully authenticated");
   return {page,id:session.user.id};
 }
-async function openPollComposer(page, name, question) {
-  await page.goto(base+"/dashboard/communities",{waitUntil:"domcontentloaded"});
-  await page.locator("aside button").filter({hasText:name}).first().click();
-  await page.getByRole("button",{name:"Polls & events",exact:true}).click();
-  await page.getByPlaceholder("Ask a question",{exact:true}).fill(question);
-  await page.getByPlaceholder("Option 1",{exact:true}).fill("Choice Alpha");
-  await page.getByPlaceholder("Option 2",{exact:true}).fill("Choice Beta");
+function checkStatus(label, response, expected) {
+  const status = response.status();
+  if (status !== expected) console.error("Staging attachment check:", label, "expected", expected, "received", status);
+  assert.equal(status, expected, label);
 }
-async function openCard(page, groupId, featureId) {
-  await page.goto(base+"/dashboard/chats/group--"+encodeURIComponent(groupId),{waitUntil:"domcontentloaded"});
-  const card = page.locator("[data-feature-id="+JSON.stringify(featureId)+"]");
-  await card.waitFor({state:"visible",timeout:30000});
-  return card;
+
+
+// Synthetic files only. Called after verifying the private QA group membership
+// and the isolated Blob opt-in. Never log storage URLs or session data.
+async function verifyCompressedChat(sender, receiver, groupId) {
+  const chatId = "group--"+groupId;
+  const url = base+"/dashboard/chats/"+encodeURIComponent(chatId);
+  const video = require("./video-samples.cjs").videoSamples();
+  const wave = Buffer.alloc(8044,128);
+  Buffer.from("52494646641f000057415645666d74201000000001000100401f0000401f00000100080064617461401f0000","hex").copy(wave);
+  for (const file of [
+    {name:randomUUID()+".txt",mimeType:"text/plain",buffer:Buffer.from("ChatPlus lossless storage check\n".repeat(256))},
+    {name:randomUUID()+".wav",mimeType:"audio/wav",buffer:wave},
+    {name:randomUUID()+".webm",mimeType:"video/webm",buffer:video.packed},
+    {name:randomUUID()+".webm",mimeType:"video/webm",buffer:video.raw,raw:true},
+  ]) {
+    await sender.goto(url,{waitUntil:"networkidle"});
+    await sender.locator('input[type="file"][accept*=".txt"]').setInputFiles(file);
+    await sender.getByText(file.name,{exact:true}).waitFor();
+    await sender.getByRole("button",{name:"Send message",exact:true}).click();
+    let message;
+    for (let i=0;i<12 && !message;i++) {
+      await new Promise(resolve=>setTimeout(resolve,1500));
+      const history=await api(receiver,"/api/message/history?chatId="+encodeURIComponent(chatId)+"&limit=50");
+      message=history.messages.find(item=>item.fileName===file.name);
+    }
+    assert.ok(message,"Uploaded attachment must reach the second QA account");
+    assert.equal(message.fileSize,file.buffer.length);
+    const storedPath = new URL(message.mediaUrl).pathname;
+    if (file.raw) assert.ok(!storedPath.startsWith("/cp-gzip-v1/"));
+    else assert.ok(storedPath.startsWith("/cp-gzip-v1/"+file.buffer.length+"/"));
+    assert.match(message.id,/^[\w-]+$/);
+    await receiver.goto(url,{waitUntil:"domcontentloaded"});
+    const row=receiver.locator("#message-"+message.id);
+    await row.scrollIntoViewIfNeeded();
+    if (file.mimeType==="text/plain") {
+      const [download]=await Promise.all([
+        receiver.waitForEvent("download",{timeout:20000}),
+        row.getByRole("button").filter({hasText:file.name}).click(),
+      ]);
+      assert.equal(download.suggestedFilename(),file.name);
+      const chunks=[];
+      for await (const chunk of await download.createReadStream()) chunks.push(chunk);
+      assert.deepEqual(Buffer.concat(chunks),file.buffer);
+    } else if (file.mimeType==="video/webm") {
+      const player = row.locator("video");
+      await player.waitFor({state:"visible",timeout:30000});
+      const result = await player.evaluate(async (element,raw)=>{
+        if (element.src.startsWith("blob:") === raw) throw Error("Unexpected video source");
+        element.muted = true;
+        const played = new Promise((resolve,reject)=>{
+          const timer = setTimeout(()=>reject(Error("Video stalled")),15000);
+          element.addEventListener("ended",()=>{clearTimeout(timer);resolve();},{once:true});
+          element.addEventListener("error",()=>{clearTimeout(timer);reject(Error("Decode failed"));},{once:true});
+        });
+        await Promise.all([element.play(),played]);
+        const bytes = await (await fetch(element.src,{credentials:"omit",redirect:"error"})).arrayBuffer();
+        return {width:element.videoWidth,height:element.videoHeight,time:element.currentTime,
+          digest:Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",bytes)))};
+      },!!file.raw);
+      assert.equal(result.width,64);
+      assert.equal(result.height,48);
+      assert.ok(result.time>=0.9);
+      assert.deepEqual(result.digest,Array.from(createHash("sha256").update(file.buffer).digest()));
+      console.log("Staging video decoded to end and SHA-256 matched",file.raw?"raw":"compressed");
+    } else {
+      const audio=row.locator("audio");
+      await audio.waitFor({state:"attached"});
+      const digest=await audio.evaluate(async element=>{
+        if (!element.src.startsWith("blob:")) throw Error("Expected restored audio");
+        const bytes=await (await fetch(element.src)).arrayBuffer();
+        return Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",bytes)));
+      });
+      assert.deepEqual(digest,Array.from(createHash("sha256").update(file.buffer).digest()));
+      await row.getByRole("button",{name:"Play voice message"}).click();
+      await receiver.waitForFunction(id=>document.getElementById(id)?.querySelector("audio")?.currentTime>0,
+        "message-"+message.id,{timeout:10000});
+    }
+    if (!file.raw) console.log("Staging compressed chat round trip passed",file.mimeType);
+  }
 }
+
 async function main() {
   assert.equal(process.env.CHATAPP_STAGING_CONFIRMATION,"staging-only");
   assert.equal(new URL(base).protocol,"https:");
@@ -54,7 +130,6 @@ async function main() {
     const member = await login(browser,"MEMBER");
     const outsider = await login(browser,"OUTSIDER");
     assert.equal(new Set([admin.id,member.id,outsider.id]).size,3);
-    const endpoint = "/api/community/"+encodeURIComponent(communityId)+"/features";
     const listing = await api(admin.page,"/api/community");
     const community = listing.communities.find(c=>c.id===communityId);
     assert.ok(community?.isAdmin,"Fixture admin must administer this community");
@@ -82,84 +157,21 @@ async function main() {
         assert.ok(groups.some(g=>g.id===groupId),"Both QA accounts must belong to both fixture groups");
       }
     }
-    await api(outsider.page,endpoint,403);
     const marker = "QA "+randomUUID().slice(0,8);
-    await api(member.page,endpoint,403,{action:"createPoll",question:marker+" unauthorized?",options:["A","B"],requestId:requestId()});
-    const question = marker+" shared poll?";
-    await openPollComposer(admin.page,community.name,question);
-    let firstPayload, firstResult;
-    let resolveFirst, rejectFirst;
-    const firstSent = new Promise((resolve,reject)=>{ resolveFirst=resolve; rejectFirst=reject; });
-    await admin.page.route("**"+endpoint,async route=>{
-        if(route.request().method()!=="POST") return route.continue();
-        try {
-          firstPayload = route.request().postDataJSON();
-          const response = await route.fetch();
-          assert.equal(response.status(),200);
-          firstResult = await response.json();
-          assert.ok(firstResult.result?.id);
-          await route.abort("failed");
-          resolveFirst();
-        } catch(error) { await route.abort().catch(()=>{}); rejectFirst(error); }
-    });
-    await admin.page.getByRole("button",{name:"Create poll",exact:true}).click();
-    await Promise.race([firstSent,new Promise((_,reject)=>setTimeout(()=>reject(new Error("Lost-response test did not submit")),30000))]);
-    await admin.page.unroute("**"+endpoint);
-    await openPollComposer(admin.page,community.name,question);
-    let secondPayload;
-    await admin.page.route("**"+endpoint,async route=>{
-      if(route.request().method()==="POST") secondPayload=route.request().postDataJSON();
-      await route.continue();
-    });
-    const retryResponse = admin.page.waitForResponse(r=>r.url()===base+endpoint && r.request().method()==="POST");
-    await admin.page.getByRole("button",{name:"Create poll",exact:true}).click();
-    const retry = await retryResponse;
-    assert.equal(retry.status(),200);
-    const replay = await retry.json();
-    assert.equal(secondPayload.requestId,firstPayload.requestId,"Reload must reuse the pending request identifier");
-    assert.equal(replay.result.id,firstResult.result.id);
-    assert.equal(replay.replayed,true);
-    await admin.page.unroute("**"+endpoint);
-    const pollId = firstResult.result.id;
-    const state = await api(admin.page,endpoint);
-    assert.equal(state.features.polls.filter(p=>p.question===question).length,1);
-    for (const groupId of groupIds) {
-      const history = await api(member.page,"/api/message/history?chatId="+encodeURIComponent("group--"+groupId)+"&limit=50");
-      assert.equal(history.messages.filter(m=>m.featureId===pollId).length,1);
+    await verifyCommunityJourney({ base, admin, member, outsider, community, groupIds, marker });
+    if (process.env.CHATAPP_ISOLATED_BLOB !== "true") {
+      console.warn("::warning::Community polling and RSVP passed. Live attachment writes withheld until separate Blob storage is confirmed.");
+      return;
     }
-    let card = await openCard(member.page,groupIds[0],pollId);
-    await card.getByRole("button",{name:/Choice Alpha/}).click();
-    await card.getByRole("button",{name:/Choice Alpha/,pressed:true}).waitFor();
-    card = await openCard(member.page,groupIds[1],pollId);
-    await card.getByRole("button",{name:/Choice Alpha/,pressed:true}).waitFor();
-    await card.getByRole("button",{name:/Choice Beta/}).click();
-    await card.getByRole("button",{name:/Choice Beta/,pressed:true}).waitFor();
-    card = await openCard(member.page,groupIds[0],pollId);
-    await card.getByRole("button",{name:/Choice Beta/,pressed:true}).waitFor();
-    const eventPayload = {action:"createEvent",title:marker+" shared event",startsAt:Date.now()+3600000,requestId:requestId()};
-    const event = await api(admin.page,endpoint,200,eventPayload);
-    const eventReplay = await api(admin.page,endpoint,200,eventPayload);
-    assert.equal(eventReplay.result.id,event.result.id);
-    await api(admin.page,endpoint,409,{...eventPayload,title:"Different"});
-    card = await openCard(member.page,groupIds[0],event.result.id);
-    await card.getByRole("button",{name:"going",exact:true}).click();
-    await card.getByRole("button",{name:"going",exact:true,pressed:true}).waitFor();
-    card = await openCard(member.page,groupIds[1],event.result.id);
-    await card.getByRole("button",{name:"going",exact:true,pressed:true}).waitFor();
-    await card.getByRole("button",{name:"maybe",exact:true}).click();
-    await card.getByRole("button",{name:"maybe",exact:true,pressed:true}).waitFor();
-    card = await openCard(member.page,groupIds[0],event.result.id);
-    await card.getByRole("button",{name:"maybe",exact:true,pressed:true}).waitFor();
-    await api(outsider.page,endpoint,403,{action:"votePoll",pollId,optionIds:[firstResult.result.options[0].id]});
     const announcementEndpoint = "/api/community/"+encodeURIComponent(communityId)+"/announcements";
-    const attachmentBytes = Buffer.from(marker+" attachment verification\n","utf8");
+    const attachmentBytes = Buffer.from((marker+" attachment verification\n").repeat(192),"utf8");
     const attachmentRequestId = requestId();
     const multipart = (buffer=attachmentBytes) => ({text:marker+" attachment",requestId:attachmentRequestId,file:{name:"qa-notes.txt",mimeType:"text/plain",buffer}});
     const publishAttachment = (page,buffer) => page.request.post(base+announcementEndpoint,{multipart:multipart(buffer)});
     const denied = await publishAttachment(member.page);
-    assert.equal(denied.status(),403);
+    checkStatus("member upload", denied, 403);
     const uploaded = await publishAttachment(admin.page);
-    assert.equal(uploaded.status(),201,"Encrypted attachment upload must succeed in staging");
+    checkStatus("admin upload", uploaded, 201);
     const {announcement} = await uploaded.json();
     assert.ok(announcement.attachment?.id);
     assert.equal(announcement.attachment.fileSize,attachmentBytes.length);
@@ -177,17 +189,17 @@ async function main() {
     assert.equal(announcement.attachment.fileName,"qa-notes.txt");
     assert.equal(announcement.attachment.digest,createHash("sha256").update(attachmentBytes).digest("hex"));
     const replayed = await publishAttachment(admin.page);
-    assert.equal(replayed.status(),200);
+    checkStatus("idempotent replay", replayed, 200);
     assert.deepEqual((await replayed.json()).announcement,announcement,"Replay must return only the same public metadata");
     const feed = await api(member.page,announcementEndpoint);
     assert.deepEqual(feed.announcements.find(item=>item.id===announcement.id),announcement,"Announcement feed must expose only the verified public metadata");
     const conflict = await publishAttachment(admin.page,Buffer.from("Different bytes"));
-    assert.equal(conflict.status(),409);
+    checkStatus("conflicting replay", conflict, 409);
     const downloadPath=announcementEndpoint+"?attachment="+encodeURIComponent(announcement.attachment.id);
     const forbidden=await outsider.page.request.get(base+downloadPath);
-    assert.equal(forbidden.status(),403);
+    checkStatus("outsider download", forbidden, 403);
     const authorized=await member.page.request.get(base+downloadPath);
-    assert.equal(authorized.status(),200);
+    checkStatus("member download", authorized, 200);
     assert.match(authorized.headers()["content-disposition"],/^attachment;/);
     assert.equal(authorized.headers()["cache-control"],"private, no-store");
     assert.deepEqual(await authorized.body(),attachmentBytes);
@@ -197,18 +209,10 @@ async function main() {
       assert.equal(messages.length,1,"Attachment broadcast must appear once per group");
       assert.equal(messages[0].mediaUrl,downloadPath);
       await member.page.goto(base+"/dashboard/chats/group--"+encodeURIComponent(groupId),{waitUntil:"domcontentloaded"});
-      const link=member.page.locator("a").filter({hasText:"qa-notes.txt"}).and(member.page.locator("a[href="+JSON.stringify(downloadPath)+"]"));
-      await link.waitFor({state:"visible",timeout:30000});
-      const downloadPromise=member.page.waitForEvent("download");
-      await link.click();
-      const download=await downloadPromise;
-      assert.equal(download.suggestedFilename(),"qa-notes.txt");
-      const stream=await download.createReadStream();
-      const chunks=[];
-      for await (const chunk of stream) chunks.push(chunk);
-      assert.deepEqual(Buffer.concat(chunks),attachmentBytes);
+      await verifyAttachmentDownload(member.page, messages[0].id, "qa-notes.txt", downloadPath, attachmentBytes);
     }
+    await verifyCompressedChat(admin.page,member.page,firstGroupId);
     console.log("Authenticated cross-group poll, RSVP, reload retry, attachment download and authorization checks passed.");
   } finally { await browser.close(); }
 }
-main().catch(error=>{ console.error("Staging community E2E failed:",error.message); process.exitCode=1; });
+main().catch(error=>{ console.error("Staging community E2E failed:",error.name, failureLocation(error)); process.exitCode=1; });

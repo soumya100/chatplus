@@ -1,5 +1,6 @@
 "use client"
 
+import { MediaPreview, AttachmentLink } from "@/components/StoredAttachment"
 import { Avatar, Button } from '@/common'
 import { pusherClient } from '@/lib/pusher'
 import { cn, toPusherKey } from '@/lib/utils'
@@ -930,50 +931,54 @@ const Messages: FC<MessagesProps> = ({
                   {/* Media attachments - Renders even while editing so attachment is always visible */}
                   {message.mediaUrl && !message.isDeleted && (
                     <div className='mb-2'>
-                      {message.mediaType === 'image' && (
-                        <a
-                          href={message.mediaUrl}
-                          target='_blank'
-                          rel='noopener noreferrer'
-                          className='block overflow-hidden rounded-lg max-w-xs'
-                        >
-                          {/* eslint-disable-next-line @next/next/no-img-element */}
-                          <img
-                            src={message.mediaUrl}
-                            alt='Attached image'
-                            className='rounded-lg max-h-60 w-auto object-cover hover:opacity-95 transition-opacity'
-                            loading='lazy'
-                          />
-                        </a>
-                      )}
+                      {message.mediaType && message.mediaType !== 'file' && (
+                        <MediaPreview src={message.mediaUrl}>{mediaSrc => <>
+                          {message.mediaType === 'image' && (
+                            <a
+                              href={mediaSrc}
+                              target='_blank'
+                              rel='noopener noreferrer'
+                              className='block overflow-hidden rounded-lg max-w-xs'
+                            >
+                              {/* eslint-disable-next-line @next/next/no-img-element */}
+                              <img
+                                src={mediaSrc}
+                                alt='Attached image'
+                                className='rounded-lg max-h-60 w-auto object-cover hover:opacity-95 transition-opacity'
+                                loading='lazy'
+                              />
+                            </a>
+                          )}
 
-                      {message.mediaType === 'video' && (
-                        <div className='overflow-hidden rounded-lg max-w-xs sm:max-w-sm'>
-                          <video
-                            src={message.mediaUrl}
-                            controls
-                            className='rounded-lg max-h-72 w-full bg-black/40'
-                            preload='metadata'
-                          />
-                        </div>
-                      )}
+                          {message.mediaType === 'video' && (
+                            <div className='overflow-hidden rounded-lg max-w-xs sm:max-w-sm'>
+                              <video
+                                src={mediaSrc}
+                                controls
+                                className='rounded-lg max-h-72 w-full bg-black/40'
+                                preload='metadata'
+                              />
+                            </div>
+                          )}
 
-                      {message.mediaType === 'audio' && (
-                        <AudioPlayerMessage
-                          src={message.mediaUrl}
-                          isCurrentUser={isCurrentUser}
-                          initialDuration={message.duration}
-                        />
-                      )}
+                          {message.mediaType === 'audio' && (
+                            <AudioPlayerMessage
+                              src={mediaSrc}
+                              isCurrentUser={isCurrentUser}
+                              initialDuration={message.duration}
+                            />
+                          )}
 
-                      {message.mediaType === 'video-note' && (
-                        <VideoNoteMessage src={message.mediaUrl} />
+                          {message.mediaType === 'video-note' && (
+                            <VideoNoteMessage src={mediaSrc} />
+                          )}
+                        </>}</MediaPreview>
                       )}
 
                       {(!message.mediaType || message.mediaType === 'file') && (
-                        <a
-                          href={message.mediaUrl}
-                          download={message.fileName || 'download'}
+                        <AttachmentLink
+                          src={message.mediaUrl}
+                          name={message.fileName || 'download'}
                           className={cn(
                             'flex items-center gap-3 p-2.5 rounded-xl border transition-all max-w-xs',
                             {
@@ -994,7 +999,7 @@ const Messages: FC<MessagesProps> = ({
                             )}
                           </div>
                           <Download size={16} className='shrink-0 opacity-80' />
-                        </a>
+                        </AttachmentLink>
                       )}
                     </div>
                   )}
@@ -1037,7 +1042,7 @@ const Messages: FC<MessagesProps> = ({
                     <>
                       {message.text && message.featureType !== 'announcement' && (
                         <p className='break-words text-sm'>
-                          {message.text}
+                          <span data-message-body className="whitespace-pre-wrap">{message.text}</span>
                           {message.isEdited && !message.isDeleted && (
                             <span className='ml-1.5 text-[0.65rem] opacity-75'>(edited)</span>
                           )}
