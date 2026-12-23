@@ -64,11 +64,13 @@ export async function prepareUpload(name: string, body: Blob) {
 export async function restoreGzip(stream: ReadableStream<Uint8Array>, expected: number, limit: number) {
   if (!Number.isSafeInteger(expected) || expected < 1 || expected > limit) throw new Error("Invalid attachment size")
   let received = 0
-  const bounded = new TransformStream<Uint8Array, Uint8Array>({
+  const bounded = new TransformStream<Uint8Array, BufferSource>({
     transform(chunk, controller) {
       received += chunk.byteLength
       if (received >= expected) throw new Error("Invalid compressed size")
-      controller.enqueue(chunk)
+      controller.enqueue(chunk.buffer instanceof ArrayBuffer
+        ? new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength)
+        : new Uint8Array(chunk))
     },
   })
   const reader = stream.pipeThrough(bounded).pipeThrough(new DecompressionStream("gzip")).getReader()
