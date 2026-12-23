@@ -42,11 +42,14 @@ function checkStatus(label, response, expected) {
 async function verifyCompressedChat(sender, receiver, groupId) {
   const chatId = "group--"+groupId;
   const url = base+"/dashboard/chats/"+encodeURIComponent(chatId);
+  const video = require("./video-samples.cjs").videoSamples();
   const wave = Buffer.alloc(8044,128);
   Buffer.from("52494646641f000057415645666d74201000000001000100401f0000401f00000100080064617461401f0000","hex").copy(wave);
   for (const file of [
     {name:randomUUID()+".txt",mimeType:"text/plain",buffer:Buffer.from("ChatPlus lossless storage check\n".repeat(256))},
     {name:randomUUID()+".wav",mimeType:"audio/wav",buffer:wave},
+    {name:randomUUID()+".webm",mimeType:"video/webm",buffer:video.packed},
+    {name:randomUUID()+".webm",mimeType:"video/webm",buffer:video.raw,raw:true},
   ]) {
     await sender.goto(url,{waitUntil:"networkidle"});
     await sender.locator('input[type="file"][accept*=".txt"]').setInputFiles(file);
@@ -60,7 +63,9 @@ async function verifyCompressedChat(sender, receiver, groupId) {
     }
     assert.ok(message,"Uploaded attachment must reach the second QA account");
     assert.equal(message.fileSize,file.buffer.length);
-    assert.ok(new URL(message.mediaUrl).pathname.startsWith("/cp-gzip-v1/"+file.buffer.length+"/"));
+    const storedPath = new URL(message.mediaUrl).pathname;
+    if (file.raw) assert.ok(!storedPath.startsWith("/cp-gzip-v1/"));
+    else assert.ok(storedPath.startsWith("/cp-gzip-v1/"+file.buffer.length+"/"));
     assert.match(message.id,/^[\w-]+$/);
     await receiver.goto(url,{waitUntil:"domcontentloaded"});
     const row=receiver.locator("#message-"+message.id);
@@ -74,6 +79,27 @@ async function verifyCompressedChat(sender, receiver, groupId) {
       const chunks=[];
       for await (const chunk of await download.createReadStream()) chunks.push(chunk);
       assert.deepEqual(Buffer.concat(chunks),file.buffer);
+    } else if (file.mimeType==="video/webm") {
+      const player = row.locator("video");
+      await player.waitFor({state:"visible",timeout:30000});
+      const result = await player.evaluate(async (element,raw)=>{
+        if (element.src.startsWith("blob:") === raw) throw Error("Unexpected video source");
+        element.muted = true;
+        const played = new Promise((resolve,reject)=>{
+          const timer = setTimeout(()=>reject(Error("Video stalled")),15000);
+          element.addEventListener("ended",()=>{clearTimeout(timer);resolve();},{once:true});
+          element.addEventListener("error",()=>{clearTimeout(timer);reject(Error("Decode failed"));},{once:true});
+        });
+        await Promise.all([element.play(),played]);
+        const bytes = await (await fetch(element.src,{credentials:"omit",redirect:"error"})).arrayBuffer();
+        return {width:element.videoWidth,height:element.videoHeight,time:element.currentTime,
+          digest:Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",bytes)))};
+      },!!file.raw);
+      assert.equal(result.width,64);
+      assert.equal(result.height,48);
+      assert.ok(result.time>=0.9);
+      assert.deepEqual(result.digest,Array.from(createHash("sha256").update(file.buffer).digest()));
+      console.log("Staging video decoded to end and SHA-256 matched",file.raw?"raw":"compressed");
     } else {
       const audio=row.locator("audio");
       await audio.waitFor({state:"attached"});
@@ -87,7 +113,7 @@ async function verifyCompressedChat(sender, receiver, groupId) {
       await receiver.waitForFunction(id=>document.getElementById(id)?.querySelector("audio")?.currentTime>0,
         "message-"+message.id,{timeout:10000});
     }
-    console.log("Staging compressed chat round trip passed",file.mimeType);
+    if (!file.raw) console.log("Staging compressed chat round trip passed",file.mimeType);
   }
 }
 

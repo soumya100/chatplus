@@ -48,3 +48,17 @@ record carries gzipSize when applicable. The authorized download route checks
 the encrypted length, authenticates the payload, bounds expansion and checks
 the original digest. Unmarked uploads follow their existing read path.
 Rollbacks must retain the readers once compressed files have been stored.
+
+### Rolling back compression writes
+
+Set `NEXT_PUBLIC_ATTACHMENT_COMPRESSION=off` and rebuild the reader-capable
+release. Deploy this build and refresh existing browser tabs. The switch is
+public and inlined at build time. Existing tabs can still write gzip until
+refreshed. Existing compressed chat files, AI documents and encrypted
+community attachments remain readable. Check both an older compressed
+download and a new ordinary upload before resuming traffic. Remove the
+override and rebuild to resume compression.
+
+Never promote a pre-reader deployment once compressed files exist. For a
+two-step rollout, deploy the reader-capable build with writes off first,
+retain it as the rollback target, then enable compression in a new build.

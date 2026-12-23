@@ -25,6 +25,8 @@ export function packedUrl(src: string, limit: number) {
 // Keep the original when gzip saves less than 5% or 1 KiB. Stop collecting
 // output as soon as the compressed representation cannot meet that budget.
 export async function smallerGzip(file: Blob): Promise<Blob | null> {
+  // Build-time write switch. Never gate readers on this setting.
+  if (process.env.NEXT_PUBLIC_ATTACHMENT_COMPRESSION === "off") return null
   if (file.size < 2048 || typeof CompressionStream === "undefined" ||
       typeof DecompressionStream === "undefined") return null
   const budget = file.size - Math.max(1024, Math.ceil(file.size / 20))
