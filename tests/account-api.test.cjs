@@ -586,3 +586,19 @@ test("legacy upload reservation atomically checks policy and membership and trac
     }
   }
 });
+
+test("upload: packed paths narrow the token to gzip and enforce the original file policy", async () => {
+  h.reset();
+  h.seedSet("user:owner:friends", ["member"]);
+  h.seedSet("user:member:friends", ["owner"]);
+  const clientPayload = JSON.stringify({ version: 1, chatId: "owner--member" });
+  const issue = async pathname => status(await upload.POST(h.request({
+    type: "blob.generate-client-token",
+    payload: { pathname, callbackUrl: "http://localhost/api/upload", clientPayload },
+  })));
+  assert.equal((await issue("cp-gzip-v1/4096/image_svg+xml/sample.gz")).status, 400);
+  assert.equal((await issue("cp-gzip-v1/31457281/image_png/sample.gz")).status, 400);
+  assert.equal(h.uploadConfigs.length, 0);
+  assert.equal((await issue("cp-gzip-v1/4096/image_png/sample.gz")).status, 200);
+  assert.deepEqual(h.uploadConfigs[0].allowedContentTypes, ["application/gzip"]);
+});

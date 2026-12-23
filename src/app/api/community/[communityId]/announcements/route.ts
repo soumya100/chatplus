@@ -11,7 +11,7 @@ import { randomUUID } from "node:crypto"
 import { validateCommunityRequestId } from "@/lib/community-request-id"
 import { z } from "zod"
 import { del } from "@vercel/blob"
-import { attachmentKey, CommunityBodyTooLarge, readBoundedCommunityBody, decryptCommunityAttachment, isCommunityEncryptedBlobUrl, MAX_COMMUNITY_ATTACHMENT_BYTES, storeCommunityAttachment, validateCommunityAttachment, type StoredCommunityAttachment } from "@/lib/community-attachment"
+import { attachmentKey, CommunityBodyTooLarge, readBoundedCommunityBody, readCommunityAttachment, isCommunityEncryptedBlobUrl, MAX_COMMUNITY_ATTACHMENT_BYTES, storeCommunityAttachment, validateCommunityAttachment, type StoredCommunityAttachment } from "@/lib/community-attachment"
 
 export const dynamic = "force-dynamic"
 
@@ -119,10 +119,8 @@ export async function GET(req: Request, { params }: { params: Promise<{ communit
       if (!quota.success) return new Response("Too many downloads", { status: 429 })
       const encrypted = await fetch(stored.blobUrl, { redirect: "error", cache: "no-store", signal: AbortSignal.timeout(15000) })
       if (!encrypted.ok) return new Response("Attachment unavailable", { status: 503 })
-      const length = Number(encrypted.headers.get("content-length"))
-      if (!Number.isSafeInteger(length) || length !== stored.fileSize + 28 || length > MAX_COMMUNITY_ATTACHMENT_BYTES + 28) return new Response("Attachment unavailable", { status: 503 })
-      const bytes = decryptCommunityAttachment(Buffer.from(await encrypted.arrayBuffer()), communityId, attachmentId)
-      if (bytes.length !== stored.fileSize) return new Response("Attachment unavailable", { status: 503 })
+      const bytes = await readCommunityAttachment(encrypted, stored).catch(() => null)
+      if (!bytes) return new Response("Attachment unavailable", { status: 503 })
       const latestRaw = await db.get(`community:${communityId}`)
       if (!latestRaw || stored.expiresAt <= Date.now()) return new Response("Attachment expired or unavailable", { status: 404 })
       if (!isSuperAdmin && !(decode<any>(latestRaw).memberIds || []).includes(userId)) return new Response("Forbidden", { status: 403 })

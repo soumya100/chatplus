@@ -131,3 +131,30 @@ test("community request body: actual bytes are bounded even without a reliable c
   await assert.rejects(readBoundedCommunityBody(tooLarge,4),CommunityBodyTooLarge);
   assert.equal(tooLarge.bodyUsed,false);
 });
+
+test("community storage: authenticate before bounded decompression and verify the original digest", async t => {
+  const { storeCommunityAttachment, readCommunityAttachment } = h.loadRoute("src/lib/community-attachment.ts");
+  const blob = require("@vercel/blob");
+  const previous = process.env.COMMUNITY_ATTACHMENT_ENCRYPTION_KEY;
+  const originalPut = blob.put;
+  let encrypted;
+  t.after(() => {
+    if (previous === undefined) delete process.env.COMMUNITY_ATTACHMENT_ENCRYPTION_KEY;
+    else process.env.COMMUNITY_ATTACHMENT_ENCRYPTION_KEY = previous;
+    if (originalPut) blob.put = originalPut;
+    else delete blob.put;
+  });
+  process.env.COMMUNITY_ATTACHMENT_ENCRYPTION_KEY = "ab".repeat(32);
+  blob.put = async (_, value) => { encrypted = value; return { url: blobUrl }; };
+  const bytes = Buffer.from("community announcement\n".repeat(3000));
+  const record = await storeCommunityAttachment("c1", id, bytes, validateCommunityAttachment("notes.txt", bytes));
+  assert.equal(record.fileSize, bytes.length);
+  assert.equal(record.gzipSize + 28, encrypted.length);
+  assert.ok(encrypted.length < bytes.length);
+  const response = () => new Response(new Uint8Array(encrypted), { headers: { "content-length": String(encrypted.length) } });
+  assert.deepEqual(await readCommunityAttachment(response(), record), bytes);
+  await assert.rejects(readCommunityAttachment(response(), { ...record, fileSize: bytes.length - 1 }));
+  await assert.rejects(readCommunityAttachment(response(), { ...record, digest: "incorrect" }));
+  encrypted[encrypted.length - 1] ^= 1;
+  await assert.rejects(readCommunityAttachment(response(), record));
+});

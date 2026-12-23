@@ -1,5 +1,6 @@
 "use client"
 
+import { AttachmentLink } from "@/components/StoredAttachment"
 import { ClipboardEvent, FormEvent, Fragment, useEffect, useRef, useState } from "react"
 import { Menu, Popover, Transition } from "@headlessui/react"
 import TextareaAutosize from "react-textarea-autosize"
@@ -810,11 +811,11 @@ export default function AIChat() {
                   {message.attachments.map(attachment => <div key={attachment.id} className="max-w-[260px]">
                     {attachment.kind === "image"
                       ? <a href={attachment.url} target="_blank" rel="noopener noreferrer" className="block overflow-hidden rounded-xl border border-slate-200 shadow-sm dark:border-white/10"><Image src={attachment.url} alt={attachment.fileName} width={180} height={140} unoptimized className="h-28 w-36 object-cover"/></a>
-                      : <a href={attachment.url} target="_blank" rel="noopener noreferrer" className="flex items-center gap-2 rounded-xl border border-slate-200 bg-white px-3 py-2.5 text-xs shadow-sm transition hover:border-indigo-300 dark:border-white/10 dark:bg-zinc-900">
+                      : <AttachmentLink src={attachment.url} name={attachment.fileName} open limit={15 * 1024 * 1024} className="flex items-center gap-2 rounded-xl border border-slate-200 bg-white px-3 py-2.5 text-xs shadow-sm transition hover:border-indigo-300 dark:border-white/10 dark:bg-zinc-900">
                           <FileText size={17} className="shrink-0 text-indigo-500"/>
                           <span className="min-w-0 truncate font-medium text-slate-700 dark:text-slate-200">{attachment.fileName}</span>
                           <span className="shrink-0 text-[10px] text-slate-400">{(attachment.fileSize / 1024).toFixed(0)} KB</span>
-                        </a>}
+                        </AttachmentLink>}
                     {attachment.kind === "generic" && <p className="mt-1 text-[10px] text-amber-600 dark:text-amber-300">Attached, but this format cannot be analyzed by the model.</p>}
                     {attachment.kind === "spreadsheet" && attachment.fileName.toLowerCase().endsWith(".xls") && <p className="mt-1 text-[10px] text-amber-600 dark:text-amber-300">Legacy XLS workbook is parsed into a compact sheet summary.</p>}
                   </div>)}

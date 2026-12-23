@@ -1,5 +1,6 @@
 'use client'
 
+import { MediaPreview } from "@/components/StoredAttachment"
 import { Avatar, Button } from '@/common'
 import { chatHrefConstructor } from '@/lib/utils'
 import { fetchChatEncryptionStatus, requireLegacyMode } from '@/lib/e2ee/chat-status-contract'
@@ -207,7 +208,9 @@ export const ForwardMessageModal: FC<ForwardMessageModalProps> = ({
           <div className='flex items-center gap-2 truncate'>
             {message.mediaType === 'image' && message.mediaUrl && (
               <div className='relative h-6 w-6 rounded overflow-hidden shrink-0'>
-                <Image src={message.mediaUrl} alt='Thumbnail' fill className='object-cover' />
+                <MediaPreview src={message.mediaUrl}>{src => (
+                  <Image src={src} alt='Thumbnail' fill className='object-cover' unoptimized={src.startsWith('blob:')} />
+                )}</MediaPreview>
               </div>
             )}
             {message.mediaType === 'audio' && (

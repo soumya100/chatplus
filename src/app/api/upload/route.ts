@@ -1,3 +1,4 @@
+import { packedPath, gzipMime } from "@/lib/attachment-compression"
 import { authOptions } from "@/lib/auth"
 import { hasCurrentChatAccess, getDirectChatAuthorization, getGroupMutationAuthorization } from "@/lib/chat-access"
 import { conversationPolicyKey, legacyUploadWatermarkKey, PLAINTEXT_POLICY_ERROR } from "@/lib/e2ee/conversation-policy"
@@ -119,6 +120,10 @@ export async function POST(request: Request) {
                 }
 
                 const { chatId } = parseLegacyUploadScope(clientPayload)
+                const packed = packedPath(_pathname, MAX_UPLOAD_SIZE)
+                if (packed && !ALLOWED_CONTENT_TYPES.includes(packed.type) && !/^(audio|video)\//.test(packed.type)) {
+                    throw new Error("Unsupported original content type")
+                }
                 if (!(await hasCurrentChatAccess(db, chatId, session.user.id))) throw new Error("UPLOAD_FORBIDDEN")
                 if (await db.exists(conversationPolicyKey(chatId))) throw new Error("UPLOAD_POLICY_BLOCKED")
 
@@ -141,13 +146,14 @@ export async function POST(request: Request) {
                 if(validUntil===-1)throw new Error("UPLOAD_POLICY_BLOCKED")
                 if(validUntil===-3)throw new Error("UPLOAD_FORBIDDEN")
                 if(!Number.isSafeInteger(validUntil)||validUntil<=Date.now())throw new Error("UPLOAD_WINDOW_UNAVAILABLE")
-                return {
+                const token = {
                     validUntil,
                     allowedContentTypes: ALLOWED_CONTENT_TYPES,
                     maximumSizeInBytes: MAX_UPLOAD_SIZE,
                     addRandomSuffix: true,
                     tokenPayload: JSON.stringify({ userId: session.user.id, chatId, purpose: "legacy-chat-attachment-v1" })
                 }
+                return packed ? { ...token, allowedContentTypes: [gzipMime] } : token
             },
             onUploadCompleted: async ({blob,tokenPayload}) => {
                 let metadata
