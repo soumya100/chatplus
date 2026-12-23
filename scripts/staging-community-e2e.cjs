@@ -36,6 +36,61 @@ function checkStatus(label, response, expected) {
   assert.equal(status, expected, label);
 }
 
+
+// Synthetic files only. Called after verifying the private QA group membership
+// and the isolated Blob opt-in. Never log storage URLs or session data.
+async function verifyCompressedChat(sender, receiver, groupId) {
+  const chatId = "group--"+groupId;
+  const url = base+"/dashboard/chats/"+encodeURIComponent(chatId);
+  const wave = Buffer.alloc(8044,128);
+  Buffer.from("52494646641f000057415645666d74201000000001000100401f0000401f00000100080064617461401f0000","hex").copy(wave);
+  for (const file of [
+    {name:randomUUID()+".txt",mimeType:"text/plain",buffer:Buffer.from("ChatPlus lossless storage check\n".repeat(256))},
+    {name:randomUUID()+".wav",mimeType:"audio/wav",buffer:wave},
+  ]) {
+    await sender.goto(url,{waitUntil:"networkidle"});
+    await sender.locator('input[type="file"][accept*=".txt"]').setInputFiles(file);
+    await sender.getByText(file.name,{exact:true}).waitFor();
+    await sender.getByRole("button",{name:"Send message",exact:true}).click();
+    let message;
+    for (let i=0;i<12 && !message;i++) {
+      await new Promise(resolve=>setTimeout(resolve,1500));
+      const history=await api(receiver,"/api/message/history?chatId="+encodeURIComponent(chatId)+"&limit=50");
+      message=history.messages.find(item=>item.fileName===file.name);
+    }
+    assert.ok(message,"Uploaded attachment must reach the second QA account");
+    assert.equal(message.fileSize,file.buffer.length);
+    assert.ok(new URL(message.mediaUrl).pathname.startsWith("/cp-gzip-v1/"+file.buffer.length+"/"));
+    assert.match(message.id,/^[\w-]+$/);
+    await receiver.goto(url,{waitUntil:"domcontentloaded"});
+    const row=receiver.locator("#message-"+message.id);
+    await row.scrollIntoViewIfNeeded();
+    if (file.mimeType==="text/plain") {
+      const [download]=await Promise.all([
+        receiver.waitForEvent("download",{timeout:20000}),
+        row.getByRole("button").filter({hasText:file.name}).click(),
+      ]);
+      assert.equal(download.suggestedFilename(),file.name);
+      const chunks=[];
+      for await (const chunk of await download.createReadStream()) chunks.push(chunk);
+      assert.deepEqual(Buffer.concat(chunks),file.buffer);
+    } else {
+      const audio=row.locator("audio");
+      await audio.waitFor({state:"attached"});
+      const digest=await audio.evaluate(async element=>{
+        if (!element.src.startsWith("blob:")) throw Error("Expected restored audio");
+        const bytes=await (await fetch(element.src)).arrayBuffer();
+        return Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",bytes)));
+      });
+      assert.deepEqual(digest,Array.from(createHash("sha256").update(file.buffer).digest()));
+      await row.getByRole("button",{name:"Play voice message"}).click();
+      await receiver.waitForFunction(id=>document.getElementById(id)?.querySelector("audio")?.currentTime>0,
+        "message-"+message.id,{timeout:10000});
+    }
+    console.log("Staging compressed chat round trip passed",file.mimeType);
+  }
+}
+
 async function main() {
   assert.equal(process.env.CHATAPP_STAGING_CONFIRMATION,"staging-only");
   assert.equal(new URL(base).protocol,"https:");
@@ -83,7 +138,7 @@ async function main() {
       return;
     }
     const announcementEndpoint = "/api/community/"+encodeURIComponent(communityId)+"/announcements";
-    const attachmentBytes = Buffer.from(marker+" attachment verification\n","utf8");
+    const attachmentBytes = Buffer.from((marker+" attachment verification\n").repeat(192),"utf8");
     const attachmentRequestId = requestId();
     const multipart = (buffer=attachmentBytes) => ({text:marker+" attachment",requestId:attachmentRequestId,file:{name:"qa-notes.txt",mimeType:"text/plain",buffer}});
     const publishAttachment = (page,buffer) => page.request.post(base+announcementEndpoint,{multipart:multipart(buffer)});
@@ -130,6 +185,7 @@ async function main() {
       await member.page.goto(base+"/dashboard/chats/group--"+encodeURIComponent(groupId),{waitUntil:"domcontentloaded"});
       await verifyAttachmentDownload(member.page, messages[0].id, "qa-notes.txt", downloadPath, attachmentBytes);
     }
+    await verifyCompressedChat(admin.page,member.page,firstGroupId);
     console.log("Authenticated cross-group poll, RSVP, reload retry, attachment download and authorization checks passed.");
   } finally { await browser.close(); }
 }
