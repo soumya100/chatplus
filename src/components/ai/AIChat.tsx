@@ -7,7 +7,7 @@ import TextareaAutosize from "react-textarea-autosize"
 import Skeleton from "react-loading-skeleton"
 import Image from "next/image"
 import { Check, CheckCircle2, ChevronDown, Code2, Copy, Download, FileText, Globe2, Image as ImageIcon, Loader2, MoreHorizontal, Paperclip, Pencil, Send, Sparkles, StopCircle, ThumbsDown, ThumbsUp, Trash2, User, Wand2, X } from "lucide-react"
-import { AIAttachment, AI_ATTACHMENT_MAX_FILES, AI_ATTACHMENT_MAX_FILE_SIZE, AI_ATTACHMENT_MAX_TOTAL_SIZE, classifyAIAttachment, sanitizeAIFilename, uploadAIAttachment } from "@/lib/ai/attachments"
+import { AIAttachment, AI_ATTACHMENT_MAX_FILES, AI_ATTACHMENT_MAX_FILE_SIZE, AI_ATTACHMENT_MAX_TOTAL_SIZE, checkDraftFile, classifyAIAttachment, sanitizeAIFilename, uploadAIAttachment } from "@/lib/ai/attachments"
 import MarkdownMessage from "./MarkdownMessage"
 import { artifactContent, artifactFilename, detectArtifactFormat, parseArtifact, type AIArtifact, type ArtifactFormat } from "@/lib/ai/artifacts"
 import { buildLocalArtifact } from "@/lib/ai/artifact-files"
@@ -15,7 +15,7 @@ import DocumentFormatMenu, { documentFormatDetails } from "./DocumentFormatMenu"
 
 type SearchSource = { title: string; url: string; snippet: string; publishedDate?: string }
 type ChatMessage = { role: "user" | "assistant"; content: string; artifact?: AIArtifact; sources?: SearchSource[]; imageData?: string; imagePending?: boolean; imagePrompt?: string; attachments?: AIAttachment[]; createdAt?: string }
-type PendingAttachment = AIAttachment & { status: "uploading" | "uploaded" | "error"; progress: number; previewUrl?: string; sourceFile?: File; error?: string }
+type PendingAttachment = AIAttachment & { status: "uploading" | "uploaded" | "error"; progress: number; previewUrl?: string; sourceFile?: File; storedSize?: number; error?: string }
 type Model = "lightning" | "super"
 type AssistantMode = "general" | "coding"
 
@@ -69,7 +69,14 @@ export default function AIChat() {
   const [downloadingArtifact, setDownloadingArtifact] = useState<ChatMessage | null>(null)
   const [error, setError] = useState("")
   const [lastImagePrompt, setLastImagePrompt] = useState("")
-  const [attachments, setAttachments] = useState<PendingAttachment[]>([])
+  const [attachments, renderAttachments] = useState<PendingAttachment[]>([])
+  // Paste, drop and picker events can overlap before React renders.
+  const draftRef = useRef<PendingAttachment[]>([])
+  function setAttachments(update: PendingAttachment[] | ((items: PendingAttachment[]) => PendingAttachment[])) {
+    const next = typeof update === "function" ? update(draftRef.current) : update
+    draftRef.current = next
+    renderAttachments(next)
+  }
   const [dragActive, setDragActive] = useState(false)
   const [restoring, setRestoring] = useState(true)
   const [showScrollToBottom, setShowScrollToBottom] = useState(false)
@@ -163,16 +170,23 @@ export default function AIChat() {
     }
   }
 
+  useEffect(() => () => {
+    const pending = draftRef.current
+    draftRef.current = []
+    pending.forEach(item => { if (item.previewUrl) URL.revokeObjectURL(item.previewUrl) })
+  }, [])
+
   async function addFiles(fileList: FileList | File[]) {
     setError("")
+    if (busy) return
     const selected = Array.from(fileList)
     if (!selected.length) return
-    const remainingSlots = AI_ATTACHMENT_MAX_FILES - attachments.length
+    const remainingSlots = AI_ATTACHMENT_MAX_FILES - draftRef.current.length
     if (remainingSlots <= 0) {
       setError("You can attach up to 5 files per message.")
       return
     }
-    const existingBytes = attachments.reduce((total, item) => total + item.fileSize, 0)
+    const existingBytes = draftRef.current.reduce((total, item) => total + item.fileSize, 0)
     let acceptedBytes = existingBytes
     const pending = selected.slice(0, remainingSlots).flatMap(file => {
       if (!file.size || file.size > AI_ATTACHMENT_MAX_FILE_SIZE || acceptedBytes + file.size > AI_ATTACHMENT_MAX_TOTAL_SIZE) {
@@ -200,51 +214,51 @@ export default function AIChat() {
     if (!pending.length) return
     setAttachments(current => [...current, ...pending])
 
-    for (const item of pending) {
-      try {
-        const uploaded = await uploadAIAttachment(item.sourceFile as File, percentage => {
-          setAttachments(current => current.map(candidate => candidate.id === item.id ? { ...candidate, progress: percentage } : candidate))
-        })
-        setAttachments(current => current.map(candidate => candidate.id === item.id
-          ? { ...uploaded, id: item.id, status: "uploaded", progress: 100, previewUrl: candidate.previewUrl }
-          : candidate))
-      } catch (cause) {
-        const message = cause instanceof Error ? cause.message : "Upload failed. Please retry."
-        setAttachments(current => current.map(candidate => candidate.id === item.id
-          ? { ...candidate, status: "error", error: message }
-          : candidate))
-        setError(message)
-      }
-    }
+    for (const item of pending) await sendAttachment(item.id)
   }
 
-  async function retryAttachment(id: string) {
-    const item = attachments.find(candidate => candidate.id === id)
+  async function sendAttachment(id: string) {
+    const item = draftRef.current.find(candidate => candidate.id === id)
     if (!item?.sourceFile) return
-    setAttachments(current => current.map(candidate => candidate.id === id ? { ...candidate, status: "uploading", progress: 0, error: undefined } : candidate))
     try {
+      const result = await checkDraftFile(id, () => draftRef.current)
+      if (result === "removed" || !draftRef.current.includes(item)) return
+      if (result === "duplicate") {
+        removeAttachment(id)
+        setError("Skipped a duplicate file. The same content is already attached.")
+        return
+      }
       const uploaded = await uploadAIAttachment(item.sourceFile, percentage => {
         setAttachments(current => current.map(candidate => candidate.id === id ? { ...candidate, progress: percentage } : candidate))
       })
       setAttachments(current => current.map(candidate => candidate.id === id
-        ? { ...uploaded, id, status: "uploaded", progress: 100, previewUrl: candidate.previewUrl }
+        ? { ...uploaded, sourceFile: item.sourceFile, id, status: "uploaded", progress: 100, previewUrl: candidate.previewUrl }
         : candidate))
-      setError("")
     } catch (cause) {
+      if (!draftRef.current.some(candidate => candidate.id === id)) return
       const message = cause instanceof Error ? cause.message : "Upload failed. Please retry."
       setAttachments(current => current.map(candidate => candidate.id === id ? { ...candidate, status: "error", error: message } : candidate))
       setError(message)
     }
   }
 
+  async function retryAttachment(id: string) {
+    if (!draftRef.current.some(item => item.id === id && item.status === "error")) return
+    setError("")
+    setAttachments(current => current.map(item => item.id === id
+      ? { ...item, status: "uploading", progress: 0, error: undefined }
+      : item))
+    await sendAttachment(id)
+  }
+
   function removeAttachment(id: string) {
-    const item = attachments.find(candidate => candidate.id === id)
+    const item = draftRef.current.find(candidate => candidate.id === id)
     if (item?.previewUrl) URL.revokeObjectURL(item.previewUrl)
     setAttachments(current => current.filter(candidate => candidate.id !== id))
   }
 
   function clearAttachments() {
-    attachments.forEach(item => { if (item.previewUrl) URL.revokeObjectURL(item.previewUrl) })
+    draftRef.current.forEach(item => { if (item.previewUrl) URL.revokeObjectURL(item.previewUrl) })
     setAttachments([])
   }
 
@@ -870,7 +884,7 @@ export default function AIChat() {
               {attachment.previewUrl ? <Image src={attachment.previewUrl} alt="" width={44} height={44} unoptimized className="h-11 w-11 shrink-0 rounded-lg object-cover"/> : <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-lg bg-indigo-500/10 text-indigo-500"><FileText size={20}/></div>}
               <div className="min-w-0 flex-1">
                 <p className="truncate text-xs font-semibold text-slate-700 dark:text-slate-200">{attachment.fileName}</p>
-                <p className="text-[10px] text-slate-400">{(attachment.fileSize / 1024).toFixed(1)} KB · {attachment.status === "uploading" ? "Uploading " + attachment.progress + "%" : attachment.status === "error" ? "Upload failed" : "Ready to send"}</p>
+                <p className="text-[10px] text-slate-400">{(attachment.fileSize / 1024).toFixed(1)} KiB{attachment.storedSize !== undefined && attachment.storedSize < attachment.fileSize && <> · {(attachment.storedSize / 1024).toFixed(1)} KiB stored</>} · {attachment.status === "uploading" ? "Uploading " + attachment.progress + "%" : attachment.status === "error" ? "Upload failed" : "Ready to send"}</p>
                 {attachment.status === "uploading" && <div className="mt-1 h-1 overflow-hidden rounded-full bg-slate-200 dark:bg-white/10"><div className="h-full rounded-full bg-indigo-500 transition-all" style={{ width: attachment.progress + "%" }}/></div>}
                 {attachment.error && <p className="mt-1 truncate text-[10px] text-rose-500">{attachment.error}</p>}
               </div>
