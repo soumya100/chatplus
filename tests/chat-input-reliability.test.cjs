@@ -47,7 +47,7 @@ test("chat composer exposes an accessible sending state and prevents duplicate s
 });
 
 test("attachment preview object URLs are revoked when the user removes an attachment", () => {
-  assert.match(source, /URL\.revokeObjectURL\(attachment\.previewUrl\)/);
+  assert.match(source, /URL\.revokeObjectURL\(preview\)/);
   assert.match(source, /onClick=\{removeAttachment\}/);
 });
 
@@ -102,7 +102,7 @@ test("group typing indicators track multiple members independently and expire st
 });
 
 test("a completed media upload is reused after message-send failure instead of uploading duplicate blobs", () => {
-  assert.match(source, /uploaded\?:\s*\{/);
+  assert.match(source, /uploaded\?:\s*UploadedMediaResponse/);
   assert.match(source, /const uploadRes = attachment\.uploaded \|\| await uploadMedia\(attachment\.file, chatId\)/);
   assert.match(source, /setAttachment\(previous => previous \? \{ \.\.\.previous, uploaded: uploadRes \} : previous\)/);
   assert.match(source, /removeAttachment\(\)/);
@@ -119,4 +119,30 @@ test("message retry preserves voice duration and quoted reply metadata", () => {
   );
   assert.match(retry, /duration: failedMsg\.duration/);
   assert.match(retry, /replyTo: failedMsg\.replyTo/);
+});
+
+const { sameDraftFile, uploadMedia } = require("./helpers/group-api-harness.cjs").loadRoute("src/lib/mediaUpload.ts");
+
+test("chat reselect compares bytes across chunk boundaries before reusing an upload", async () => {
+  const block = new Uint8Array(256 * 1024);
+  const make = (tail, name = "report.txt", type = "text/plain") =>
+    new File([block, tail], name, { type, lastModified: 1 });
+  const original = make("a");
+  assert.equal(await sameDraftFile(original, make("a")), true);
+  assert.equal(await sameDraftFile(original, make("b")), false);
+  assert.equal(await sameDraftFile(original, make("aa")), false);
+  assert.equal(await sameDraftFile(original, make("a", "other.txt")), false);
+  assert.equal(await sameDraftFile(original, make("a", "report.txt", "application/octet-stream")), false);
+});
+
+test("chat reports the actual stored size for packed and unchanged files", async () => {
+  const h = require("./helpers/group-api-harness.cjs");
+  for (const text of ["small", "sample".repeat(2000)]) {
+    h.reset();
+    const file = new File([text], "report.txt", { type: "text/plain" });
+    const result = await uploadMedia(file, "owner--member");
+    assert.equal(result.storedSize, h.uploadCalls[0].body.size);
+    assert.equal(result.fileSize, file.size);
+    assert.equal(result.storedSize < file.size, text.length > 2048);
+  }
 });
