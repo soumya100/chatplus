@@ -41,6 +41,7 @@ test("synthetic probe uses one small encrypted object and rejects modified downl
     let bytes, name;
     probe((op,...args)=>{
       if(op==="get-bucket-acl") return {Owner:{ID:"one"},Grants:[{Grantee:{Type:"CanonicalUser",ID:"one"}}]};
+      if(op==="list-object-versions") return {IsTruncated:false};
       if(op==="put-object") {
         name = args[1];
         bytes = fs.readFileSync(args[3]);
@@ -56,4 +57,12 @@ test("synthetic probe uses one small encrypted object and rejects modified downl
   }
   run(false);
   assert.throws(()=>run(true));
+});
+
+test("test bucket limit includes previous versions and rejects incomplete results",()=>{
+  const {checkBudget} = require("../scripts/b2-probe.cjs");
+  assert.throws(()=>checkBudget({IsTruncated:true}));
+  assert.throws(()=>checkBudget({IsTruncated:false,Versions:[{Size:5000000},{Size:5000000}]}));
+  assert.throws(()=>checkBudget({IsTruncated:false,Versions:[{}]}));
+  checkBudget({IsTruncated:false,Versions:[{Size:100}]});
 });

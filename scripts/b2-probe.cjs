@@ -15,14 +15,25 @@ function config(env) {
   return {region:match[1], bucket:env.B2_BUCKET_NAME};
 }
 
-function probe(call) {
+function checkBudget(list) {
+  // A dedicated test bucket only. Count historical versions as well.
+  if (list.IsTruncated !== false || !Array.isArray(list.Versions ?? [])) throw Error("Incomplete bucket inventory");
+  let bytes = 0;
+  for (const item of list.Versions ?? []) {
+    if (!Number.isSafeInteger(item.Size) || item.Size < 0) throw Error("Invalid size");
+    bytes += item.Size;
+  }
+  if (bytes + 4096 > 10000000) throw Error("Test bucket budget exceeded");
+}
+
+function probe(call, fixture = Buffer.from(JSON.stringify({id:randomUUID(),text:"synthetic test ".repeat(200)}))) {
   const directory = mkdtempSync(join(tmpdir(),"chatplus-probe-"));
   try {
     const acl = call("get-bucket-acl");
     if (!acl.Grants?.length || acl.Grants.some(g => g.Grantee?.Type !== "CanonicalUser" ||
         !acl.Owner?.ID || g.Grantee.ID !== acl.Owner.ID)) throw Error("Private bucket ACL required");
     const key = randomBytes(32);
-    const fixture = Buffer.from(JSON.stringify({id:randomUUID(),text:"synthetic test ".repeat(200)}));
+    checkBudget(call("list-object-versions","--no-paginate"));
     const archive = seal(fixture,key);
     if (archive.length > 4096) throw Error("Probe size exceeded");
     const input = join(directory,"input");
@@ -31,20 +42,22 @@ function probe(call) {
     const object = ["--key","checks/"+randomUUID()+".bin"];
     call("put-object",...object,"--body",input,"--content-type","application/octet-stream","--server-side-encryption","AES256");
     call("get-object",...object,output);
-    if (!openArchive(readFileSync(output),key).equals(fixture)) throw Error("Recovery mismatch");
+    const restored = openArchive(readFileSync(output),key);
+    if (!restored.equals(fixture)) throw Error("Recovery mismatch");
     console.log("Synthetic round trip complete. Archive bytes:",archive.length);
+    return restored;
   } finally {
     rmSync(directory,{recursive:true,force:true});
   }
 }
 
-if (require.main === module) {
+async function main() {
   if (process.env.GITHUB_REPOSITORY !== "soumya100/chatplus" || process.env.GITHUB_REF !== "refs/heads/main" ||
       process.env.GITHUB_EVENT_NAME !== "workflow_dispatch") throw Error("Manual main workflow required");
   const {region,bucket} = config(process.env);
   let step = "initialization";
   try {
-    probe((operation,...args) => {
+    const call = (operation,...args) => {
       step = operation;
       const response = execFileSync("aws",["--no-cli-pager","--region",region,"--endpoint-url",
         "https://s3."+region+".backblazeb2.com","--output","json","s3api",operation,"--bucket",bucket,...args],{
@@ -55,10 +68,12 @@ if (require.main === module) {
           AWS_MAX_ATTEMPTS:"1"}
       });
       return JSON.parse(response || "{}");
-    });
+    };
+    await require("./b2-redis-drill.cjs")(bytes => probe(call,bytes));
   } catch {
     console.error("B2 verification failed at "+step+". Check private bucket access, region and bucket-specific permissions.");
     process.exitCode = 1;
   }
 }
-module.exports = {config,probe};
+if (require.main === module) main().catch(error=>{ console.error(error.message); process.exitCode=1; });
+module.exports = {config,probe,checkBudget};
