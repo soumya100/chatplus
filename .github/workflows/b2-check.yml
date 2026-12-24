@@ -1,0 +1,26 @@
+name: Verify private B2 backup storage
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: b2-verification
+  cancel-in-progress: false
+jobs:
+  test:
+    if: github.ref == 'refs/heads/main' && github.repository == 'soumya100/chatplus'
+    environment: backup
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: node --test tests/b2-backup.test.cjs
+      - name: Verify synthetic recovery with no database access
+        env:
+          B2_KEY_ID: ${{ secrets.B2_KEY_ID }}
+          B2_APPLICATION_KEY: ${{ secrets.B2_APPLICATION_KEY }}
+          B2_ENDPOINT: ${{ secrets.B2_ENDPOINT }}
+          B2_BUCKET_NAME: ${{ secrets.B2_BUCKET_NAME }}
+        run: node scripts/b2-probe.cjs
