@@ -7,6 +7,7 @@ export interface UploadedMediaResponse {
   mediaType: "image" | "video" | "video-note" | "audio" | "file"
   fileName: string
   fileSize: number
+  storedSize: number
 }
 
 /**
@@ -87,5 +88,22 @@ export async function uploadMedia(file: File, chatId: string): Promise<UploadedM
     mediaType,
     fileName: file.name,
     fileSize: file.size,
+    storedSize: stored.body.size,
   }
+}
+
+// Reuse only a completed upload still attached to this same unsent draft.
+// Names, timestamps and sizes alone cannot establish that the bytes match.
+export async function sameDraftFile(previous: File, next: File): Promise<boolean> {
+  if (previous.name !== next.name || previous.type !== next.type || previous.size !== next.size) return false
+  const chunk = 256 * 1024
+  for (let start = 0; start < next.size; start += chunk) {
+    const [a, b] = await Promise.all([
+      previous.slice(start, start + chunk).arrayBuffer(),
+      next.slice(start, start + chunk).arrayBuffer(),
+    ])
+    const bytes = new Uint8Array(b)
+    if (new Uint8Array(a).some((byte, index) => byte !== bytes[index])) return false
+  }
+  return true
 }
