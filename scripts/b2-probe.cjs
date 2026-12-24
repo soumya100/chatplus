@@ -52,8 +52,9 @@ function probe(call, fixture = Buffer.from(JSON.stringify({id:randomUUID(),text:
 }
 
 async function main() {
-  if (process.env.GITHUB_REPOSITORY !== "soumya100/chatplus" || process.env.GITHUB_REF !== "refs/heads/main" ||
-      process.env.GITHUB_EVENT_NAME !== "workflow_dispatch") throw Error("Manual main workflow required");
+  const manual = process.env.GITHUB_REF === "refs/heads/main" && process.env.GITHUB_EVENT_NAME === "workflow_dispatch";
+  const test = process.env.GITHUB_REF === "refs/heads/test/b2-private-backup-probe" && process.env.GITHUB_EVENT_NAME === "push";
+  if (process.env.GITHUB_REPOSITORY !== "soumya100/chatplus" || !(manual || test)) throw Error("Unexpected probe context");
   const {region,bucket} = config(process.env);
   let step = "initialization";
   try {
@@ -70,8 +71,11 @@ async function main() {
       return JSON.parse(response || "{}");
     };
     await require("./b2-redis-drill.cjs")(bytes => probe(call,bytes));
-  } catch {
-    console.error("B2 verification failed at "+step+". Check private bucket access, region and bucket-specific permissions.");
+  } catch (error) {
+    const code = /\(([A-Za-z0-9]+)\) when calling/.exec(String(error.stderr || ""))?.[1];
+    const safe = ["AccessDenied","InvalidAccessKeyId","SignatureDoesNotMatch","NoSuchBucket","InvalidRequest","InvalidArgument","Unauthorized","BadRequest","Forbidden","RequestTimeout"];
+    console.error("B2 verification failed at "+step+" "+(safe.includes(code) ? code : "Check access, region, ACL or recovery constraints"));
+
     process.exitCode = 1;
   }
 }

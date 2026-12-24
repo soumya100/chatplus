@@ -43,3 +43,21 @@ jobs:
           require("./scripts/b2-redis-drill.cjs")(bytes=>openArchive(seal(bytes,key),key))
             .catch(error=>{console.error(error);process.exitCode=1;});
           NODE
+  live-test:
+    needs: isolated-recovery
+    if: github.event_name == 'push' && github.ref == 'refs/heads/test/b2-private-backup-probe' && startsWith(github.event.head_commit.message, 'Verify B2:') && github.repository == 'soumya100/chatplus'
+    environment: backup-testing
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: node --test tests/b2-backup.test.cjs
+      - name: Verify synthetic recovery with no database access
+        env:
+          B2_KEY_ID: ${{ secrets.B2_KEY_ID }}
+          B2_APPLICATION_KEY: ${{ secrets.B2_APPLICATION_KEY }}
+          B2_ENDPOINT: ${{ secrets.B2_ENDPOINT }}
+          B2_BUCKET_NAME: ${{ secrets.B2_BUCKET_NAME }}
+        run: node scripts/b2-probe.cjs
