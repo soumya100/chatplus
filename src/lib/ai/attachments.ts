@@ -64,7 +64,7 @@ export function classifyAIAttachment(mimeType: string, fileName: string): AIAtta
 export async function uploadAIAttachment(
   file: File,
   onProgress?: (percentage: number) => void,
-): Promise<AIAttachment> {
+): Promise<AIAttachment & { storedSize: number }> {
   if (file.size < 1) throw new Error("This file is empty.")
   if (file.size > AI_ATTACHMENT_MAX_FILE_SIZE) throw new Error("Each attachment must be 15 MiB or smaller.")
 
@@ -92,9 +92,41 @@ export async function uploadAIAttachment(
   return {
     id: crypto.randomUUID(),
     url: blob.url,
+    storedSize: stored.body.size,
     fileName,
     fileSize: file.size,
     mimeType,
     kind,
   }
+}
+
+// Only compare files in one unsent draft. Bound temporary memory even for
+// large files and avoid persisting content fingerprints or reusing Blob URLs.
+type DraftFile = { id: string; kind: AIAttachmentKind; sourceFile?: File }
+
+export async function checkDraftFile(id: string, current: () => DraftFile[]) {
+  const draft = current()
+  const index = draft.findIndex(item => item.id === id)
+  const file = draft[index]?.sourceFile
+  if (!file) return "removed"
+  const chunk = 256 * 1024
+  for (const prior of draft.slice(0, index)) {
+    const other = prior.sourceFile
+    if (!other || other.size !== file.size || prior.kind !== draft[index].kind) continue
+    let equal = true
+    for (let start = 0; start < file.size; start += chunk) {
+      if (!current().some(item => item.id === id)) return "removed"
+      const [left, right] = await Promise.all([
+        file.slice(start, start + chunk).arrayBuffer(),
+        other.slice(start, start + chunk).arrayBuffer(),
+      ])
+      const bytes = new Uint8Array(right)
+      if (new Uint8Array(left).some((byte, i) => byte !== bytes[i])) {
+        equal = false
+        break
+      }
+    }
+    if (equal && current().some(item => item.id === prior.id && item.sourceFile === other)) return "duplicate"
+  }
+  return current().some(item => item.id === id) ? "ready" : "removed"
 }
