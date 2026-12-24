@@ -39,6 +39,25 @@ function checkStatus(label, response, expected) {
 
 // Synthetic files only. Called after verifying the private QA group membership
 // and the isolated Blob opt-in. Never log storage URLs or session data.
+async function verifyAIDuplicate(page) {
+  await page.goto(base+"/dashboard/ai",{waitUntil:"networkidle"});
+  const file = {name:randomUUID()+".txt",mimeType:"text/plain",buffer:Buffer.from("duplicate draft fixture\n".repeat(300))};
+  let uploads = 0;
+  const count = request => {
+    if (request.method()==="POST" && new URL(request.url()).pathname==="/api/ai/attachments/upload") uploads++;
+  };
+  page.on("request",count);
+  try {
+    await page.getByLabel("Choose AI attachments").setInputFiles([file,{...file,name:randomUUID()+".txt"}]);
+    await page.getByText(/Skipped a duplicate file/).waitFor({timeout:45000});
+    await page.getByText(/KiB stored.*Ready to send/).waitFor();
+    assert.equal(uploads,1,"Only one AI upload should be authorized");
+    await page.getByRole("button",{name:"Remove "+file.name,exact:true}).click();
+    await page.getByText(/KiB stored.*Ready to send/).waitFor({state:"detached"});
+    console.log("AI draft duplicate skipped with one authorization and compressed size displayed.");
+  } finally { page.off("request",count); }
+}
+
 async function verifyCompressedChat(sender, receiver, groupId) {
   const chatId = "group--"+groupId;
   const url = base+"/dashboard/chats/"+encodeURIComponent(chatId);
@@ -54,7 +73,32 @@ async function verifyCompressedChat(sender, receiver, groupId) {
     await sender.goto(url,{waitUntil:"networkidle"});
     await sender.locator('input[type="file"][accept*=".txt"]').setInputFiles(file);
     await sender.getByText(file.name,{exact:true}).waitFor();
-    await sender.getByRole("button",{name:"Send message",exact:true}).click();
+    const send = sender.getByRole("button",{name:"Send message",exact:true});
+    if (file.mimeType==="text/plain") {
+      let uploads = 0;
+      const count = request => {
+        if (request.method()==="POST" && new URL(request.url()).pathname==="/api/upload") uploads++;
+      };
+      sender.on("request",count);
+      const endpoint = base+"/api/message/send";
+      const failure = "QA simulated rejection";
+      let first;
+      await sender.route(endpoint, async route => {
+        first = route.request().postDataJSON();
+        await route.fulfill({status:409,contentType:"text/plain",body:failure});
+      },{times:1});
+      await send.click();
+      await sender.getByText(failure,{exact:true}).waitFor();
+      await sender.locator('input[type="file"][accept*=".txt"]').setInputFiles(file);
+      await sender.getByText("Already uploaded. Send again to retry.",{exact:true}).waitFor();
+      const [retry] = await Promise.all([sender.waitForRequest(endpoint), send.click()]);
+      sender.off("request",count);
+      const second = retry.postDataJSON();
+      assert.ok(first.requestId && first.requestId===second.requestId,"Retry must preserve the request ID");
+      assert.ok(first.mediaUrl && first.mediaUrl===second.mediaUrl,"Retry must preserve the uploaded object");
+      assert.equal(uploads,1,"Retry must use only one upload authorization");
+      console.log("Chat rejected send and reselect preserved one upload and request ID.");
+    } else await send.click();
     let message;
     for (let i=0;i<12 && !message;i++) {
       await new Promise(resolve=>setTimeout(resolve,1500));
@@ -212,6 +256,7 @@ async function main() {
       await verifyAttachmentDownload(member.page, messages[0].id, "qa-notes.txt", downloadPath, attachmentBytes);
     }
     await verifyCompressedChat(admin.page,member.page,firstGroupId);
+    await verifyAIDuplicate(admin.page);
     console.log("Authenticated cross-group poll, RSVP, reload retry, attachment download and authorization checks passed.");
   } finally { await browser.close(); }
 }
