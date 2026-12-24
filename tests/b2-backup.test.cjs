@@ -66,3 +66,13 @@ test("test bucket limit includes previous versions and rejects incomplete result
   assert.throws(()=>checkBudget({IsTruncated:false,Versions:[{}]}));
   checkBudget({IsTruncated:false,Versions:[{Size:100}]});
 });
+test("check the B2 account response before any upload",()=>{
+  const {verifyScope}=require("../scripts/b2-probe.cjs");
+  const allowed = {buckets:[{name:"fixture"}],capabilities:["listFiles","readFiles","writeFiles"]};
+  const storage = {allowed,s3ApiUrl:"https://s3.us-west-004.backblazeb2.com"};
+  verifyScope(storage,"us-west-004","fixture");
+  assert.throws(()=>verifyScope(storage,"us-east-005","fixture"));
+  for (const bad of [{buckets:null},{buckets:[{name:"other"}]},{capabilities:[]},{namePrefix:"elsewhere/"}]) {
+    assert.throws(()=>verifyScope({...storage,allowed:{...allowed,...bad}},"us-west-004","fixture"));
+  }
+});

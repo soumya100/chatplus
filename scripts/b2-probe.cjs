@@ -51,11 +51,32 @@ function probe(call, fixture = Buffer.from(JSON.stringify({id:randomUUID(),text:
   }
 }
 
+function verifyScope(storage, region, bucket) {
+  const allowed = storage?.allowed;
+  if (allowed?.buckets?.length !== 1 || allowed.buckets[0].name !== bucket)
+    throw Error("B2 key must be restricted to the configured bucket");
+  if (storage.s3ApiUrl !== "https://s3."+region+".backblazeb2.com")
+    throw Error("Configured endpoint does not match the B2 account region");
+  if (!["readFiles","writeFiles","listFiles"].every(c=>allowed.capabilities?.includes(c)))
+    throw Error("Missing read, write or list permission");
+  if (allowed.namePrefix && !"checks/".startsWith(allowed.namePrefix))
+    throw Error("Key prefix does not permit test objects");
+}
+
 async function main() {
   const manual = process.env.GITHUB_REF === "refs/heads/main" && process.env.GITHUB_EVENT_NAME === "workflow_dispatch";
   const test = process.env.GITHUB_REF === "refs/heads/test/b2-private-backup-probe" && process.env.GITHUB_EVENT_NAME === "push";
   if (process.env.GITHUB_REPOSITORY !== "soumya100/chatplus" || !(manual || test)) throw Error("Unexpected probe context");
   const {region,bucket} = config(process.env);
+  const keyId = process.env.B2_KEY_ID.trim();
+  const secret = process.env.B2_APPLICATION_KEY.trim();
+  const response = await fetch("https://api.backblazeb2.com/b2api/v4/b2_authorize_account",{
+    redirect:"error",signal:AbortSignal.timeout(15000),
+    headers:{Authorization:"Basic "+Buffer.from(keyId+":"+secret).toString("base64")}
+  });
+  if (!response.ok) throw Error("B2 native authorization rejected the configured pair. HTTP "+response.status);
+  verifyScope((await response.json()).apiInfo?.storageApi,region,bucket);
+  console.log("Bucket scope and region verified by B2.");
   let step = "initialization";
   try {
     const call = (operation,...args) => {
@@ -63,8 +84,8 @@ async function main() {
       const response = execFileSync("aws",["--no-cli-pager","--region",region,"--endpoint-url",
         "https://s3."+region+".backblazeb2.com","--output","json","s3api",operation,"--bucket",bucket,...args],{
         encoding:"utf8",timeout:45000,stdio:["ignore","pipe","pipe"],
-        env:{PATH:process.env.PATH,AWS_ACCESS_KEY_ID:process.env.B2_KEY_ID,
-          AWS_SECRET_ACCESS_KEY:process.env.B2_APPLICATION_KEY,AWS_EC2_METADATA_DISABLED:"true",
+        env:{PATH:process.env.PATH,AWS_ACCESS_KEY_ID:keyId,
+          AWS_SECRET_ACCESS_KEY:secret,AWS_EC2_METADATA_DISABLED:"true",
           AWS_REQUEST_CHECKSUM_CALCULATION:"when_required",AWS_RESPONSE_CHECKSUM_VALIDATION:"when_required",
           AWS_MAX_ATTEMPTS:"1"}
       });
@@ -80,4 +101,4 @@ async function main() {
   }
 }
 if (require.main === module) main().catch(error=>{ console.error(error.message); process.exitCode=1; });
-module.exports = {config,probe,checkBudget};
+module.exports = {config,probe,checkBudget,verifyScope};
