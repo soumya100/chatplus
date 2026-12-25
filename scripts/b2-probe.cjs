@@ -11,8 +11,8 @@ function config(env) {
     if (!env[name]?.trim()) throw Error("Missing environment secret " + name);
   }
   const match = /^(?:https:\/\/)?s3\.([a-z0-9-]+)\.backblazeb2\.com\/?$/.exec(env.B2_ENDPOINT.trim());
-  if (!match || !/^[a-zA-Z0-9-]{6,50}$/.test(env.B2_BUCKET_NAME)) throw Error("Invalid B2 endpoint or bucket name");
-  return {region:match[1], bucket:env.B2_BUCKET_NAME};
+  if (!match || !/^[a-zA-Z0-9-]{6,50}$/.test(env.B2_BUCKET_NAME.trim())) throw Error("Invalid B2 endpoint or bucket name");
+  return {region:match[1], bucket:env.B2_BUCKET_NAME.trim()};
 }
 
 function checkBudget(list) {
@@ -68,7 +68,8 @@ async function main() {
   const test = process.env.GITHUB_REF === "refs/heads/test/b2-private-backup-probe" && process.env.GITHUB_EVENT_NAME === "push";
   if (process.env.GITHUB_REPOSITORY !== "soumya100/chatplus" || !(manual || test)) throw Error("Unexpected probe context");
   const {region,bucket} = config(process.env);
-  if (test && bucket !== "chatplus-testing-backups-100") throw Error("Testing requires the dedicated testing bucket");
+  if (test && /(^|-)(prod|production)(-|$)/i.test(bucket))
+    throw Error("Testing refused a production-labelled bucket. Check B2_BUCKET_NAME in backup-testing.");
   const keyId = process.env.B2_KEY_ID.trim();
   const secret = process.env.B2_APPLICATION_KEY.trim();
   for (const [name,value] of [["B2_KEY_ID",keyId],["B2_APPLICATION_KEY",secret]]) {
@@ -100,6 +101,8 @@ async function main() {
   }
   verifyScope(result.apiInfo?.storageApi,region,bucket);
   console.log("Bucket scope and region verified by B2.");
+  if (test && !/(^|-)(test|testing|qa|sandbox|staging)(-|$)/i.test(bucket))
+    throw Error("Testing requires confirmation of a custom bucket name before writing");
   let step = "initialization";
   try {
     const call = (operation,...args) => {
