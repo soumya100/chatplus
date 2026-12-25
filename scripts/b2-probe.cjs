@@ -68,6 +68,7 @@ async function main() {
   const test = process.env.GITHUB_REF === "refs/heads/test/b2-private-backup-probe" && process.env.GITHUB_EVENT_NAME === "push";
   if (process.env.GITHUB_REPOSITORY !== "soumya100/chatplus" || !(manual || test)) throw Error("Unexpected probe context");
   const {region,bucket} = config(process.env);
+  if (test && bucket !== "chatplus-testing-backups-100") throw Error("Testing requires the dedicated testing bucket");
   const keyId = process.env.B2_KEY_ID.trim();
   const secret = process.env.B2_APPLICATION_KEY.trim();
   for (const [name,value] of [["B2_KEY_ID",keyId],["B2_APPLICATION_KEY",secret]]) {
