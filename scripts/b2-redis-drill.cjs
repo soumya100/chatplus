@@ -44,16 +44,34 @@ module.exports = async function drill(roundTrip) {
       [["SET","temporary","fixture","PXAT",deadline],["GET","temporary"],"fixture"],
     ];
     for (const [write] of records) redis(source,...write);
-    function verify(name) {
+    function verify(name,tolerance=0) {
       assert.equal(redis(name,"DBSIZE"),String(records.length));
       for (const [,read,value] of records) {
         assert.equal(redis(name,...read),value);
-        assert.equal(redis(name,"PEXPIRETIME",read[1]),read[1]==="temporary"?deadline:"-1");
+        const expiry=redis(name,"PEXPIRETIME",read[1]);
+        if(read[1]==="temporary") assert.ok(Number(expiry)<=Number(deadline)+10 && Number(deadline)-Number(expiry)<=tolerance);
+        else assert.equal(expiry,"-1");
       }
     }
     verify(source);
     assert.equal(redis(source,"SAVE"),"OK");
     const original = docker("exec",source,"cat","/data/dump.rdb");
+    const logical = require("./redis-export.cjs");
+    // Simulate the Upstash REST base64 wire format over the disposable Redis.
+    const encode = v => Array.isArray(v) ? v.map(encode) :
+      typeof v==="string" ? Buffer.from(v).toString("base64") : v;
+    const exported = await logical.snapshot(async commands => commands.map(command=>{
+      const response = docker("exec",source,"redis-cli","-2","--json",...command);
+      return encode(JSON.parse(response.toString()));
+    }));
+    const logicalBytes = await roundTrip(exported,true);
+    const other="backup-target-"+randomUUID();
+    docker("create","--network","none","--name",other,image);
+    containers.push(other);
+    await start(other);
+    logical.restore(logicalBytes,other);
+    verify(other,5000);
+    console.log("Logical backup restored all six keys; TTL within 5 seconds.");
     docker("stop",source);
     const recovered = roundTrip(original);
     assert.ok(original.equals(recovered),"Snapshot bytes changed");

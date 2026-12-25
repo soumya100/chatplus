@@ -29,9 +29,7 @@ function checkBudget(list) {
 function probe(call, fixture = Buffer.from(JSON.stringify({id:randomUUID(),text:"synthetic test ".repeat(200)}))) {
   const directory = mkdtempSync(join(tmpdir(),"chatplus-probe-"));
   try {
-    const acl = call("get-bucket-acl");
-    if (!acl.Grants?.length || acl.Grants.some(g => g.Grantee?.Type !== "CanonicalUser" ||
-        !acl.Owner?.ID || g.Grantee.ID !== acl.Owner.ID)) throw Error("Private bucket ACL required");
+    privateBucket(call);
     const key = randomBytes(32);
     checkBudget(call("list-object-versions","--no-paginate"));
     const archive = seal(fixture,key);
@@ -67,6 +65,29 @@ async function main() {
   const manual = process.env.GITHUB_REF === "refs/heads/main" && process.env.GITHUB_EVENT_NAME === "workflow_dispatch";
   const test = process.env.GITHUB_REF === "refs/heads/test/b2-private-backup-probe" && process.env.GITHUB_EVENT_NAME === "push";
   if (process.env.GITHUB_REPOSITORY !== "soumya100/chatplus" || !(manual || test)) throw Error("Unexpected probe context");
+  const clientCall=await client(test);
+  let step="initialization";
+  try {
+    const call=(operation,...args)=>{step=operation;return clientCall(operation,...args);};
+    await require("./b2-redis-drill.cjs")((bytes,logical) => logical ? require("./b2-daily.cjs").backup(call,null,randomBytes(32),false,bytes) : probe(call,bytes));
+  } catch (error) {
+    const code = /\(([A-Za-z0-9]+)\) when calling/.exec(String(error.stderr || ""))?.[1];
+    const safe = ["AccessDenied","InvalidAccessKeyId","SignatureDoesNotMatch","NoSuchBucket","InvalidRequest","InvalidArgument","Unauthorized","BadRequest","Forbidden","RequestTimeout"];
+    console.error("B2 verification failed at "+step+" "+(safe.includes(code) ? code : "Check access, region, ACL or recovery constraints"));
+
+    process.exitCode = 1;
+  }
+}
+if (require.main === module) main().catch(error=>{ console.error(error.message); process.exitCode=1; });
+module.exports = {config,probe,checkBudget,verifyScope,client,privateBucket};
+
+function privateBucket(call) {
+    const acl = call("get-bucket-acl");
+    if (!acl.Grants?.length || acl.Grants.some(g => g.Grantee?.Type !== "CanonicalUser" ||
+        !acl.Owner?.ID || g.Grantee.ID !== acl.Owner.ID)) throw Error("Private bucket ACL required");
+}
+
+async function client(test) {
   const {region,bucket} = config(process.env);
   if (test && /(^|-)(prod|production)(-|$)/i.test(bucket))
     throw Error("Testing refused a production-labelled bucket. Check B2_BUCKET_NAME in backup-testing.");
@@ -100,13 +121,12 @@ async function main() {
     throw Error("B2 native authorization failed: HTTP "+response.statusCode+" "+category);
   }
   verifyScope(result.apiInfo?.storageApi,region,bucket);
+  if(!test && result.apiInfo.storageApi.allowed.namePrefix) throw Error("Full bucket inventory required");
   console.log("Bucket scope and region verified by B2.");
   if (test && !/(^|-)(test|testing|qa|sandbox|staging)(-|$)/i.test(bucket))
     throw Error("Testing requires confirmation of a custom bucket name before writing");
-  let step = "initialization";
-  try {
     const call = (operation,...args) => {
-      step = operation;
+
       const response = execFileSync("aws",["--no-cli-pager","--region",region,"--endpoint-url",
         "https://s3."+region+".backblazeb2.com","--output","json","s3api",operation,"--bucket",bucket,...args],{
         encoding:"utf8",timeout:45000,stdio:["ignore","pipe","pipe"],
@@ -117,14 +137,5 @@ async function main() {
       });
       return JSON.parse(response || "{}");
     };
-    await require("./b2-redis-drill.cjs")(bytes => probe(call,bytes));
-  } catch (error) {
-    const code = /\(([A-Za-z0-9]+)\) when calling/.exec(String(error.stderr || ""))?.[1];
-    const safe = ["AccessDenied","InvalidAccessKeyId","SignatureDoesNotMatch","NoSuchBucket","InvalidRequest","InvalidArgument","Unauthorized","BadRequest","Forbidden","RequestTimeout"];
-    console.error("B2 verification failed at "+step+" "+(safe.includes(code) ? code : "Check access, region, ACL or recovery constraints"));
-
-    process.exitCode = 1;
-  }
+    return call;
 }
-if (require.main === module) main().catch(error=>{ console.error(error.message); process.exitCode=1; });
-module.exports = {config,probe,checkBudget,verifyScope};

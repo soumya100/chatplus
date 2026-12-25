@@ -1,0 +1,39 @@
+name: Daily encrypted Redis backup
+on:
+  schedule:
+    - cron: '47 20 * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: chatplus-redis-backup
+  cancel-in-progress: false
+jobs:
+  backup:
+    if: github.repository == 'soumya100/chatplus' && github.ref == 'refs/heads/main' && vars.BACKUP_ENABLED == 'true'
+    environment: backup
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: node --test tests/b2-backup.test.cjs
+      - name: Export, compress, encrypt and verify before retention
+        env:
+          BACKUP_ENABLED: ${{ vars.BACKUP_ENABLED }}
+          BACKUP_PRUNE: ${{ vars.BACKUP_PRUNE }}
+          B2_KEY_ID: ${{ secrets.B2_KEY_ID }}
+          B2_APPLICATION_KEY: ${{ secrets.B2_APPLICATION_KEY }}
+          B2_ENDPOINT: ${{ secrets.B2_ENDPOINT }}
+          B2_BUCKET_NAME: ${{ secrets.B2_BUCKET_NAME }}
+          BACKUP_REDIS_URL: ${{ secrets.BACKUP_REDIS_URL }}
+          BACKUP_REDIS_READ_ONLY_TOKEN: ${{ secrets.BACKUP_REDIS_READ_ONLY_TOKEN }}
+          BACKUP_KEY_HEX: ${{ secrets.BACKUP_KEY_HEX }}
+        run: node scripts/b2-daily.cjs
+      - name: Report failure in GitHub Actions
+        if: failure()
+        run: |
+          echo "::error::Redis backup failed. Review the last verified recovery point before retrying."
+          echo "### Backup failed" >> "$GITHUB_STEP_SUMMARY"
+          echo "Check the last verified copy, environment secrets, free quotas and private bucket policy. Never restore over the live database." >> "$GITHUB_STEP_SUMMARY"

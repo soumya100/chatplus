@@ -76,3 +76,89 @@ test("check the B2 account response before any upload",()=>{
     assert.throws(()=>verifyScope({...storage,allowed:{...allowed,...bad}},"us-west-004","fixture"));
   }
 });
+
+const {snapshot,restoreCommands,upstash}=require("../scripts/redis-export.cjs");
+const {expired,inventory}=require("../scripts/backup-policy.cjs");
+const {backup}=require("../scripts/b2-daily.cjs");
+const enc=s=>Buffer.from(s).toString("base64");
+const readFixture=async commands=>commands.map(([op])=>{
+  if(op==="SCAN") return [enc("0"),["message","staging:message","message"].map(enc)];
+  if(op==="TYPE") return enc("string");
+  if(op==="GET") return enc("message\0\r\n");
+  if(op==="PTTL") return -1;
+  throw Error("unexpected operation");
+});
+
+test("logical export isolates staging, deduplicates SCAN and preserves binary values",async()=>{
+  const data=await snapshot(readFixture);
+  assert.deepEqual(restoreCommands(data),[["SET","message",Buffer.from("message\0\r\n")]]);
+  const parsed=JSON.parse(data);
+  parsed.records.push({...parsed.records[0],k:"expired",expires:1});
+  assert.equal(restoreCommands(Buffer.from(JSON.stringify(parsed))).length,1);
+  parsed.records[0].type="stream";
+  assert.throws(()=>restoreCommands(Buffer.from(JSON.stringify(parsed))));
+  assert.throws(()=>upstash("https://example.com","dummy"));
+});
+
+const day=86400000;
+function copies() {
+  return Array.from({length:50},(_,i)=>{
+    const date=new Date(Date.UTC(2026,11,25)-day*i).toISOString();
+    return {Key:"redis-v1/"+date.slice(0,19).replaceAll(":","-")+"Z-11111111-1111-1111-1111-111111111111.bin",
+      LastModified:date,Size:1024,VersionId:"version-"+i,IsLatest:true};
+  });
+}
+test("retention protects seven daily and four older weekly copies plus unrelated objects",()=>{
+  const list=copies();
+  const extras=[{...list[45],Key:"checks/fixture.bin"},{...list[46],IsLatest:false}];
+  const remove=expired([...list,...extras],Date.parse(list[0].LastModified));
+  const keep=list.filter(item=>!remove.some(v=>v.Key===item.Key));
+  assert.equal(remove.length,39);
+  assert.equal(keep.length,11);
+  assert.deepEqual(keep.slice(0,7),list.slice(0,7));
+  assert.equal(new Set(keep.slice(7).map(v=>Math.floor((Date.parse(v.LastModified)/day+3)/7))).size,4);
+  assert.throws(()=>inventory({IsTruncated:false,Versions:list},1000));
+  assert.throws(()=>inventory({IsTruncated:true},500000000));
+});
+
+test("daily backup never prunes before successful verification or while disabled",async()=>{
+  const key=randomBytes(32);
+  for(const mode of ["corrupt","disabled","enabled","failed-upload"]) {
+    let stored,deleted=0,verified=false;
+    function call(op,...args) {
+      if(op==="get-bucket-acl") return {Owner:{ID:"one"},Grants:[{Grantee:{Type:"CanonicalUser",ID:"one"}}]};
+      if(op==="list-object-versions") return {IsTruncated:false,Versions:copies().map((v,i)=>({...v,LastModified:new Date(Date.now()-(i+1)*day).toISOString()}))};
+      if(op==="put-object") {
+        if(mode==="failed-upload") throw Error("unavailable");
+        stored=fs.readFileSync(args[3]);
+        assert.ok(!stored.includes("chatplus-logical-v1"));
+        return {VersionId:"fresh"};
+      }
+      if(op==="get-object") {
+        assert.equal(args[3],"fresh");
+        if(mode==="corrupt") stored[stored.length-1]^=1;
+        fs.writeFileSync(args.at(-1),stored);
+        verified=true;
+        return;
+      }
+      assert.equal(op,"delete-object");
+      assert.equal(args[2],"--version-id");
+      assert.notEqual(args[3],"fresh");
+      assert.ok(verified);
+      deleted++;
+    }
+    const run=backup(call,readFixture,key,mode!=="disabled");
+    if(["corrupt","failed-upload"].includes(mode)) await assert.rejects(run);
+    else await run;
+    assert.equal(deleted,mode==="enabled"?12:0);
+  }
+});
+
+test("scheduled backups require explicit main opt-in and report failures",()=>{
+  const workflow=fs.readFileSync(require("node:path").join(__dirname,"../.github/workflows/redis-backup.yml"),"utf8");
+  assert.match(workflow,/github.ref == 'refs\/heads\/main' && vars.BACKUP_ENABLED == 'true'/);
+  assert.match(workflow,/environment: backup\s/);
+  assert.match(workflow,/if: failure\(\)/);
+  assert.match(workflow,/GITHUB_STEP_SUMMARY/);
+  assert.doesNotMatch(workflow,/pull_request|backup-testing/);
+});
