@@ -10,7 +10,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   backup:
-    if: github.repository == 'soumya100/chatplus' && github.ref == 'refs/heads/main' && vars.BACKUP_ENABLED == 'true'
+    if: github.repository == 'soumya100/chatplus' && github.ref == 'refs/heads/main' && ((github.event_name == 'schedule' && vars.BACKUP_ENABLED == 'true') || (github.event_name == 'workflow_dispatch' && vars.BACKUP_MANUAL_ENABLED == 'true'))
     environment: backup
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -22,6 +22,7 @@ jobs:
       - name: Export, compress, encrypt and verify before retention
         env:
           BACKUP_ENABLED: ${{ vars.BACKUP_ENABLED }}
+          BACKUP_MANUAL_ENABLED: ${{ vars.BACKUP_MANUAL_ENABLED }}
           BACKUP_PRUNE: ${{ vars.BACKUP_PRUNE }}
           B2_KEY_ID: ${{ secrets.B2_KEY_ID }}
           B2_APPLICATION_KEY: ${{ secrets.B2_APPLICATION_KEY }}

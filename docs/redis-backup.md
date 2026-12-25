@@ -9,13 +9,32 @@ Daily encrypted Redis backup is off by default. Only main can use the backup env
 3. Set BACKUP_REDIS_URL to the production Upstash HTTPS REST endpoint and BACKUP_REDIS_READ_ONLY_TOKEN to its read-only token. Set BACKUP_KEY_HEX to 32 random bytes represented by 64 hexadecimal characters. Generate locally and keep an independent protected offline copy. Retain previous keys with their date ranges. Never paste credentials in chat, logs or commits.
 4. Check provider usage, free allowances and account spending caps before activation. A run allows at most 4,000 Redis commands, 200 scan pages, 1,200 included keys and 30 MiB of serialized records. The bucket inventory must be complete and leave room for a maximum archive within 500 MB. These checks cannot guarantee zero cost across shared accounts. Leave disabled if headroom is uncertain.
 5. Confirm the database is dedicated to ChatPlus except staging:, preview:, ci-smoke: and ci-passkeys: prefixes, which are skipped. Other keys are included. Only UTF-8 key names and strings, hashes, sets, sorted sets and lists are supported. A SCAN export can reflect concurrent changes. Absolute expirations are approximate. It is not an atomic snapshot. Preserve application encryption keys separately.
-6. After approval, set repository variable BACKUP_ENABLED to true and manually run Daily encrypted Redis backup on main. This also enables the schedule. Validate the first downloaded archive using the drill below. Manual runs never delete. Keep BACKUP_PRUNE unset until recovery has been independently validated and deletion approved.
+6. After approval, set repository variable BACKUP_MANUAL_ENABLED to true and manually run Daily encrypted Redis backup on main. This leaves scheduling off. Every run verifies the downloaded archive by restoring it to a fresh network-isolated Redis container with temporary storage before considering deletion. Validate the first archive independently with the offline key using the drill below. Turn off BACKUP_MANUAL_ENABLED after testing. Enable BACKUP_ENABLED separately only when ready for daily backups. Manual runs never delete. Keep BACKUP_PRUNE unset until recovery has been independently validated and deletion approved.
+
+## Pre-merge read-only check
+
+Use a trusted machine with Node 22+, local Docker running Linux containers, and the reviewed PR checkout. Confirm the source and free quota first. This reads included records into local memory using the real REST client. It uses an ephemeral encryption key, never contacts B2 and never sends Redis writes to Upstash. The disposable local Redis instance has no network, stores data in memory and is removed after verification. The check validates command acceptance and key count within expiration bounds. It cannot validate the production archive key or B2 configuration. Do not run on a shared workstation.
+
+In PowerShell, supply the REST URL and enter only the read-only REST token at the masked prompt.
+
+```powershell
+$env:BACKUP_REDIS_URL = Read-Host 'Upstash HTTPS REST URL'
+$token = Read-Host 'Read-only REST token' -AsSecureString
+try {
+  $env:BACKUP_REDIS_READ_ONLY_TOKEN = [System.Net.NetworkCredential]::new('', $token).Password
+  node scripts/redis-recovery-check.cjs --local-read-only
+  if ($LASTEXITCODE -ne 0) { throw 'Check failed' }
+} finally {
+  Remove-Item Env:BACKUP_REDIS_READ_ONLY_TOKEN, Env:BACKUP_REDIS_URL -ErrorAction SilentlyContinue
+  $token.Dispose()
+}
+```
 
 ## Retention and alerts
 
 With BACKUP_PRUNE set to true and version deletion allowed, scheduled runs may remove up to 12 older managed versions under redis-v1/ after verifying the new upload. All copies in the latest seven UTC dates are protected, plus the newest copy per older week for four available weeks and an eleven-copy floor when available. Inventory counts objects, including potentially failed uploads. Check recovery points before enabling, after missed runs and after key changes. Disable pruning during incidents.
 
-Enable GitHub Actions failure notifications for the responsible account and verify delivery. Failures produce a run annotation and summary. Check the latest successful timestamp daily. Skipped or missing runs do not raise failure alerts. If a run fails, disable pruning, inspect quotas, credentials and supported types, and confirm the last recoverable version. Disable BACKUP_ENABLED and cancel any active run to halt automation. Leave existing versions intact.
+Enable GitHub Actions failure notifications for the responsible account and verify delivery. Failures produce a run annotation and summary. Check the latest successful timestamp daily. Skipped or missing runs do not raise failure alerts. If a run fails, disable pruning, inspect quotas, credentials and supported types, and confirm the last recoverable version. Disable both BACKUP_MANUAL_ENABLED and BACKUP_ENABLED and cancel any active run to halt automation. Leave existing versions intact.
 
 ## Isolated recovery
 

@@ -7,7 +7,7 @@ const {seal,openArchive}=require("./backup-archive.cjs");
 const {inventory,expired}=require("./backup-policy.cjs");
 const {snapshot,upstash,restoreCommands}=require("./redis-export.cjs");
 
-async function backup(call,read,key,prune=false,fixture=null) {
+async function backup(call,read,key,prune=false,fixture=null,verify=require("./redis-recovery-check.cjs").checkRecovery) {
   const {privateBucket}=require("./b2-probe.cjs");
   privateBucket(call);
   const list=call("list-object-versions","--no-paginate");
@@ -28,6 +28,7 @@ async function backup(call,read,key,prune=false,fixture=null) {
     if(!plain.equals(recovered)) throw Error("Verification failed");
     restoreCommands(recovered);
     console.log("Verified encrypted logical backup. Bytes:",archive.length);
+    verify(recovered);
     if(fixture) return recovered;
     const candidates=expired([...items,{Key:name,VersionId:saved.VersionId,IsLatest:true,LastModified:new Date().toISOString()}],Date.now());
     console.log("Retention candidates:",candidates.length,"pruning enabled:",prune);
@@ -36,13 +37,17 @@ async function backup(call,read,key,prune=false,fixture=null) {
     }
   } finally {rmSync(dir,{recursive:true,force:true});}
 }
-module.exports={backup};
+function enabled(e) {
+  return (e.GITHUB_EVENT_NAME==="schedule" && e.BACKUP_ENABLED==="true") ||
+    (e.GITHUB_EVENT_NAME==="workflow_dispatch" && e.BACKUP_MANUAL_ENABLED==="true");
+}
+module.exports={backup,enabled};
 
 if(require.main===module) {
   (async()=>{
     const e=process.env;
     if(e.GITHUB_REPOSITORY!=="soumya100/chatplus" || e.GITHUB_REF!=="refs/heads/main" ||
-      !["schedule","workflow_dispatch"].includes(e.GITHUB_EVENT_NAME) || e.BACKUP_ENABLED!=="true" ||
+      !enabled(e) ||
       e.B2_BUCKET_NAME?.trim()!=="chatplus-production-backups-100" || !/^[0-9a-f]{64}$/i.test(e.BACKUP_KEY_HEX||""))
       throw Error("Production guards");
     const read=upstash(e.BACKUP_REDIS_URL,e.BACKUP_REDIS_READ_ONLY_TOKEN);

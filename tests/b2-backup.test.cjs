@@ -123,7 +123,7 @@ test("retention protects seven daily and four older weekly copies plus unrelated
 
 test("daily backup never prunes before successful verification or while disabled",async()=>{
   const key=randomBytes(32);
-  for(const mode of ["corrupt","disabled","enabled","failed-upload"]) {
+  for(const mode of ["corrupt","disabled","enabled","failed-upload","failed-restore"]) {
     let stored,deleted=0,verified=false;
     function call(op,...args) {
       if(op==="get-bucket-acl") return {Owner:{ID:"one"},Grants:[{Grantee:{Type:"CanonicalUser",ID:"one"}}]};
@@ -147,8 +147,10 @@ test("daily backup never prunes before successful verification or while disabled
       assert.ok(verified);
       deleted++;
     }
-    const run=backup(call,readFixture,key,mode!=="disabled");
-    if(["corrupt","failed-upload"].includes(mode)) await assert.rejects(run);
+    const run=backup(call,readFixture,key,mode!=="disabled",null,()=>{
+      if(mode==="failed-restore") throw Error("restore failed");
+    });
+    if(["corrupt","failed-upload","failed-restore"].includes(mode)) await assert.rejects(run);
     else await run;
     assert.equal(deleted,mode==="enabled"?12:0);
   }
@@ -156,9 +158,29 @@ test("daily backup never prunes before successful verification or while disabled
 
 test("scheduled backups require explicit main opt-in and report failures",()=>{
   const workflow=fs.readFileSync(require("node:path").join(__dirname,"../.github/workflows/redis-backup.yml"),"utf8");
-  assert.match(workflow,/github.ref == 'refs\/heads\/main' && vars.BACKUP_ENABLED == 'true'/);
+  assert.match(workflow,/github.ref == 'refs\/heads\/main' .*vars.BACKUP_ENABLED == 'true'/);
   assert.match(workflow,/environment: backup\s/);
   assert.match(workflow,/if: failure\(\)/);
   assert.match(workflow,/GITHUB_STEP_SUMMARY/);
   assert.doesNotMatch(workflow,/pull_request|backup-testing/);
+});
+
+test("manual and scheduled authorizations are independent",()=>{
+  const {enabled}=require("../scripts/b2-daily.cjs");
+  for(const GITHUB_EVENT_NAME of ["schedule","workflow_dispatch","push","pull_request"]) {
+    assert.equal(enabled({GITHUB_EVENT_NAME}),false);
+    assert.equal(enabled({GITHUB_EVENT_NAME,BACKUP_MANUAL_ENABLED:"true"}),GITHUB_EVENT_NAME==="workflow_dispatch");
+    assert.equal(enabled({GITHUB_EVENT_NAME,BACKUP_ENABLED:"true"}),GITHUB_EVENT_NAME==="schedule");
+  }
+});
+
+test("local rehearsal passes only a recovered snapshot to the verifier",async()=>{
+  const {rehearse}=require("../scripts/redis-recovery-check.cjs");
+  let checked=false;
+  await rehearse(readFixture,bytes=>{
+    assert.equal(JSON.parse(bytes).format,"chatplus-logical-v1");
+    checked=true;
+  });
+  assert.ok(checked);
+  await assert.rejects(rehearse(readFixture,()=>{throw Error("failed restore")}));
 });
