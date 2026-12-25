@@ -70,11 +70,20 @@ async function main() {
   const {region,bucket} = config(process.env);
   const keyId = process.env.B2_KEY_ID.trim();
   const secret = process.env.B2_APPLICATION_KEY.trim();
+  for (const [name,value] of [["B2_KEY_ID",keyId],["B2_APPLICATION_KEY",secret]]) {
+    if (/["'\s:]/.test(value) || /^B2_\w+=/.test(value)) throw Error("Remove quotes, labels or embedded whitespace from "+name);
+  }
+  if (keyId === secret) throw Error("The two B2 credentials must be different");
   const response = await fetch("https://api.backblazeb2.com/b2api/v4/b2_authorize_account",{
     redirect:"error",signal:AbortSignal.timeout(15000),
     headers:{Authorization:"Basic "+Buffer.from(keyId+":"+secret).toString("base64")}
   });
-  if (!response.ok) throw Error("B2 native authorization rejected the configured pair. HTTP "+response.status);
+  if (!response.ok) {
+    const {code} = await response.json().catch(()=>({}));
+    // Never log provider response bodies, credentials or arbitrary messages.
+    const category = ["unauthorized","unsupported","transaction_cap_exceeded"].includes(code) ? code : "unclassified";
+    throw Error("B2 native authorization failed: HTTP "+response.status+" "+category);
+  }
   verifyScope((await response.json()).apiInfo?.storageApi,region,bucket);
   console.log("Bucket scope and region verified by B2.");
   let step = "initialization";
