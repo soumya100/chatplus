@@ -74,17 +74,30 @@ async function main() {
     if (/["'\s:]/.test(value) || /^B2_\w+=/.test(value)) throw Error("Remove quotes, labels or embedded whitespace from "+name);
   }
   if (keyId === secret) throw Error("The two B2 credentials must be different");
-  const response = await fetch("https://api.backblazeb2.com/b2api/v4/b2_authorize_account",{
-    redirect:"error",signal:AbortSignal.timeout(15000),
-    headers:{Authorization:"Basic "+Buffer.from(keyId+":"+secret).toString("base64")}
+  // Node HTTPS sends HTTP Basic auth directly to the fixed B2 host, without redirects.
+  const response = await new Promise((resolve,reject)=>{
+    require("node:https").get("https://api.backblazeb2.com/b2api/v4/b2_authorize_account",{
+      auth:keyId+":"+secret, signal:AbortSignal.timeout(15000),
+      headers:{Accept:"application/json","User-Agent":"ChatPlus-Backup-Check/1.0"}
+    },resolve).on("error",()=>reject(Error("B2 connection failed")));
   });
-  if (!response.ok) {
-    const {code} = await response.json().catch(()=>({}));
-    // Never log provider response bodies, credentials or arbitrary messages.
-    const category = ["unauthorized","unsupported","transaction_cap_exceeded"].includes(code) ? code : "unclassified";
-    throw Error("B2 native authorization failed: HTTP "+response.status+" "+category);
+  let body = "";
+  for await (const chunk of response) {
+    body += chunk;
+    if (body.length > 65536) throw Error("Unexpected B2 response size");
   }
-  verifyScope((await response.json()).apiInfo?.storageApi,region,bucket);
+  let result;
+  try {result = JSON.parse(body);} catch {throw Error("B2 returned non-JSON HTTP "+response.statusCode);}
+  if (response.statusCode !== 200) {
+    // Classify known provider errors, never output raw response fields.
+    const known = ["unauthorized","unsupported","transaction_cap_exceeded","bad_auth_token",
+      "invalid_auth_token","expired_auth_token","invalid_application_key","bad_request","access_denied","account_disabled"];
+    const category = known.includes(result.code) ? result.code :
+      /invalid authorization|bad credentials|invalid credentials|invalid application key|wrong key/i.test(result.message) ?
+      "invalid credentials" : "unrecognized authorization response";
+    throw Error("B2 native authorization failed: HTTP "+response.statusCode+" "+category);
+  }
+  verifyScope(result.apiInfo?.storageApi,region,bucket);
   console.log("Bucket scope and region verified by B2.");
   let step = "initialization";
   try {
