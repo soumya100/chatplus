@@ -205,6 +205,52 @@ async function verifyChatDownload(account, chat, messageId, downloadPath, expect
   }
 }
 
+// Only called after the CI-only loopback checks in main. Copy the full RDB
+// between disposable containers without exporting it as a workflow artifact.
+async function verifySnapshot(chat, direct, ownerId) {
+  const { execFileSync } = require("node:child_process");
+  const docker = (...args) => execFileSync("docker", args, { timeout: 20000 });
+  const redis = (container, ...args) => docker("exec", container, "redis-cli", "-e", "--raw", ...args);
+  const source = "smoke-redis";
+  const target = "ci-recovery-" + randomUUID();
+  const ttlKey = prefix + "recovery:" + randomUUID();
+  const queries = [
+    ["ZRANGE", prefix+"chat:"+chat+":messages", "0", "-1", "WITHSCORES"],
+    ["ZRANGE", prefix+"chat:"+direct+":messages", "0", "-1", "WITHSCORES"],
+    ["ZRANGE", prefix+"chat:"+direct+":delivery:outbox", "0", "-1", "WITHSCORES"],
+    ["HGET", prefix+"user:"+ownerId+":unread", direct],
+    ["GET", ttlKey],
+  ];
+  const read = name => queries.map(query => redis(name, ...query));
+  const expiry = name => Number(redis(name,"PEXPIRETIME",ttlKey).toString().trim());
+  redis(source,"SET",ttlKey,"temporary","EX","300");
+  const expected = read(source);
+  assert.ok(expected.every(result => result.length > 1), "Snapshot fixtures must be populated");
+  const deadline = expiry(source);
+  assert.ok(deadline > Date.now());
+  assert.equal(redis(source,"SAVE").toString().trim(),"OK");
+  docker("create","--name",target,"--network","none","redis:7.4-alpine");
+  try {
+    const archive = docker("cp",source+":/data/dump.rdb","-");
+    execFileSync("docker",["cp","-",target+":/data/"],{input:archive,timeout:20000});
+    docker("start",target);
+    let ready = false;
+    for (let i=0;i<40;i++) {
+      try {
+        if (redis(target,"PING").toString().trim()==="PONG") { ready=true; break; }
+      } catch { /* Redis may still be loading the snapshot. */ }
+      await new Promise(resolve => setTimeout(resolve,250));
+    }
+    assert.ok(ready,"Isolated restore did not start");
+    assert.ok(read(target).every((bytes,i) => bytes.equals(expected[i])), "Restored chat data must match");
+    assert.equal(expiry(target),deadline);
+    console.log("Full disposable Redis snapshot restored with matching group and direct histories, outbox, unread count and expiration.");
+  } finally {
+    docker("rm","-fv",target);
+    redis(source,"DEL",ttlKey);
+  }
+}
+
 async function main() {
   assert.equal(process.env.GITHUB_ACTIONS, "true");
   assert.equal(process.env.NEXTAUTH_URL, origin);
@@ -317,6 +363,33 @@ async function main() {
     for (const account of [outsider, moderator]) {
       await check(account.client.get(directHistory), 403, "private direct history");
     }
+    await verifySnapshot(chat, direct, owner.id);
+    // Exercise the production build through HTTP with independent cookie jars.
+    // Reuse three identities so no load reaches a hosted provider.
+    const actors = [member, owner, member, outsider];
+    const clients = await Promise.all(Array.from({length:32}, async (_,i) => {
+      const actor = actors[i % actors.length];
+      const client = await request.newContext({ baseURL:origin, maxRedirects:0, storageState:await actor.client.storageState() });
+      contexts.push(client);
+      return {client, denied:actor===outsider};
+    }));
+    const latency = [];
+    for (let round=0;round<10;round++) {
+      await Promise.all(clients.map(async ({client,denied},i) => {
+        const groupRead = (i+round)%2===0;
+        const start = performance.now();
+        const response = await check(client.get(groupRead ? history : directHistory, {timeout:15000}),denied ? 403 : 200,"concurrent history");
+        if (!denied) {
+          const body = await response.json();
+          assert.equal(body.messages.length,1);
+          assert.equal(body.messages[0].id,groupRead ? message.id : directMessage.id);
+        }
+        latency.push(Math.ceil(performance.now()-start));
+      }));
+    }
+    latency.sort((a,b)=>a-b);
+    const percentile = p => latency[Math.ceil(latency.length*p)-1];
+    console.log("Concurrent history checks",JSON.stringify({clients:clients.length,requests:latency.length,expectedDenials:80,p50Ms:percentile(.5),p95Ms:percentile(.95),maxMs:percentile(1)}));
     console.log("Delivery fallback passed: group creation, group and direct sends, retries, unread counts and outboxes.");
     const create = { name: "CI community", groupIds: [gid] };
     await post(member, "/api/community", create, 403);
