@@ -541,6 +541,7 @@ const LegacyChat: FC<ChatProps> = ({
       />
       </div>
       <ChatInput
+        key={JSON.stringify([sessionId, chatId])}
         chatPartner={chatPartner.name}
         chatId={chatId}
         onSendMessage={handleSendMessage}

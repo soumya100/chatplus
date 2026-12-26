@@ -2367,3 +2367,33 @@ test("staging storage audit reads Lua commits, isolates namespaces and rejects p
     }
   }
 });
+
+// Exercise Redis serialization on synthetic keys only. Provider snapshots
+// and Blob contents require separate, isolated recovery verification.
+test("Redis recovery: restore synthetic chat history and an expiring ownership record", { skip: !enabled }, async () => {
+  const prefix = "ci:recovery:" + require("node:crypto").randomUUID();
+  const keys = ["history", "owner", "history-copy", "owner-copy"].map(k => prefix + ":" + k);
+  const message = JSON.stringify({ id: "fixture", fileName: "notes.txt", fileSize: 8192 });
+  try {
+    await redis(["ZADD", keys[0], "42", message]);
+    await redis(["SET", keys[1], "fixture-owner", "PX", "60000"]);
+    // Keep binary DUMP payloads inside Redis. DUMP excludes expiration.
+    await evalLua(`
+      for i = 1, 2 do
+        local ttl = redis.call("PTTL", KEYS[i])
+        if ttl == -2 or ttl == 0 then return redis.error_reply("missing source") end
+        redis.call("RESTORE", KEYS[i+2], math.max(0, ttl), redis.call("DUMP", KEYS[i]))
+      end
+      return 1
+    `, keys, []);
+    await redis(["DEL", keys[0], keys[1]]);
+    assert.equal(await redis(["ZRANGE", keys[2], "0", "-1"]), message);
+    assert.equal(await redis(["ZSCORE", keys[2], message]), "42");
+    assert.equal(await redis(["PTTL", keys[2]]), "-1");
+    assert.equal(await redis(["GET", keys[3]]), "fixture-owner");
+    const ttl = Number(await redis(["PTTL", keys[3]]));
+    assert.ok(ttl > 0 && ttl <= 60000);
+  } finally {
+    await redis(["DEL", ...keys]);
+  }
+});

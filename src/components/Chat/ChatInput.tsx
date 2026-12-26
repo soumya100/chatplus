@@ -2,7 +2,7 @@
 
 import { Button } from '@/common'
 import { useAudioRecorder, useVideoNoteRecorder } from '@/hooks'
-import { uploadMedia } from '@/lib/mediaUpload'
+import { sameDraftFile, uploadMedia, type UploadedMediaResponse } from '@/lib/mediaUpload'
 import axios from 'axios'
 import { nanoid } from 'nanoid'
 import {
@@ -44,12 +44,7 @@ interface PendingAttachment {
   fileType: 'image' | 'video' | 'audio' | 'file'
   // Keep a completed upload URL across a failed message-send attempt so retry
   // does not upload the same bytes again and create orphaned Blob objects.
-  uploaded?: {
-    url: string
-    mediaType: 'image' | 'video' | 'video-note' | 'audio' | 'file'
-    fileName: string
-    fileSize: number
-  }
+  uploaded?: UploadedMediaResponse
 }
 
 const ChatInput: FC<ChatInputProps> = ({
@@ -66,6 +61,11 @@ const ChatInput: FC<ChatInputProps> = ({
   const [isLoading, setIsLoading] = useState<boolean>(false)
   const [pendingRequestId, setPendingRequestId] = useState<string | null>(null)
   const [attachment, setAttachment] = useState<PendingAttachment | null>(null)
+  const submitting = useRef(false)
+  const preview = attachment?.previewUrl
+  useEffect(() => () => {
+    if (preview) URL.revokeObjectURL(preview)
+  }, [preview])
   const lastTypingSignal = useRef<number>(0)
 
   // Focus only after the sending state has committed. Focusing inside the
@@ -158,15 +158,32 @@ const ChatInput: FC<ChatInputProps> = ({
     }
   }
 
-  const handleFileSelect = (e: ChangeEvent<HTMLInputElement>) => {
+  const handleFileSelect = async (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0]
     // Allow selecting the same file again after removing it or a failed send.
     e.currentTarget.value = ''
-    if (!file) return
+    if (!file || submitting.current || isLoading) return
 
     if (file.size > 30 * 1024 * 1024) {
       toast.error('File size cannot exceed 30MB')
       return
+    }
+
+    if (attachment?.uploaded) {
+      submitting.current = true
+      setIsLoading(true)
+      try {
+        if (await sameDraftFile(attachment.file, file)) {
+          toast('Already uploaded. Send again to retry.')
+          return
+        }
+      } catch {
+        toast.error('Could not compare files. Remove the attachment before replacing it.')
+        return
+      } finally {
+        submitting.current = false
+        setIsLoading(false)
+      }
     }
 
     const mimeType = (file.type || '').split(';')[0].trim().toLowerCase()
@@ -186,9 +203,6 @@ const ChatInput: FC<ChatInputProps> = ({
   }
 
   const removeAttachment = () => {
-    if (attachment?.previewUrl) {
-      URL.revokeObjectURL(attachment.previewUrl)
-    }
     setAttachment(null)
     setPendingRequestId(null)
     if (fileInputRef.current) {
@@ -199,7 +213,8 @@ const ChatInput: FC<ChatInputProps> = ({
   // Send Text or Attached File
   const sendMessage = async () => {
     const trimmed = input.trim()
-    if ((!trimmed && !attachment) || isLoading) return
+    if ((!trimmed && !attachment) || submitting.current || isLoading) return
+    submitting.current = true
 
     setIsLoading(true)
     const requestId = pendingRequestId || nanoid()
@@ -208,6 +223,7 @@ const ChatInput: FC<ChatInputProps> = ({
 
     try {
       if (beforePlaintextSend) await beforePlaintextSend()
+      let savedBytes = 0
       let mediaPayload: {
         mediaUrl?: string
         mediaType?: 'image' | 'video' | 'audio' | 'video-note' | 'file'
@@ -234,6 +250,7 @@ const ChatInput: FC<ChatInputProps> = ({
       // Upload attachment if present via decoupled upload helper
       if (attachment) {
         const uploadRes = attachment.uploaded || await uploadMedia(attachment.file, chatId)
+        savedBytes = uploadRes.fileSize - uploadRes.storedSize
         if (!attachment.uploaded) {
           setAttachment(previous => previous ? { ...previous, uploaded: uploadRes } : previous)
         }
@@ -260,6 +277,7 @@ const ChatInput: FC<ChatInputProps> = ({
         })
       }
 
+      if (savedBytes > 0) toast.success(`Compression saved ${(savedBytes / 1024).toFixed(1)} KiB`)
       setInput('')
       setPendingRequestId(null)
       removeAttachment()
@@ -267,6 +285,7 @@ const ChatInput: FC<ChatInputProps> = ({
     } catch (error: any) {
       toast.error(error?.response?.data || error?.message || 'Something went wrong. Please try later')
     } finally {
+      submitting.current = false
       setIsLoading(false)
     }
   }
@@ -287,7 +306,7 @@ const ChatInput: FC<ChatInputProps> = ({
 
   return (
     <div className='shrink-0 border-t border-gray-200 dark:border-zinc-800 px-4 py-3 bg-white/90 dark:bg-zinc-900/90' aria-busy={isLoading}>
-      {isLoading && <p role='status' aria-live='polite' className='mb-2 text-xs text-indigo-600 dark:text-indigo-400'>Sending message… Your draft will remain here if sending fails.</p>}
+      {isLoading && <p role='status' aria-live='polite' className='mb-2 text-xs text-indigo-600 dark:text-indigo-400'>Working… Your draft will remain here if sending fails.</p>}
 
       {/* Pending attachment preview */}
       {attachment && (
@@ -322,6 +341,7 @@ const ChatInput: FC<ChatInputProps> = ({
             <p className='text-gray-400'>{(attachment.file.size / 1024).toFixed(1)} KB</p>
           </div>
           <button
+            disabled={isLoading}
             onClick={removeAttachment}
             className='p-1 rounded-full text-gray-400 hover:text-gray-600 dark:hover:text-gray-200'
             aria-label='Remove attachment'
