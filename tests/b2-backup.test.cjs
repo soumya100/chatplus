@@ -184,3 +184,11 @@ test("local rehearsal passes only a recovered snapshot to the verifier",async()=
   assert.ok(checked);
   await assert.rejects(rehearse(readFixture,()=>{throw Error("failed restore")}));
 });
+
+test("backup ACL failures identify the command without printing provider content",async t=>{
+  const {upstash,BackupError,dockerEnv}=require("../scripts/redis-export.cjs");
+  const request=upstash("https://fixture.upstash.io","dummy");
+  t.mock.method(globalThis,"fetch",async()=>Response.json([{error:"NOPERM private-value"}]));
+  await assert.rejects(request([["SCAN","0"]]),err=>err instanceof BackupError && /denied SCAN/.test(err.message) && !err.message.includes("private-value"));
+  assert.ok(!Object.hasOwn(dockerEnv(),"BACKUP_REDIS_READ_ONLY_TOKEN"));
+});

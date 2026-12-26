@@ -21,8 +21,10 @@ function text(value) {
 }
 
 // A bounded logical export. Never issue write commands or log Redis responses.
+class BackupError extends Error {}
 function upstash(url,token) {
-  requireValid(/^https:\/\/[a-z0-9-]+\.upstash\.io\/?$/.test(url) && token);
+  if(!(/^https:\/\/[a-z0-9-]+\.upstash\.io\/?$/.test(url))) throw new BackupError("Enter only the Upstash HTTPS REST URL.");
+  if(!token || /[\s'"]/.test(token)) throw new BackupError("Enter only the backup ACL REST token.");
   let remaining=4000;
   return async commands=>{
     remaining-=commands.length;
@@ -32,10 +34,20 @@ function upstash(url,token) {
       headers:{Authorization:"Bearer "+token,"Content-Type":"application/json","Upstash-Encoding":"base64"},
       body:JSON.stringify(commands)
     });
-    requireValid(response.ok);
+    if(!response.ok) throw new BackupError("Upstash HTTP "+response.status+". Check REST credentials, ACL and quota.");
     const rows=await response.json();
     requireValid(Array.isArray(rows) && rows.length===commands.length);
-    return rows.map(row=>{requireValid(Object.hasOwn(row,"result") && !row.error);return row.result;});
+    return rows.map((row,index)=>{
+      if(row?.error) {
+        const op=commands[index][0];
+        const label=["SCAN","TYPE","PTTL","GET","SMEMBERS","HGETALL","LRANGE","ZRANGE"].includes(op)?op:"command";
+        if(/NOPERM|not allowed|not permitted|permission|forbidden|restricted|read.only/i.test(row.error))
+          throw new BackupError("Upstash denied "+label+". Use the dedicated backup ACL REST token. The built-in Read Only token blocks SCAN.");
+        throw new BackupError("Upstash rejected "+label+". Check permissions, limits and data types.");
+      }
+      requireValid(row && Object.hasOwn(row,"result"));
+      return row.result;
+    });
   };
 }
 
@@ -105,6 +117,11 @@ function restoreCommands(plain, now=Date.now()) {
   return commands;
 }
 
+function dockerEnv() {
+  const keys=["PATH","HOME","USERPROFILE","SystemRoot","LOCALAPPDATA","APPDATA","TEMP","TMP"];
+  return Object.fromEntries(keys.filter(k=>process.env[k]).map(k=>[k,process.env[k]]));
+}
+
 // Only generate fixed, length-prefixed RESP commands for a fresh, offline container.
 function restore(plain,target) {
   requireValid(/^backup-target-[a-f0-9-]{36}$/.test(target));
@@ -117,16 +134,16 @@ function restore(plain,target) {
     }
   }
   const result=execFileSync("docker",["exec","-i",target,"redis-cli","--pipe"],{
-    input:Buffer.concat(chunks),timeout:60000,encoding:"utf8",stdio:["pipe","pipe","pipe"],env:{PATH:process.env.PATH,HOME:process.env.HOME}
+    input:Buffer.concat(chunks),timeout:60000,encoding:"utf8",stdio:["pipe","pipe","pipe"],env:dockerEnv()
   });
   requireValid(result.includes("errors: 0, replies: "+commands.length+"\n") || result.trim().endsWith("errors: 0, replies: "+commands.length));
 }
-module.exports={snapshot,upstash,restoreCommands,restore};
+module.exports={snapshot,upstash,restoreCommands,restore,BackupError,dockerEnv};
 
 if(require.main===module) {
   // Recovery always starts a new network-isolated database. Never restore in place.
   const id="backup-target-"+require("node:crypto").randomUUID();
-  const docker=(...args)=>execFileSync("docker",args,{env:{PATH:process.env.PATH,HOME:process.env.HOME},stdio:"pipe"});
+  const docker=(...args)=>execFileSync("docker",args,{env:dockerEnv(),stdio:"pipe"});
   const plain=openArchive(readFileSync(process.argv[2]),Buffer.from(process.env.BACKUP_KEY_HEX || "","hex"));
   restoreCommands(plain);
   docker("run","-d","--network","none","--name",id,"redis:7.4-alpine");
