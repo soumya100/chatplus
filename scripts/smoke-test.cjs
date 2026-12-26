@@ -8,7 +8,35 @@ async function check(name, path, options, expectedStatus) {
   return response;
 }
 
+async function checkSignedOutRouting(base, request = fetch) {
+  const origin = new URL(base).origin;
+  const get = path => request(origin + path, { redirect: "manual" });
+  const dashboard = await get("/dashboard");
+  assert.ok([302, 303, 307, 308].includes(dashboard.status), "Expected dashboard redirect");
+  const target = new URL(dashboard.headers.get("location") || "/", origin);
+  assert.ok(target.origin === origin && target.pathname === "/login" &&
+    !target.username && !target.password, "Dashboard must redirect to the local login page");
+
+  const providers = await get("/api/auth/providers");
+  assert.equal(providers.status, 200, "Provider discovery failed");
+  const data = await providers.json();
+  assert.ok(data?.credentials?.callbackUrl === origin + "/api/auth/callback/credentials",
+    "Unexpected credentials callback origin or path");
+  const session = await get("/api/auth/session");
+  assert.equal(session.status, 200, "Session discovery failed");
+  const anonymous = await session.json();
+  assert.ok(anonymous && typeof anonymous === "object" && !Array.isArray(anonymous) &&
+    Object.keys(anonymous).length === 0, "Expected an empty signed-out session");
+  const friends = await get("/api/friends/list");
+  assert.equal(friends.status, 401, "Friend list must require authentication");
+}
+
 async function main() {
+  if (process.argv.includes("--signed-out-only")) {
+    await checkSignedOutRouting(baseUrl);
+    console.log("Signed-out routing checks passed.");
+    return;
+  }
   const login = await check("login page", "/login", {}, 200);
   assert.match(login.headers.get("content-type") || "", /text\/html/);
 
@@ -100,7 +128,12 @@ async function main() {
   console.log(`Smoke checks passed: 6 public/auth pages, 1 middleware redirect, ${protectedRequests.length} protected API checks plus password-reset privacy, token validation and passkey origin checks.`);
 }
 
-main().catch(error => {
-  console.error("Smoke test failed:", error);
+module.exports = { checkSignedOutRouting };
+if (require.main === module) main().catch(error => {
+  if (process.argv.includes("--signed-out-only")) {
+    console.error("Signed-out routing failed:", error.code === "ERR_ASSERTION" ? error.message : "Request or response error");
+  } else {
+    console.error("Smoke test failed:", error);
+  }
   process.exitCode = 1;
 });
