@@ -34,7 +34,7 @@ const MobileChatLayout: FC<MobileChatLayoutProps> = ({friends,profileEmail, prof
   useEffect(()=>{
     setOpen(false)
   },[openAddFriendModal, pathname])
-  return <div className='fixed bg-zinc-50 border-b border-zinc-200 top-0 inset-x-0 py-2 px-4'>
+  return <div className='bg-zinc-50 border-b border-zinc-200 px-4'>
     <div className='w-full flex justify-between items-center'>
       <Link href={`/dashboard`} className='flex h-14 shrink-0 items-center gap-5'>
         <MessageCircleCode size={40} color='black' />
