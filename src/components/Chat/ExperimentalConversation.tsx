@@ -298,7 +298,7 @@ function ActiveExperimentalConversation({accountId,peerId,peerName,directActivat
     setDraft(kind==="edit"||kind==="forward"?item.body:"")
     setNotice("")
   }
-  return <section aria-label="Experimental encrypted conversation" className="flex min-h-0 flex-1 flex-col overflow-hidden bg-slate-50 dark:bg-zinc-950">
+  return <section aria-label="Experimental encrypted conversation" className="flex h-full min-h-0 flex-1 flex-col overflow-y-auto bg-slate-50 dark:bg-zinc-950">
     <header className="shrink-0 space-y-1 border-b border-indigo-200 px-4 py-3 dark:border-indigo-900">
       <p className="text-sm font-semibold">{directActivationId?"Reserved direct ciphertext pilot":"Encrypted test conversation"} with {peerName}</p>
       <p className="text-xs text-gray-600 dark:text-gray-300">{directActivationId?"Restricted pilot only: synthetic text, up to 30-day retention and a 2,048-message quota (older pilot rows retain their original expiry). No production cutover. Foreground key maintenance runs at most once a minute; ambiguous operations require explicit recovery in Security settings. ":"Synthetic test text only. This isolated history is not the normal conversation. "} Compare devices and exchange a test room key in <Link href="/dashboard/security" className="font-semibold text-indigo-600 underline dark:text-indigo-300">Security settings</Link> first. {directActivationId?"Plaintext remains blocked. Pilot history refreshes every 30 seconds while visible.":"Real chat encryption is inactive. Open test history refreshes on content-free realtime hints and every 30 seconds while visible."}</p>
@@ -316,7 +316,7 @@ function ActiveExperimentalConversation({accountId,peerId,peerName,directActivat
         <button type="button" disabled={busy||offline} onClick={()=>void refresh(true,undefined,undefined,true)} className="underline disabled:opacity-50">Rescan retained history</button>
       </div>
     </div>}
-    <div aria-label="Encrypted test history" className="min-h-0 flex-1 space-y-3 overflow-auto px-4 py-4">
+    <div aria-label="Encrypted test history" className="min-h-40 flex-1 space-y-3 overflow-auto px-4 py-4">
       {!messages.length&&<p className="text-center text-xs text-gray-500">{directActivationId&&page.hasMore?"No ciphertext addressed to this device on this page. Continue to the next page.":"No messages available on this page."}</p>}
       {displayed.map(item=><article key={item.id} className={item.outgoing?"ml-auto w-fit max-w-[85%] rounded-2xl bg-indigo-600 px-4 py-3 text-white":"mr-auto w-fit max-w-[85%] rounded-2xl border bg-white px-4 py-3 dark:border-zinc-800 dark:bg-zinc-900"}>
         <p className="text-xs font-medium">{item.outgoing?"You":"Peer"} · {item.status==="decrypted"?"Locally decrypted":"Unavailable"}</p>

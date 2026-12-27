@@ -305,12 +305,12 @@ const ChatInput: FC<ChatInputProps> = ({
   }
 
   return (
-    <div className='shrink-0 border-t border-gray-200 dark:border-zinc-800 px-4 py-3 bg-white/90 dark:bg-zinc-900/90' aria-busy={isLoading}>
+    <div className='shrink-0 border-t border-gray-200 dark:border-zinc-800 px-2 pt-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] sm:px-4 sm:py-3 bg-white/90 dark:bg-zinc-900/90' aria-busy={isLoading}>
       {isLoading && <p role='status' aria-live='polite' className='mb-2 text-xs text-indigo-600 dark:text-indigo-400'>Working… Your draft will remain here if sending fails.</p>}
 
       {/* Pending attachment preview */}
       {attachment && (
-        <div className='mb-2 flex items-center gap-3 p-2 rounded-lg bg-gray-50 dark:bg-zinc-800/80 border border-gray-200 dark:border-zinc-700 w-fit max-w-sm'>
+        <div className='mb-2 flex items-center gap-3 p-2 rounded-lg bg-gray-50 dark:bg-zinc-800/80 border border-gray-200 dark:border-zinc-700 w-fit max-w-full sm:max-w-sm'>
           {attachment.fileType === 'image' && (
             <div className='relative h-12 w-12 rounded overflow-hidden'>
               <Image
@@ -438,10 +438,10 @@ const ChatInput: FC<ChatInputProps> = ({
             disabled={isLoading}
             placeholder={`Message ${chatPartner}...`}
             aria-label={`Message ${chatPartner}`}
-            className='block w-full resize-none border-0 bg-transparent text-gray-900 dark:text-gray-100 placeholder:text-gray-400 focus:ring-0 text-sm leading-6 py-2.5 pl-4 pr-44 sm:pr-48 outline-none'
+            className='block w-full resize-none border-0 bg-transparent text-gray-900 dark:text-gray-100 placeholder:text-gray-400 focus:ring-0 text-base sm:text-sm leading-6 py-2.5 px-3 sm:pl-4 sm:pr-48 outline-none'
           />
 
-          <div className='absolute right-2 bottom-1.5 flex items-center gap-0.5 sm:gap-1'>
+          <div className='flex items-center justify-end gap-2 px-2 pb-2 sm:absolute sm:right-2 sm:bottom-1.5 sm:gap-1 sm:p-0'>
             {/* Hidden File Input */}
             <input
               type='file'
@@ -458,7 +458,7 @@ const ChatInput: FC<ChatInputProps> = ({
               type='button'
               onClick={() => fileInputRef.current?.click()}
               disabled={isLoading}
-              className='p-1.5 text-gray-400 hover:text-gray-600 dark:hover:text-gray-300 rounded-md hover:bg-gray-100 dark:hover:bg-zinc-800 transition-colors'
+              className='p-2.5 sm:p-1.5 text-gray-400 hover:text-gray-600 dark:hover:text-gray-300 rounded-md hover:bg-gray-100 dark:hover:bg-zinc-800 transition-colors'
               title='Attach image, video, audio or document'
               aria-label='Attach file, image or document'
             >
@@ -470,7 +470,7 @@ const ChatInput: FC<ChatInputProps> = ({
               type='button'
               onClick={videoNoteRecorder.openModal}
               disabled={isLoading}
-              className='p-1.5 text-gray-400 hover:text-indigo-600 dark:hover:text-indigo-400 rounded-md hover:bg-gray-100 dark:hover:bg-zinc-800 transition-colors'
+              className='p-2.5 sm:p-1.5 text-gray-400 hover:text-indigo-600 dark:hover:text-indigo-400 rounded-md hover:bg-gray-100 dark:hover:bg-zinc-800 transition-colors'
               title='Record circular video message'
               aria-label='Record video message'
             >
@@ -482,7 +482,7 @@ const ChatInput: FC<ChatInputProps> = ({
               type='button'
               onClick={audioRecorder.startRecording}
               disabled={isLoading}
-              className='p-1.5 text-gray-400 hover:text-indigo-600 dark:hover:text-indigo-400 rounded-md hover:bg-gray-100 dark:hover:bg-zinc-800 transition-colors'
+              className='p-2.5 sm:p-1.5 text-gray-400 hover:text-indigo-600 dark:hover:text-indigo-400 rounded-md hover:bg-gray-100 dark:hover:bg-zinc-800 transition-colors'
               title='Record voice note'
               aria-label='Record voice message'
             >

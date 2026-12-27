@@ -403,8 +403,8 @@ const LegacyChat: FC<ChatProps> = ({
     <div className='flex min-h-0 min-w-0 flex-1 flex-col h-full max-h-full overflow-hidden'>
       {/* Header */}
       <div className='flex shrink-0 min-w-0 sm:items-center justify-between gap-3 py-3 border-b border-gray-200/80 dark:border-zinc-800 px-4 sm:px-5 bg-white/95 dark:bg-zinc-900/95 shadow-sm'>
-        <div className='relative flex items-center space-x-4'>
-          <div className='relative'>
+        <div className='relative flex min-w-0 items-center gap-2 sm:gap-4'>
+          <div className='relative shrink-0'>
             <div className='relative w-9 sm:w-12 h-9 sm:h-12'>
               <Avatar
                 src={chatPartner.image}
@@ -423,9 +423,9 @@ const LegacyChat: FC<ChatProps> = ({
               />
             )}
           </div>
-          <div className='flex flex-col leading-tight'>
+          <div className='flex min-w-0 flex-col leading-tight'>
             <div className='text-lg sm:text-xl flex items-center'>
-              <span className='text-gray-800 dark:text-gray-100 mr-3 font-semibold'>
+              <span className='truncate text-gray-800 dark:text-gray-100 sm:mr-3 font-semibold'>
                 {chatPartner.name}
               </span>
             </div>
@@ -451,7 +451,7 @@ const LegacyChat: FC<ChatProps> = ({
         </div>
 
         {/* Header Action Buttons */}
-        <div className='flex min-w-0 items-center gap-1 sm:gap-1.5'>
+        <div className='flex shrink-0 items-center gap-1 sm:gap-1.5'>
           {isGroupChat && group && (
             <button onClick={() => setIsGroupFeaturesOpen(true)} className='inline-flex h-9 w-9 items-center justify-center rounded-xl border border-transparent text-gray-500 transition-all duration-150 hover:border-indigo-100 hover:bg-indigo-50 hover:text-indigo-600 hover:shadow-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500/40 dark:text-gray-300 dark:hover:border-indigo-400/20 dark:hover:bg-indigo-400/10 dark:hover:text-indigo-300' title='Group activity' aria-label='Group activity'><Sparkles size={18} /></button>
           )}
@@ -488,7 +488,7 @@ const LegacyChat: FC<ChatProps> = ({
                 onChange={(e) => setSearchQuery(e.target.value)}
                 placeholder='Search in chat...'
                 aria-label='Search messages in this conversation'
-                className='w-28 border-0 bg-transparent p-0 text-sm text-gray-800 outline-none ring-0 placeholder:text-gray-400 focus:border-0 focus:outline-none focus:ring-0 sm:w-48 dark:text-gray-100'
+                className='w-20 min-w-0 border-0 bg-transparent p-0 text-sm text-gray-800 outline-none ring-0 placeholder:text-gray-400 focus:border-0 focus:outline-none focus:ring-0 sm:w-48 dark:text-gray-100'
                 autoFocus
               />
               <button
@@ -670,9 +670,10 @@ function DirectConversation(props:ChatProps){
     <p className="max-w-md text-xs text-gray-500 dark:text-gray-400">{reserved.current?"Plaintext messaging and legacy history are disabled here. Encrypted chat activation is not available.":"Messaging is paused until the current security status can be verified. Existing queued messages are retained."}</p>
     <button type="button" onClick={()=>void refresh()} className="min-h-[44px] rounded-xl border px-4 text-sm font-semibold">Check security status</button>
   </section>
-  return <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+  return <div className="flex h-full min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
     <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-gray-200 bg-white px-4 py-2 text-xs dark:border-zinc-800 dark:bg-zinc-900" aria-label="Conversation encryption status">
       <span className="font-medium text-gray-600 dark:text-gray-300">Not end-to-end encrypted</span>
+      {!status.experimentAvailable&&!experiment&&<Link href="/dashboard/security#message-encryption" className="font-semibold text-indigo-700 underline dark:text-indigo-300">Why?</Link>}
       {(status.experimentAvailable||experiment)&&<div className="flex flex-wrap items-center gap-3">
         <Link href="/dashboard/security" className="font-medium text-indigo-600 dark:text-indigo-300">Prepare encryption</Link>
         <button type="button" onClick={()=>setExperiment(v=>!v)} className="min-h-[36px] rounded-lg border px-3 font-semibold">{experiment?"Return to legacy chat":"Open encrypted test conversation"}</button>
