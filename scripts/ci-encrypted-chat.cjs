@@ -33,6 +33,8 @@ async function main(scenario) {
       ? route.continue() : route.abort());
     await context.routeWebSocket("**/*", socket => socket.close());
     const page = await context.newPage();
+    // Exercise sender enrollment, verification and encrypted retries on a phone-sized page.
+    if (role === "ALICE") await page.setViewportSize({ width: 360, height: 640 });
     page.on("response", response => {
       const path = new URL(response.url()).pathname;
       if (path.startsWith("/api/e2ee/") && !response.ok()) {
