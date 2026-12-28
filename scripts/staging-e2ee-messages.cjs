@@ -299,7 +299,19 @@ async function verifyDirectPreparation(alice,bob,base){
   };
   const action=async(page,name,expected)=>{
     await click(page,name);
-    await waitText(page,expected);
+    const alert=page.locator('section[aria-labelledby="encryption-devices-heading"] [role="alert"]').first();
+    const success=page.getByText(expected).first();
+    await success.or(alert).first().waitFor({state:"visible",timeout});
+    if(await alert.isVisible()){
+      // Classify known failures without emitting raw errors, credentials or packet data.
+      const category=await alert.evaluate(node=>{
+        const msg=node.textContent||"";
+        return ["Rotate and exchange","SDK rotated","Invalid","Current","Unexpected","Device","Direct preparation changed","Compared recipient","Peer discarded","Register","unrecognized_keys","invalid_type","invalid_string","too_big","Failed to","session","challenge","key","identity","room","encrypt","operation"].find(label=>msg.includes(label))||"unknown";
+      });
+      console.error("Direct setup stage failed",name,category);
+      throw Error("Direct setup failed");
+    }
+    await success.waitFor({timeout});
   };
   await refresh(a,"No active proposal");
   await a.getByRole("checkbox",{name:proposal}).check();
