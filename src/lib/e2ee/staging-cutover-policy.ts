@@ -3,6 +3,18 @@
 // Never reuse a live account pair; a Redis prefix alone is insufficient.
 export function stagingCutoverAllowed(origin:string,actor:string,peer:string,env:Record<string,string|undefined>=process.env){
   const flags=["E2EE_DEVICE_REGISTRY_ENABLED","E2EE_KEY_DISTRIBUTION_ENABLED","E2EE_DEVICE_EVENTS_ENABLED","E2EE_EXPERIMENTAL_MESSAGES_ENABLED","E2EE_CONSENT_ENABLED","E2EE_DIRECT_CIPHERTEXT_PILOT_ENABLED","E2EE_STAGING_CUTOVER_ENABLED"]
+  // Exercise the same signed cutover and staging-prefixed Lua in disposable
+  // GitHub Actions Redis. A hosted deployment can never use this branch.
+  if(origin==="http://localhost:3102"){
+    if(env.GITHUB_ACTIONS!=="true"||env.GITHUB_REPOSITORY!=="soumya100/chatplus"||
+       env.VERCEL!==undefined||env.VERCEL_ENV!==undefined||env.VERCEL_URL!==undefined||
+       env.NEXTAUTH_URL!==origin||env.REDIS_KEY_PREFIX!=="staging:"||
+       env.UPSTASH_REDIS_REST_URL!=="http://127.0.0.1:8079"||
+       env.CHATAPP_STAGING_CONFIRMATION!==undefined||env.E2EE_STAGING_CUTOVER_PAIR!==undefined||
+       !flags.every(key=>env[key]==="true"))return false
+    const pair=(env.CHATAPP_DISPOSABLE_CI_PAIR||"").split(",")
+    return pair.length===2&&pair.every(id=>/^[a-f0-9]{32}$/.test(id))&&actor!==peer&&pair.includes(actor)&&pair.includes(peer)
+  }
   if(origin!=="https://chatplus-git-staging-soumya100s-projects.vercel.app"||env.REDIS_KEY_PREFIX!=="staging:"||
      env.VERCEL_ENV!=="preview"||env.VERCEL_GIT_COMMIT_REF!=="staging"||
      env.CHATAPP_STAGING_CONFIRMATION!=="staging-only"||!flags.every(key=>env[key]==="true"))return false

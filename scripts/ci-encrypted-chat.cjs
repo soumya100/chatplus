@@ -6,7 +6,13 @@ const { runLocalJourney } = require("./staging-e2ee-messages.cjs");
 const { assertCredentialsOrigin } = require("./staging-target.cjs");
 
 async function main(scenario) {
-  const prefix = "ci-passkeys:";
+  const direct = scenario === "cutover";
+  const prefix = direct ? "staging:" : "ci-passkeys:";
+  const pair = direct ? process.env.CHATAPP_DISPOSABLE_CI_PAIR.split(",") : [];
+  if (direct) {
+    assert.equal(pair.length, 2);
+    assert.ok(pair.every(id => /^[a-f0-9]{32}$/.test(id)) && pair[0] !== pair[1]);
+  }
   const url = "http://127.0.0.1:8079";
   assert.equal(process.env.GITHUB_ACTIONS, "true");
   assert.equal(process.env.REDIS_KEY_PREFIX, prefix);
@@ -15,7 +21,7 @@ async function main(scenario) {
   const db = new Redis({ url, token: process.env.UPSTASH_REDIS_REST_TOKEN });
   const accounts = {};
   for (const role of ["ALICE", "BOB", "OUTSIDER"]) {
-    const id = randomUUID();
+    const id = pair.shift() || randomUUID();
     const email = id + "@example.invalid";
     const password = randomBytes(24).toString("hex");
     accounts[role] = { id, email, password };
@@ -67,7 +73,7 @@ function report(scenario, error) {
 
 // Use fresh accounts for each scenario so a SAS failure cannot mask a message failure.
 (async () => {
-  for (const scenario of ["messages", "sas", "preparation"]) {
+  for (const scenario of process.argv[2] === "--disposable-direct" ? ["cutover"] : ["messages", "sas", "preparation"]) {
     try {
       await main(scenario);
     } catch (error) {
