@@ -237,7 +237,7 @@ jobs:
           yarn test:a11y
 
       - name: Authenticated group, community, session and passkey smoke with disposable Redis
-        timeout-minutes: 15
+        timeout-minutes: 20
         env:
           NEXTAUTH_URL: http://127.0.0.1:3101
           CHATAPP_SMOKE_URL: http://127.0.0.1:3101
@@ -292,6 +292,20 @@ jobs:
           passkey_status=0
           node scripts/ci-passkeys.cjs || passkey_status=$?
           node scripts/ci-encrypted-chat.cjs
+
+          # Fresh local process and random accounts for the permanent policy.
+          # Redis is the disposable container above, never the staging service.
+          kill "$server_pid"
+          wait "$server_pid" || true
+          server_pid=""
+          export REDIS_KEY_PREFIX=staging:
+          export E2EE_DIRECT_CIPHERTEXT_PILOT_ENABLED=true E2EE_STAGING_CUTOVER_ENABLED=true
+          CHATAPP_DISPOSABLE_CI_PAIR="$(openssl rand -hex 16),$(openssl rand -hex 16)"
+          export CHATAPP_DISPOSABLE_CI_PAIR
+          node node_modules/next/dist/bin/next start --hostname 127.0.0.1 --port 3102 > "$RUNNER_TEMP/disposable-direct.log" 2>&1 &
+          server_pid=$!
+          node scripts/wait-for-server.cjs
+          node scripts/ci-encrypted-chat.cjs --disposable-direct
           test "$passkey_status" -eq 0
           exit "$chat_status"
 

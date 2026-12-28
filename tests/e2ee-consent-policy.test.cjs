@@ -140,6 +140,18 @@ test("staging cutover is explicit, account-pair restricted and never authorized 
   for(const flag of ["E2EE_DEVICE_REGISTRY_ENABLED","E2EE_KEY_DISTRIBUTION_ENABLED","E2EE_DEVICE_EVENTS_ENABLED","E2EE_EXPERIMENTAL_MESSAGES_ENABLED","E2EE_CONSENT_ENABLED","E2EE_DIRECT_CIPHERTEXT_PILOT_ENABLED","E2EE_STAGING_CUTOVER_ENABLED"])env[flag]="true";
   assert.equal(allowed(origin,"alice","bob",env),true);
   assert.equal(allowed(origin,"bob","alice",env),true);
+  const local="http://localhost:3102",a="a".repeat(32),b="b".repeat(32);
+  const ci={...env,VERCEL_ENV:undefined,VERCEL_GIT_COMMIT_REF:undefined,CHATAPP_STAGING_CONFIRMATION:undefined,
+    E2EE_STAGING_CUTOVER_PAIR:undefined,GITHUB_ACTIONS:"true",GITHUB_REPOSITORY:"soumya100/chatplus",
+    NEXTAUTH_URL:local,UPSTASH_REDIS_REST_URL:"http://127.0.0.1:8079",CHATAPP_DISPOSABLE_CI_PAIR:a+","+b};
+  assert.equal(allowed(local,a,b,ci),true);
+  assert.equal(allowed(origin,a,b,ci),false);
+  assert.equal(allowed(local,a,"c".repeat(32),ci),false);
+  for(const change of [{VERCEL_ENV:"preview"},{VERCEL_ENV:"production"},{VERCEL:"1"},{VERCEL_URL:"example.invalid"},
+    {GITHUB_ACTIONS:undefined},{GITHUB_REPOSITORY:"another/repo"},{NEXTAUTH_URL:origin},{UPSTASH_REDIS_REST_URL:"https://example.invalid"},
+    {REDIS_KEY_PREFIX:""},{CHATAPP_STAGING_CONFIRMATION:"staging-only"},{E2EE_STAGING_CUTOVER_PAIR:a+","+b},{E2EE_CONSENT_ENABLED:"false"}]){
+    assert.equal(allowed(local,a,b,{...ci,...change}),false);
+  }
   for(const change of [{REDIS_KEY_PREFIX:""},{VERCEL_ENV:"production"},{VERCEL_GIT_COMMIT_REF:"main"},{CHATAPP_STAGING_CONFIRMATION:""},{E2EE_STAGING_CUTOVER_ENABLED:"false"},{E2EE_DIRECT_CIPHERTEXT_PILOT_ENABLED:"false"},{E2EE_STAGING_CUTOVER_PAIR:"alice,bob,charlie"},{E2EE_STAGING_CUTOVER_PAIR:"alice,alice"}])assert.equal(allowed(origin,"alice","bob",{...env,...change}),false);
   assert.equal(allowed(origin,"alice","charlie",env),false);
   assert.equal(allowed("https://chatplus.vercel.app","alice","bob",env),false);
