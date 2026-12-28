@@ -22,3 +22,22 @@ export function stagingCutoverAllowed(origin:string,actor:string,peer:string,env
   const valid=(id:string)=>/^[A-Za-z0-9_-]{1,128}$/.test(id)&&!id.includes("--")
   return pair.length===2&&pair.every(valid)&&pair[0]!==pair[1]&&actor!==peer&&pair.includes(actor)&&pair.includes(peer)
 }
+
+// Independent from the synthetic cutover. Disabling enrollment must not
+// remove reader access or unlock a conversation after commitment.
+export function productionCutoverAllowed(origin:string,actor:string,peer:string,env:Record<string,string|undefined>=process.env){
+  const canonical="https://chatplus-delta.vercel.app"
+  if(origin!==canonical||env.NEXTAUTH_URL?.replace(/\/$/,"")!==canonical||
+     env.VERCEL_ENV!=="production"||env.VERCEL_GIT_COMMIT_REF!=="main"||
+     env.REDIS_KEY_PREFIX||env.CHATAPP_STAGING_CONFIRMATION||env.CHATAPP_DISPOSABLE_CI_PAIR||
+     env.E2EE_STAGING_CUTOVER_PAIR||env.E2EE_STAGING_CUTOVER_ENABLED==="true")return false
+  const review=env.E2EE_DIRECT_REVIEWED_SHA
+  if(!review||!/^[a-f0-9]{40}$/.test(review)||review!==env.VERCEL_GIT_COMMIT_SHA)return false
+  const flags=["E2EE_DEVICE_REGISTRY_ENABLED","E2EE_KEY_DISTRIBUTION_ENABLED","E2EE_DEVICE_EVENTS_ENABLED",
+    "E2EE_EXPERIMENTAL_MESSAGES_ENABLED","E2EE_CONSENT_ENABLED","E2EE_DIRECT_CIPHERTEXT_PILOT_ENABLED",
+    "E2EE_SAS_ENABLED","E2EE_PRODUCTION_DIRECT_ENABLED"]
+  if(!flags.every(key=>env[key]==="true"))return false
+  const pair=(env.E2EE_PRODUCTION_DIRECT_PAIR||"").split(",")
+  return pair.length===2&&actor!==peer&&pair.includes(actor)&&pair.includes(peer)&&
+    pair.every(id=>/^[A-Za-z0-9_-]{1,120}$/.test(id)&&!id.includes("--")&&id!=="group")
+}

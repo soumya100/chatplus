@@ -186,12 +186,12 @@ function SessionEncryptionDeviceSettings({sessionIdentity}:{sessionIdentity:stri
     } finally { setBusy(false) }
   }
 
-  async function consentAction(action:"status"|"initialize-friendship"|"propose"|"accept"|"cancel"|"attest"|"approve-preparation"|"commit-staging-pilot",directPreparation=false){
+  async function consentAction(action:"status"|"initialize-friendship"|"propose"|"accept"|"cancel"|"attest"|"approve-preparation"|"commit-staging-pilot"|"commit-production-direct",directPreparation=false){
     if(!consentEnabled||busy||!accountId||!localIdentity||!peer)return
     if(action!=="status"&&!consent)return
     if((action==="propose"||action==="accept"||action==="approve-preparation")&&!consentConfirmed)return
     if(action==="approve-preparation"&&(consent?.state!=="agreed"||!consent.activationPreparation?.eligible))return
-    if(action==="commit-staging-pilot"&&(!pilotConfirmed||consent?.state!=="agreed"||!consent.pilotCutover?.eligible||!consent.directPreparationId))return
+    if((action==="commit-staging-pilot"||action==="commit-production-direct")&&(!pilotConfirmed||consent?.state!=="agreed"||!consent.pilotCutover?.eligible||!consent.directPreparationId))return
     if((action==="accept"||action==="cancel")&&(!consent||consent.state==="none"))return
     setBusy(true)
     setError("")
@@ -203,6 +203,10 @@ function SessionEncryptionDeviceSettings({sessionIdentity}:{sessionIdentity:stri
       setPilotConfirmed(false)
       if(action==="initialize-friendship"){
         setMessage("Direct setup is available. Both people must still agree. This chat is not encrypted.")
+        return
+      }
+      if(action==="commit-production-direct"&&next.state==="agreed"){
+        setMessage(next.pilotCutover?.committed?"Encrypted text activated. Open the direct chat on this device.":"Approval saved for up to two minutes. Your contact must also approve.")
         return
       }
       setMessage(action==="commit-staging-pilot"&&next.state==="agreed"?(next.pilotCutover?.committed?"Staging pilot reserved permanently. Open the conversation to use its synthetic ciphertext composer.":"Irreversible staging approval recorded. Waiting for the other participant."):action==="approve-preparation"&&next.state==="agreed"?(next.activationPreparation?.bothApproved?"Both participants approved the preparation snapshot. Encryption is still inactive.":"Preparation approval recorded for two minutes. Encryption is still inactive."):next.state==="agreed"?"Mutual consent recorded. Conversation encryption is not active.":action==="propose"?"Consent proposal recorded. Waiting for the other participant.":action==="cancel"?"Experimental consent withdrawn.":"Consent status refreshed.")
@@ -348,7 +352,7 @@ function SessionEncryptionDeviceSettings({sessionIdentity}:{sessionIdentity:stri
         <div className="flex min-w-0 items-start gap-3">
           <span className="rounded-xl bg-indigo-500/10 p-2.5 text-indigo-600 dark:text-indigo-300"><ShieldCheck size={22} aria-hidden="true"/></span>
           <div><h2 id="encryption-devices-heading" className="font-semibold text-slate-900 dark:text-white">Encryption devices</h2>
-            <p className="mt-1 text-sm text-slate-500 dark:text-zinc-400">Experimental registry · Message encryption is not active.</p></div>
+            <p className="mt-1 text-sm text-slate-500 dark:text-zinc-400">Device registration alone does not encrypt chats. Check each conversation for its status.</p></div>
         </div>
         <button type="button" disabled={busy || !loaded} onClick={() => { setError(""); void load().catch(() => setError("Unable to refresh devices.")) }} className="inline-flex min-h-[44px] items-center gap-2 rounded-xl border border-slate-200 px-3 text-xs font-semibold dark:border-zinc-700 disabled:opacity-50"><RefreshCw size={15} aria-hidden="true"/>Refresh</button>
       </div>
@@ -481,11 +485,11 @@ function SessionEncryptionDeviceSettings({sessionIdentity}:{sessionIdentity:stri
               <label className="flex items-start gap-2 text-sm"><input type="checkbox" checked={consentConfirmed} disabled={busy||!consent.activationPreparation.eligible} onChange={event=>setConsentConfirmed(event.target.checked)}/>I approve this preparation snapshot only, not activation.</label>
               <button type="button" disabled={busy||!consentConfirmed||!consent.activationPreparation.eligible||consent.activationPreparation.approvedByMe} onClick={()=>void consentAction("approve-preparation")} className="min-h-[44px] rounded-xl border px-3 text-sm font-medium disabled:opacity-50">Approve preparation snapshot</button>
               {consent.pilotCutover&&<div className="space-y-2 rounded-xl border border-amber-300 p-3">
-                <p className="text-sm font-semibold">Irreversible staging-only cutover</p>
-                <p className="text-xs text-slate-500">Disposable QA accounts only. Both participants must explicitly approve this exact snapshot. Plaintext and legacy history will be permanently blocked for this pair. Pilot storage is limited to 30 days and 2,048 messages; no live user data. Older pilot records retain their original expiry.</p>
+                <p className="text-sm font-semibold">{consent.pilotCutover.production?"Turn on end-to-end encrypted text permanently":"Irreversible staging-only cutover"}</p>
+                <p className="text-xs text-slate-500">{consent.pilotCutover.production?"Both people must approve. This empty conversation will permanently reject ordinary messages and attachments. Text expires after at most 30 days. The limit is 2,048 messages. Losing browser keys can make messages unreadable.":"Disposable QA accounts only. Both participants must explicitly approve this exact snapshot. Plaintext and legacy history will be permanently blocked for this pair. Pilot storage is limited to 30 days and 2,048 messages; no live user data. Older pilot records retain their original expiry."}</p>
                 <p className="text-xs">Your cutover approval: {consent.pilotCutover.approvedByMe?"recorded":"pending"} · Peer: {consent.pilotCutover.approvedByPeer?"recorded":"pending"}</p>
-                <label className="flex items-start gap-2 text-sm"><input type="checkbox" checked={pilotConfirmed} disabled={busy||!consent.pilotCutover.eligible} onChange={event=>setPilotConfirmed(event.target.checked)}/>I explicitly approve permanently blocking plaintext for this disposable staging conversation.</label>
-                <button type="button" disabled={busy||!pilotConfirmed||!consent.pilotCutover.eligible||consent.pilotCutover.approvedByMe} onClick={()=>void consentAction("commit-staging-pilot")} className="min-h-[44px] rounded-xl border border-amber-500 px-3 text-sm font-semibold disabled:opacity-50">Approve irreversible staging cutover</button>
+                <label className="flex items-start gap-2 text-sm"><input type="checkbox" checked={pilotConfirmed} disabled={busy||!consent.pilotCutover.eligible} onChange={event=>setPilotConfirmed(event.target.checked)}/>{consent.pilotCutover.production?"I understand that this change cannot be undone. Require encrypted text for this chat.":"I explicitly approve permanently blocking plaintext for this disposable staging conversation."}</label>
+                <button type="button" disabled={busy||!pilotConfirmed||!consent.pilotCutover.eligible||consent.pilotCutover.approvedByMe} onClick={()=>void consentAction(consent.pilotCutover?.production?"commit-production-direct":"commit-staging-pilot")} className="min-h-[44px] rounded-xl border border-amber-500 px-3 text-sm font-semibold disabled:opacity-50">{consent.pilotCutover.production?"Approve permanent encryption":"Approve irreversible staging cutover"}</button>
               </div>}
             </div>}
             {consent?.state==="agreed"&&!consent.plaintextBlocked&&<div className="space-y-1"><button type="button" disabled={busy} onClick={()=>void consentAction("attest")} className="min-h-[44px] rounded-xl border px-3 text-sm font-medium disabled:opacity-50">Submit signed session readiness</button><p className="text-xs text-slate-500">After mutual consent, finish all test key exchanges on both accounts first. Then challenge every peer and sibling device and submit from each registered device. Any rotation or recovery resets readiness for both accounts. This is preparation only.</p></div>}

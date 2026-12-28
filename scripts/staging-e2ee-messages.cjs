@@ -383,8 +383,8 @@ async function verifyDirectPreparation(alice,bob,base,disposableRedis){
 
 async function verifyDirectDelivery(redis,alice,bob,base,chatId,activationId){
   const reverse=chatId.split("--").reverse().join("--");
-  for(const id of [chatId,reverse]){
-    const denied=await alice.context.request.post(base+"/api/message/send",{
+  for(const actor of [alice,bob])for(const id of [chatId,reverse]){
+    const denied=await actor.context.request.post(base+"/api/message/send",{
       headers:{origin:base},data:{chatId:id,text:"synthetic blocked write"},maxRedirects:0
     });
     assert.equal(denied.status(),409);
@@ -392,15 +392,23 @@ async function verifyDirectDelivery(redis,alice,bob,base,chatId,activationId){
   }
   console.log("PASS: both approvals required and both plaintext aliases blocked.");
   const url=base+"/dashboard/chats/"+chatId;
-  const sender=alice.page,recipient=bob.page;
-  const sentinel="synthetic-direct-"+randomUUID();
+  const first="synthetic-direct-"+randomUUID();
+  const reply="synthetic-reply-"+randomUUID();
   let leak=false;
-  for(const page of [sender,recipient]){
+  for(const page of [alice.page,bob.page]){
     page.on("request",req=>{
-      if(req.url().includes(sentinel)||req.postData()?.includes(sentinel))leak=true;
+      if([first,reply].some(value=>req.url().includes(value)||req.postData()?.includes(value)))leak=true;
     });
   }
-  await sender.goto(url);
+  await verifyDirectLeg(redis,alice,bob,base,url,activationId,first,true);
+  await verifyDirectLeg(redis,bob,alice,base,url,activationId,reply,false);
+  assert.equal(leak,false);
+  console.log("PASS: bidirectional direct pilot delivery, Redis ciphertext audit and decryption after reload on both browsers.");
+}
+
+async function verifyDirectLeg(redis,author,reader,base,url,activationId,sentinel,openChat){
+  const sender=author.page,recipient=reader.page;
+  if(openChat)await sender.goto(url);
   const ready="Ready for synthetic direct pilot text.";
   await waitText(sender,ready).catch(async error=>{
     const category=await sender.evaluate(()=>{
@@ -421,7 +429,7 @@ async function verifyDirectDelivery(redis,alice,bob,base,chatId,activationId){
   const send=response.request().postDataJSON();
   assert.equal(receipt.eventId,send.eventId);
   const room=digest(["direct",base,send.roomId,activationId]);
-  const field=digest([alice.id,alice.deviceId,send.eventId]);
+  const field=digest([author.id,author.deviceId,send.eventId]);
   const raw=await redis.hget("staging:e2ee:direct-messages:"+room,field);
   assert.ok(raw&&!JSON.stringify(raw).includes(sentinel));
   const stored=typeof raw==="string"?JSON.parse(raw):raw;
@@ -432,8 +440,6 @@ async function verifyDirectDelivery(redis,alice,bob,base,chatId,activationId){
   await waitText(recipient,sentinel);
   await recipient.reload();
   await waitText(recipient,sentinel);
-  assert.equal(leak,false);
-  console.log("PASS: permanent direct pilot delivered ciphertext, Redis audit and recipient reload decryption.");
 }
 
 async function requestMessage(account,base,payload){

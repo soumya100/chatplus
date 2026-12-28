@@ -7,14 +7,14 @@ import {CONSENT_TTL_MS,consentStatusSchema,type ConsentRequest} from "./consent-
 import {verifyConsent,verifyReadinessConfirmations} from "./consent-policy"
 import {experimentalRoomFor} from "./message-policy"
 import {directRoomFor} from "./direct-message-policy"
-import {stagingCutoverAllowed} from "./staging-cutover-policy"
+import {stagingCutoverAllowed,productionCutoverAllowed} from "./staging-cutover-policy"
 import {matrixUserForAccount} from "./prekey-policy"
 
 const digest=(value:string)=>createHash("sha256").update(value).digest("hex")
 const registry=(id:string)=>"e2ee:devices:"+digest(id)
 
 // Ordinary consent never mutates the persistent deny-plaintext latch.
-// Only the explicit bilateral, staging-only cutover branch may SET NX;
+// Only the explicit bilateral, environment-bound cutover branch may SET NX;
 // no branch can delete, replace or expire the latch (KEYS[9]).
 const consentAtomic = `
 -- chatplus-e2ee-consent-v1
@@ -40,13 +40,20 @@ local function active(key,id,ed,curve)
 end
 if not active(KEYS[3],ARGV[4],ARGV[5],ARGV[6]) then return {0,"{}"} end
 local action=ARGV[7]
-if action~="initialize-friendship" and action~="status" and action~="propose" and action~="accept" and action~="cancel" and action~="attest" and action~="readiness-context" and action~="invalidate" and action~="approve-preparation" and action~="commit-staging-pilot" then return {0,"{}"} end
+if action~="initialize-friendship" and action~="status" and action~="propose" and action~="accept" and action~="cancel" and action~="attest" and action~="readiness-context" and action~="invalidate" and action~="approve-preparation" and action~="commit-staging-pilot" and action~="commit-production-direct" then return {0,"{}"} end
 local stagingPilot=ARGV[22]=="staging-only"
 if stagingPilot then
   for _,key in ipairs(KEYS) do
     if string.sub(key,1,8)~="staging:" then stagingPilot=false;break end
   end
 end
+local productionDirect=ARGV[22]=="production-direct" and KEYS[1]=="user:"..actor and KEYS[2]=="user:"..peer
+if productionDirect then
+  for _,key in ipairs(KEYS) do
+    if string.sub(key,1,8)=="staging:" then productionDirect=false;break end
+  end
+end
+if action=="commit-production-direct" and not productionDirect then return {0,"{}"} end
 if action=="commit-staging-pilot" and not stagingPilot then return {0,"{}"} end
 -- Signed epoch, never a server-selected replacement for an old approval.
 local generation=redis.call("GET",KEYS[10]) or ""
@@ -251,10 +258,10 @@ end
 local function pilotApprovalCurrent(role)
   local entry=(current.pilotApprovals or {})[role]
   return type(entry)=="table" and entry.revision==current.activationRevision and
-    entry.candidate==current.directPreparationId and type(entry.expiresAt)=="number" and entry.expiresAt>now and entry.expiresAt<=now+120000
+    entry.environment==ARGV[22] and entry.candidate==current.directPreparationId and type(entry.expiresAt)=="number" and entry.expiresAt>now and entry.expiresAt<=now+120000
 end
 local function pilotEligible(readiness)
-  return stagingPilot and #generation==64 and current~=nil and current.directPreparationId~=nil and
+  return (stagingPilot or productionDirect) and #generation==64 and current~=nil and current.directPreparationId~=nil and
     eligible(readiness) and allAttested(true) and approvalCurrent("proposer") and approvalCurrent("acceptor")
 end
 local function view()
@@ -280,10 +287,10 @@ local function view()
       local myApproval=ready and approvalCurrent(mine) or false
       local peerApproval=ready and approvalCurrent(theirs) or false
       result.activationPreparation={revision=current.activationRevision,eligible=ready,approvedByMe=myApproval,approvedByPeer=peerApproval,bothApproved=myApproval and peerApproval}
-      if stagingPilot then
+      if stagingPilot or productionDirect then
         local permitted=pilotEligible(readiness)
         if not permitted and current.pilotApprovals then current.pilotApprovals=nil;saveCurrent() end
-        result.pilotCutover={eligible=permitted,approvedByMe=permitted and pilotApprovalCurrent(mine) or false,approvedByPeer=permitted and pilotApprovalCurrent(theirs) or false,committed=false}
+        result.pilotCutover={production=productionDirect or nil,eligible=permitted,approvedByMe=permitted and pilotApprovalCurrent(mine) or false,approvedByPeer=permitted and pilotApprovalCurrent(theirs) or false,committed=false}
       end
     end
   end
@@ -310,7 +317,7 @@ if action=="cancel" then
   return view()
 end
 if redis.call("EXISTS",KEYS[9])==1 then return {-4,"{}"} end
-if action=="commit-staging-pilot" then
+if action=="commit-staging-pilot" or action=="commit-production-direct" then
   if not current or current.state~="agreed" or current.offerId~=offer or current.activationRevision~=(ARGV[19] or "") or current.directPreparationId~=(ARGV[20] or "") then return {-2,"{}"} end
   if not pilotEligible(readinessSnapshot()) then
     resetPreparation()
@@ -321,7 +328,7 @@ if action=="commit-staging-pilot" then
   local role=current.proposedBy==actor and "proposer" or "acceptor"
   current.pilotApprovals=current.pilotApprovals or {}
   if not pilotApprovalCurrent(role) then
-    current.pilotApprovals[role]={revision=current.activationRevision,candidate=current.directPreparationId,deviceId=ARGV[4],expiresAt=math.min(now+120000,tonumber(current.expiresAt),current.activationApprovals[role].expiresAt)}
+    current.pilotApprovals[role]={environment=ARGV[22],revision=current.activationRevision,candidate=current.directPreparationId,deviceId=ARGV[4],expiresAt=math.min(now+120000,tonumber(current.expiresAt),current.activationApprovals[role].expiresAt)}
   end
   if not pilotApprovalCurrent("proposer") or not pilotApprovalCurrent("acceptor") then
     saveCurrent()
@@ -339,7 +346,7 @@ if action=="commit-staging-pilot" then
   -- Keep the response compatible with the existing reserved pilot status.
   return {1,cjson.encode({state="agreed",generation=generation,activationAllowed=false,encryptionActive=false,plaintextBlocked=true,readiness=readinessSnapshot(),
     offerId=current.offerId,expiresAt=current.expiresAt,proposedByMe=current.proposedBy==actor,readinessEpoch=current.readinessEpoch,
-    directPreparationId=current.directPreparationId,directSessionReadiness=true,pilotCutover={eligible=false,approvedByMe=true,approvedByPeer=true,committed=true}})}
+    directPreparationId=current.directPreparationId,directSessionReadiness=true,pilotCutover={production=productionDirect or nil,eligible=false,approvedByMe=true,approvedByPeer=true,committed=true}})}
 end
 if action=="approve-preparation" then
   if not current or current.state~="agreed" or current.offerId~=offer or current.activationRevision~=(ARGV[19] or "") then return {-2,"{}"} end
@@ -422,6 +429,8 @@ export async function processConsent(origin:string,actor:string,version:number,r
   const peer=request.peerAccountId
   const stagingPilot=stagingCutoverAllowed(origin,actor,peer)
   if(request.action==="commit-staging-pilot"&&!stagingPilot)return {status:0,body:{}}
+  const productionDirect=productionCutoverAllowed(origin,actor,peer)
+  if(request.action==="commit-production-direct"&&!productionDirect)return {status:0,body:{}}
   const peerDevices=await listRegisteredDevices(peer)
   if(request.action==="attest"&&!verifyReadinessConfirmations(origin,actor,request,own,peerDevices,Date.now(),ownDevices))return {status:0,body:{}}
   const bundles=[...ownDevices.filter(d=>d.revokedAt===null).map(d=>({accountId:actor,deviceId:d.deviceId,matrixUser:matrixUserForAccount(origin,actor)})),...peerDevices.filter(d=>d.revokedAt===null).map(d=>({accountId:peer,deviceId:d.deviceId,matrixUser:matrixUserForAccount(origin,peer)}))]
@@ -435,7 +444,7 @@ export async function processConsent(origin:string,actor:string,version:number,r
   if(request.action==="initialize-friendship")keys.push("e2ee:experimental-messages:"+digest(JSON.stringify([origin,...[actor,peer].sort()])))
   const [status,raw]=await db.eval(consentAtomic,keys,[actor,peer,String(version),own.deviceId,own.ed25519,own.curve25519,request.action,String(request.timestamp),
     "offerId" in request?request.offerId:"","ownRoster" in request?JSON.stringify(request.ownRoster):"[]",
-    "peerRoster" in request?JSON.stringify(request.peerRoster):"[]",String(CONSENT_TTL_MS),JSON.stringify(bundles),request.generation,request.action==="attest"?JSON.stringify(request.confirmations):"[]",experimentalRoomFor(origin,actor,peer,request.generation),randomBytes(16).toString("hex"),request.action==="attest"?JSON.stringify(request.siblingConfirmations||[]):"[]",request.action==="approve-preparation"||request.action==="commit-staging-pilot"?request.activationRevision:"",(request.action==="attest"||request.action==="commit-staging-pilot")?request.directPreparationId||"":"",(request.action==="attest"||request.action==="commit-staging-pilot")&&request.directPreparationId?directRoomFor(origin,actor,peer,request.generation,request.directPreparationId):"",stagingPilot?"staging-only":"",request.action==="initialize-friendship"?randomBytes(32).toString("hex"):""]) as [number|string,unknown]
+    "peerRoster" in request?JSON.stringify(request.peerRoster):"[]",String(CONSENT_TTL_MS),JSON.stringify(bundles),request.generation,request.action==="attest"?JSON.stringify(request.confirmations):"[]",experimentalRoomFor(origin,actor,peer,request.generation),randomBytes(16).toString("hex"),request.action==="attest"?JSON.stringify(request.siblingConfirmations||[]):"[]",request.action==="approve-preparation"||request.action==="commit-staging-pilot"||request.action==="commit-production-direct"?request.activationRevision:"",(request.action==="attest"||request.action==="commit-staging-pilot"||request.action==="commit-production-direct")?request.directPreparationId||"":"",(request.action==="attest"||request.action==="commit-staging-pilot"||request.action==="commit-production-direct")&&request.directPreparationId?directRoomFor(origin,actor,peer,request.generation,request.directPreparationId):"",stagingPilot?"staging-only":productionDirect?"production-direct":"",request.action==="initialize-friendship"?randomBytes(32).toString("hex"):""]) as [number|string,unknown]
   if(Number(status)!==1)return {status:Number(status),body:{}}
   return {status:1,body:consentStatusSchema.parse(typeof raw==="string"?JSON.parse(raw):raw)}
 }
