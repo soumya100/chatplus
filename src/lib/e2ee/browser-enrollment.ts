@@ -1319,7 +1319,7 @@ async function readinessMaintenance(machine:Machine,scope:string,actor:string,ve
 // Signed, non-activating consent. The exact current peer roster must be
 // independently compared before proposing or accepting. The server checks
 // both full active registries again; incomplete public-key directories fail.
-export async function experimentalConsent(accountId:string,target:string,action:"status"|"propose"|"accept"|"cancel"|"attest"|"approve-preparation"|"commit-staging-pilot",offerId?:string,expectedGeneration?:string,activationRevision?:string,directPreparation=false,expectedCandidate?:string):Promise<ConsentStatus>{
+export async function experimentalConsent(accountId:string,target:string,action:"status"|"initialize-friendship"|"propose"|"accept"|"cancel"|"attest"|"approve-preparation"|"commit-staging-pilot",offerId?:string,expectedGeneration?:string,activationRevision?:string,directPreparation=false,expectedCandidate?:string):Promise<ConsentStatus>{
   const result=await withRegisteredBrowser(accountId,async(scope,identity,devices,machine,version)=>{
     if(!Number.isSafeInteger(version)||version<0)throw new Error("Invalid device session.")
     const sdk=await import("@matrix-org/matrix-sdk-crypto-wasm")
@@ -1394,6 +1394,11 @@ export async function experimentalConsent(accountId:string,target:string,action:
     const data=await response.json()
     if(!response.ok)throw new Error(data.message||"Consent request failed.")
     const status=consentStatusSchema.parse(data)
+    if(action==="initialize-friendship"){
+      const updated=await experimentalRoomContext(accountId,target)
+      if(context.generation!==""||!status.generation||status.generation!==updated.generation||status.state!=="none"||status.plaintextBlocked)throw new Error("Friendship changed. Refresh consent status.")
+      return status
+    }
     if(status.generation!==context.generation||await experimentalRoomId(accountId,target)!==context.roomId)throw new Error("Friendship changed. Refresh consent status.")
     return status
   })
