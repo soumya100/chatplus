@@ -402,7 +402,14 @@ async function verifyDirectDelivery(redis,alice,bob,base,chatId,activationId){
   }
   await sender.goto(url);
   const ready="Ready for synthetic direct pilot text.";
-  await waitText(sender,ready);
+  await waitText(sender,ready).catch(async error=>{
+    const category=await sender.evaluate(()=>{
+      const text=document.body.innerText;
+      return ["Conversation reserved","Compare every","Rotate","Refresh","Checking","Unable","Ready","Recover","key","session","Unavailable"].find(value=>text.includes(value))||"unknown";
+    });
+    console.error("Composer failure",category);
+    throw error;
+  });
   await sender.getByLabel("Synthetic test message",{exact:true}).fill(sentinel);
   const accepted=sender.waitForResponse(response=>{
     const request=response.request();
