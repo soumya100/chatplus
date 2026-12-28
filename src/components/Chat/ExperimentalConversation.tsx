@@ -12,7 +12,7 @@ import {advanceDirectSync,projectDirectSyncedPage,type DirectSyncState,type Dire
 import {DIRECT_OUTBOX_LIMIT} from "@/lib/e2ee/direct-outbox"
 import {matchesPendingDraft,type ExperimentalComposerState} from "@/lib/e2ee/experimental-composer-state"
 
-type Props={accountId:string;peerId:string;peerName:string;directActivationId?:string}
+type Props={accountId:string;peerId:string;peerName:string;productionDirect?:boolean;directActivationId?:string}
 export default function ExperimentalConversation(props:Props){
   const {data:session,status}=useSession()
   const user=session?.user
@@ -20,7 +20,7 @@ export default function ExperimentalConversation(props:Props){
   if(!identity)return <p role="status" className="p-4 text-sm">Encrypted test session unavailable.</p>
   return <ActiveExperimentalConversation key={JSON.stringify([identity,props.peerId,props.directActivationId||"test"])} {...props} sessionIdentity={identity}/>
 }
-function ActiveExperimentalConversation({accountId,peerId,peerName,directActivationId,sessionIdentity}:Props&{sessionIdentity:string}){
+function ActiveExperimentalConversation({accountId,peerId,peerName,productionDirect,directActivationId,sessionIdentity}:Props&{sessionIdentity:string}){
   const [messages,setMessages]=useState<TestMessageView[]>([])
   const syncRef=useRef<DirectSyncState<TestMessageView>|undefined>(undefined)
   const [sync,setSync]=useState<DirectSyncState<TestMessageView>|undefined>()
@@ -300,8 +300,8 @@ function ActiveExperimentalConversation({accountId,peerId,peerName,directActivat
   }
   return <section aria-label="Experimental encrypted conversation" className="flex h-full min-h-0 flex-1 flex-col overflow-y-auto bg-slate-50 dark:bg-zinc-950">
     <header className="shrink-0 space-y-1 border-b border-indigo-200 px-4 py-3 dark:border-indigo-900">
-      <p className="text-sm font-semibold">{directActivationId?"Reserved direct ciphertext pilot":"Encrypted test conversation"} with {peerName}</p>
-      <p className="text-xs text-gray-600 dark:text-gray-300">{directActivationId?"Restricted pilot only: synthetic text, up to 30-day retention and a 2,048-message quota (older pilot rows retain their original expiry). No production cutover. Foreground key maintenance runs at most once a minute; ambiguous operations require explicit recovery in Security settings. ":"Synthetic test text only. This isolated history is not the normal conversation. "} Compare devices and exchange a test room key in <Link href="/dashboard/security" className="font-semibold text-indigo-600 underline dark:text-indigo-300">Security settings</Link> first. {directActivationId?"Plaintext remains blocked. Pilot history refreshes every 30 seconds while visible.":"Real chat encryption is inactive. Open test history refreshes on content-free realtime hints and every 30 seconds while visible."}</p>
+      <p className="text-sm font-semibold">{productionDirect?"End-to-end encrypted text":directActivationId?"Reserved direct ciphertext pilot":"Encrypted test conversation"} with {peerName}</p>
+      <p className="text-xs text-gray-600 dark:text-gray-300">{productionDirect?"Text only. Up to 30 days and 2,048 messages. Keep your browser keys to read history.":directActivationId?"Restricted pilot only: synthetic text, up to 30-day retention and a 2,048-message quota (older pilot rows retain their original expiry). No production cutover. Foreground key maintenance runs at most once a minute; ambiguous operations require explicit recovery in Security settings. ":"Synthetic test text only. This isolated history is not the normal conversation. "} Compare devices and exchange a test room key in <Link href="/dashboard/security" className="font-semibold text-indigo-600 underline dark:text-indigo-300">Security settings</Link> first. {directActivationId?"Plaintext remains blocked. Pilot history refreshes every 30 seconds while visible.":"Real chat encryption is inactive. Open test history refreshes on content-free realtime hints and every 30 seconds while visible."}</p>
     {directActivationId&&!offline&&<PilotHistoryReview accountId={accountId} peerId={peerId} activationId={directActivationId}/>}
     </header>
     {directActivationId&&<nav aria-label="Encrypted history pagination" className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b px-4 py-2 text-xs dark:border-zinc-800">
@@ -336,7 +336,7 @@ function ActiveExperimentalConversation({accountId,peerId,peerName,directActivat
       {maintenanceNotice&&<p role="status" className="text-xs text-gray-600 dark:text-gray-300">{maintenanceNotice}</p>}
       {notice&&<p role="status" className="text-xs text-gray-600 dark:text-gray-300">{notice}</p>}
       <div role="status" className="rounded-lg border px-3 py-2 text-xs dark:border-zinc-700">
-        {composer.kind==="ready"?(directActivationId?"Ready for synthetic direct pilot text.":"Ready for encrypted test text."):composer.kind==="retry"?directActivationId?("Encrypted outbox: "+(composer.queueCount??1)+" pending. Delivering oldest first."): "An encrypted message is pending. Retry the exact saved ciphertext before composing another.":composer.reason}
+        {composer.kind==="ready"?(productionDirect?"Ready for encrypted text.":directActivationId?"Ready for synthetic direct pilot text.":"Ready for encrypted test text."):composer.kind==="retry"?directActivationId?("Encrypted outbox: "+(composer.queueCount??1)+" pending. Delivering oldest first."): "An encrypted message is pending. Retry the exact saved ciphertext before composing another.":composer.reason}
       </div>
       {directActivationId&&offline&&<p role="status" className="text-xs text-amber-700 dark:text-amber-300">Offline. Up to {DIRECT_OUTBOX_LIMIT} messages may be encrypted using a recent verified session; sending requires reconnect. Unsent text is not stored.</p>}
       {uncertain&&<p role="alert" className="text-xs text-amber-700 dark:text-amber-300">Delivery of this draft is uncertain. Review history and pending status before editing it or starting a new message.</p>}
@@ -354,10 +354,10 @@ function ActiveExperimentalConversation({accountId,peerId,peerName,directActivat
           <p>{forwardListNotice} The destination must be online-authorized and have a prepared native session.</p>
         </div>}
       </div>}
-      <div className="flex items-center justify-between"><label htmlFor="main-chat-test-message" className="block text-xs font-semibold">Synthetic test message</label><span className="text-xs text-gray-500">{draft.length}/500</span></div>
+      <div className="flex items-center justify-between"><label htmlFor="main-chat-test-message" className="block text-xs font-semibold">{productionDirect?"Encrypted message":"Synthetic test message"}</label><span className="text-xs text-gray-500">{draft.length}/500</span></div>
       <textarea id="main-chat-test-message" autoComplete="off" required={messageAction?.kind!=="remove"} maxLength={500} rows={2} value={draft} disabled={busy||(composer.kind==="retry"&&!canContinueOffline)||messageAction?.kind==="remove"||(Boolean(directActivationId)&&uncertain)} onChange={e=>{setDraft(e.target.value);attempt.current=null;setUncertain(false)}} className="w-full rounded-xl border border-gray-300 bg-transparent p-3 text-sm dark:border-zinc-700"/>
       <div className="flex flex-wrap gap-2">
-        <button type="submit" disabled={busy||uncertain||(composer.kind!=="ready"&&!canContinueOffline)||(!draft.trim()&&messageAction?.kind!=="remove")||(Boolean(messageAction)&&(offline||!projectionValid||!sync||sync.hasMore))} className="min-h-[44px] rounded-xl bg-indigo-600 px-4 text-sm font-semibold text-white disabled:opacity-50">{messageAction?.kind==="remove"?"Confirm encrypted removal":messageAction?.kind==="edit"?"Send encrypted edit":messageAction?.kind==="reply"?"Send encrypted reply":messageAction?.kind==="forward"?"Send forwarded copy":directActivationId?(offline?"Encrypt and queue offline":"Encrypt and send pilot message"):"Encrypt and send test message"}</button>
+        <button type="submit" disabled={busy||uncertain||(composer.kind!=="ready"&&!canContinueOffline)||(!draft.trim()&&messageAction?.kind!=="remove")||(Boolean(messageAction)&&(offline||!projectionValid||!sync||sync.hasMore))} className="min-h-[44px] rounded-xl bg-indigo-600 px-4 text-sm font-semibold text-white disabled:opacity-50">{messageAction?.kind==="remove"?"Confirm encrypted removal":messageAction?.kind==="edit"?"Send encrypted edit":messageAction?.kind==="reply"?"Send encrypted reply":messageAction?.kind==="forward"?"Send forwarded copy":directActivationId?(offline?"Encrypt and queue offline":productionDirect?"Encrypt and send":"Encrypt and send pilot message"):"Encrypt and send test message"}</button>
         <button type="button" disabled={busy||composer.kind!=="retry"||(Boolean(directActivationId)&&offline)} onClick={()=>void act("retry")} className="min-h-[44px] rounded-xl border px-3 text-xs font-semibold disabled:opacity-50">Retry encrypted message</button>
         <button type="button" disabled={busy} onClick={()=>void act("history")} className="min-h-[44px] rounded-xl border px-3 text-xs font-semibold disabled:opacity-50">Retrieve and decrypt history</button>
       </div>
