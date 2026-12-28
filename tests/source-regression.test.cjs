@@ -827,7 +827,9 @@ test("mobile navigation exposes AI Assistant above chats with active state and d
   assert.match(mobile, /pathname === '\/dashboard\/ai' \|\| pathname\.startsWith\('\/dashboard\/ai\/'\)/);
   assert.ok(mobile.indexOf(link) < mobile.indexOf("<ChatList"), "AI Assistant must not be pushed below a long chat list");
   assert.match(desktop, /href='\/dashboard\/ai'/);
-  assert.match(layout, /className="md:hidden"/);
+  assert.match(layout, /<header className="[^"]*\bmd:hidden\b[^"]*"/);
+  assert.doesNotMatch(mobile, /<div className='fixed [^']*inset-x-0/);
+  assert.match(layout, /flex-col md:flex-row/);
   assert.match(e2e, /for \(const width of \[360, 393\]\)/);
   assert.match(e2e, /await aiLink\.click\(\)/);
   assert.match(e2e, /await expect\(drawer\)\.toBeHidden\(\)/);
