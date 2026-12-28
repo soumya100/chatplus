@@ -94,6 +94,9 @@ export function olmEventContent(envelope: DeviceEnvelope) {
 export function extractOlmEnvelope(raw: unknown, senderKey: string, recipientKey: string): DeviceEnvelope {
   const content = z.object({
     algorithm: z.literal("m.olm.v1.curve25519-aes-sha2"), sender_key: publicKey,
+    // The native SDK may include a local transport ID on challenges and receipts.
+    // Validate it here and omit it from the signed ChatPlus wire envelope.
+    "org.matrix.msgid": z.string().min(1).max(255).optional(),
     ciphertext: z.record(publicKey, z.object({ type: z.union([z.literal(0), z.literal(1)]), body: z.string() }).strict()),
   }).strict().parse(raw)
   const cipher = content.ciphertext[recipientKey]

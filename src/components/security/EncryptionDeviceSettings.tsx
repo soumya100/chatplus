@@ -186,7 +186,7 @@ function SessionEncryptionDeviceSettings({sessionIdentity}:{sessionIdentity:stri
     } finally { setBusy(false) }
   }
 
-  async function consentAction(action:"status"|"propose"|"accept"|"cancel"|"attest"|"approve-preparation"|"commit-staging-pilot",directPreparation=false){
+  async function consentAction(action:"status"|"initialize-friendship"|"propose"|"accept"|"cancel"|"attest"|"approve-preparation"|"commit-staging-pilot",directPreparation=false){
     if(!consentEnabled||busy||!accountId||!localIdentity||!peer)return
     if(action!=="status"&&!consent)return
     if((action==="propose"||action==="accept"||action==="approve-preparation")&&!consentConfirmed)return
@@ -201,6 +201,10 @@ function SessionEncryptionDeviceSettings({sessionIdentity}:{sessionIdentity:stri
       setConsent(next)
       setConsentConfirmed(false)
       setPilotConfirmed(false)
+      if(action==="initialize-friendship"){
+        setMessage("Direct setup is available. Both people must still agree. This chat is not encrypted.")
+        return
+      }
       setMessage(action==="commit-staging-pilot"&&next.state==="agreed"?(next.pilotCutover?.committed?"Staging pilot reserved permanently. Open the conversation to use its synthetic ciphertext composer.":"Irreversible staging approval recorded. Waiting for the other participant."):action==="approve-preparation"&&next.state==="agreed"?(next.activationPreparation?.bothApproved?"Both participants approved the preparation snapshot. Encryption is still inactive.":"Preparation approval recorded for two minutes. Encryption is still inactive."):next.state==="agreed"?"Mutual consent recorded. Conversation encryption is not active.":action==="propose"?"Consent proposal recorded. Waiting for the other participant.":action==="cancel"?"Experimental consent withdrawn.":"Consent status refreshed.")
     }catch(cause){
       setConsent(null)
@@ -431,7 +435,9 @@ function SessionEncryptionDeviceSettings({sessionIdentity}:{sessionIdentity:stri
               <p className="text-xs font-semibold">Server preparation checks</p>
               {([
                 ["Mutual consent current",consent.readiness.mutualConsent],
-                ["Signed readiness from every device",consent.readiness.signedSessionReadiness],
+                ["Signed readiness from every device",consent.state==="agreed" && consent.directPreparationId
+                  ? consent.directSessionReadiness === true
+                  : consent.readiness.signedSessionReadiness],
                 ["Published keys for all agreed devices",consent.readiness.publishedDeviceKeys],
                 ["No legacy history in either chat ID",consent.readiness.legacyHistoryEmpty],
                 ["No pending legacy delivery",consent.readiness.legacyOutboxEmpty],
@@ -442,12 +448,25 @@ function SessionEncryptionDeviceSettings({sessionIdentity}:{sessionIdentity:stri
               <p className="text-xs text-slate-500 dark:text-zinc-400">Checks are a snapshot, not permission to activate encryption. Published keys do not prove session readiness or key receipt. The upload window excludes pre-upgrade tokens and does not prove in-flight uploads have drained. Real chat activation is unavailable.</p>
             </div>}
             <button type="button" disabled={busy} onClick={()=>void consentAction("status")} className="min-h-[44px] rounded-xl border px-3 text-sm font-medium disabled:opacity-50">Refresh consent status</button>
-            {consent && !consent.plaintextBlocked && (consent.state==="none" || (consent.state==="offered" && !consent.proposedByMe)) && <>
+            {consent && !consent.plaintextBlocked && !consent.generation &&
+              <div className="space-y-2 text-xs">
+                <p role="note">This older chat needs a one-time update before direct setup. Your messages stay unchanged and unencrypted. This step gives no consent on either person’s behalf.</p>
+                {consent.state==="none"?
+                  <button type="button" disabled={busy} onClick={()=>void consentAction("initialize-friendship")} className="min-h-[44px] rounded-xl border px-3 font-semibold disabled:opacity-50">Prepare existing friendship</button>:
+                  <p>Withdraw the current test proposal or wait for it to expire first.</p>}
+              </div>}
+            {consent && !consent.plaintextBlocked && ((consent.state==="none" && consent.generation) || (consent.state==="offered" && !consent.proposedByMe)) && <>
               <label className="flex items-start gap-2 text-sm"><input type="checkbox" checked={consentConfirmed} disabled={busy} onChange={event=>setConsentConfirmed(event.target.checked)}/>I agree to prepare encrypted messaging with the compared devices. I understand this does not activate encryption.</label>
               <button type="button" disabled={busy||!consentConfirmed||!peerDevices.length||peerDevices.some(d=>d.comparison!=="matched")} onClick={()=>void consentAction(consent.state==="none"?"propose":"accept")} className="min-h-[44px] rounded-xl bg-indigo-600 px-3 text-sm font-semibold text-white disabled:opacity-50">{consent.state==="none"?"Propose encryption":"Accept proposal"}</button>
             </>}
             {consent?.state==="agreed"&&!consent.plaintextBlocked&&consent.directPreparationId&&<div className="space-y-2 rounded-xl border p-3 dark:border-zinc-700">
               <p className="text-sm font-semibold">Separate direct-room preparation</p>
+                <ol aria-label="Direct chat setup steps" className="list-decimal space-y-1 pl-5 text-xs">
+                  <li>Both people must prepare peer sessions and exchange direct preparation keys.</li>
+                  <li>On each device, retrieve the other person’s direct preparation keys.</li>
+                  <li>Challenge each verified device. Both people must retrieve again to process challenges and once more to receive responses.</li>
+                  <li>Check direct preparation confirmations and submit signed readiness on each device. Refresh consent status after both people submit.</li>
+                </ol>
               <p className="text-xs text-slate-500">Prepare native room keys independently of the synthetic test room. All current devices must be compared. These keys do not enable live messaging.</p>
               <button type="button" disabled={busy} onClick={()=>void exchangeTestRoomKey(false,true)} className="min-h-[44px] rounded-xl border px-3 text-xs font-semibold disabled:opacity-50">Exchange direct preparation keys</button>
               <button type="button" disabled={busy} onClick={()=>void exchangeTestRoomKey(true,true)} className="min-h-[44px] rounded-xl border px-3 text-xs font-semibold disabled:opacity-50">Recover direct preparation key exchange</button>

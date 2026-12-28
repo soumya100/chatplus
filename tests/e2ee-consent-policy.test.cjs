@@ -26,6 +26,11 @@ test("consent proof binds account, exact offer, action, roster and session",()=>
   const signature=sign(null,Buffer.from(c.consentStatement(origin,"alice",2,req)),privateKey).toString("base64").replace(/=+$/,"");
   const signed=c.consentRequestSchema.parse({...req,signature});
   assert.equal(p.verifyConsent(origin,"alice",2,signed,own,now),true);
+  const init={action:"initialize-friendship",deviceId:own.deviceId,peerAccountId:"bob",generation:"",timestamp:now,nonce:"e".repeat(64)};
+  const proof=c.consentRequestSchema.parse({...init,signature:sign(null,Buffer.from(c.consentStatement(origin,"alice",2,init)),privateKey).toString("base64").replace(/=+$/,"")});
+  assert.equal(p.verifyConsent(origin,"alice",2,proof,own,now),true);
+  assert.equal(p.verifyConsent(origin,"alice",2,{...proof,action:"status"},own,now),false);
+  assert.equal(c.consentRequestSchema.safeParse({...proof,generation:"c".repeat(64)}).success,false);
   for(const changed of [{...signed,generation:"a".repeat(64)},{...signed,action:"accept"},{...signed,offerId:"c".repeat(32)},{...signed,peerAccountId:"charlie"},{...signed,peerRoster:[{...signed.peerRoster[0],curve25519:key(4)}]}])assert.equal(p.verifyConsent(origin,"alice",2,changed,own,now),false);
   assert.equal(p.verifyConsent(origin,"alice",3,signed,own,now),false);
   assert.equal(p.verifyConsent(origin,"alice",2,signed,{...own,revokedAt:now},now),false);

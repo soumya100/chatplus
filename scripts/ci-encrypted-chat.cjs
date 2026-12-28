@@ -26,6 +26,7 @@ async function main(scenario) {
   await db.sadd(prefix + "user:" + ALICE.id + ":friends", BOB.id);
   await db.sadd(prefix + "user:" + BOB.id + ":friends", ALICE.id);
 
+  // Start with a legacy friendship so the UI must initialize the generation.
   async function authenticate(browser, base, role) {
     const { email, password, id } = accounts[role];
     const context = await browser.newContext({ serviceWorkers: "block" });
@@ -66,7 +67,7 @@ function report(scenario, error) {
 
 // Use fresh accounts for each scenario so a SAS failure cannot mask a message failure.
 (async () => {
-  for (const scenario of ["messages", "sas"]) {
+  for (const scenario of ["messages", "sas", "preparation"]) {
     try {
       await main(scenario);
     } catch (error) {

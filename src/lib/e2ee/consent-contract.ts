@@ -9,6 +9,7 @@ const offerId=z.string().regex(/^[a-f0-9]{32}$/)
 const timestamp=z.number().int().positive().max(Number.MAX_SAFE_INTEGER)
 const proof={deviceId:device,peerAccountId:account,generation:experimentalGenerationSchema,timestamp,nonce:z.string().regex(/^[a-f0-9]{64}$/),signature:z.string().regex(/^[A-Za-z0-9+/]{85}[AQgw]$/)}
 export const consentRequestSchema=z.discriminatedUnion("action",[
+  z.object({...proof,action:z.literal("initialize-friendship"),generation:z.literal("")}).strict(),
   z.object({...proof,action:z.literal("status")}).strict(),
   z.object({...proof,action:z.literal("readiness-context")}).strict(),
   z.object({...proof,action:z.literal("invalidate")}).strict(),

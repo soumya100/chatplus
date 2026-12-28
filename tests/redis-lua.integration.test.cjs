@@ -1188,8 +1188,36 @@ test("E2EE consent requires both distinct participants and exact rosters, expire
     const peer=actor==="alice"?"bob":"alice",own=actor==="alice"?a:b,other=actor==="alice"?b:a;
     const keys=["user:"+actor,"user:"+peer,"registry:"+actor,"registry:"+peer,"friends:"+actor,"friends:"+peer,"nonce:"+nonce,"consent:fixture","policy:fixture","friendship:fixture","chat:a--b:messages","chat:b--a:messages","chat:a--b:outbox","chat:b--a:outbox","bundle:alice","bundle:bob","upload:watermark"];
     const args=[actor,peer,actor==="alice"?"2":"3",own.deviceId,own.ed25519,own.curve25519,action,String(time),id,JSON.stringify([pub(own)]),JSON.stringify([pub(other)]),String(ttl),JSON.stringify([{accountId:"alice",deviceId:a.deviceId,matrixUser:"@alice:test"},{accountId:"bob",deviceId:b.deviceId,matrixUser:"@bob:test"}]),generation,JSON.stringify(confirmations),"test-room",require("node:crypto").randomBytes(16).toString("hex"),"[]",revision];
+    if(action==="initialize-friendship"){
+      keys.push("test:retained");
+      args.push("","","",require("node:crypto").randomBytes(32).toString("hex"));
+    }
     const [status,body]=(await evalLua(script,keys,args)).split("\n");return [Number(status),JSON.parse(body)];
   }
+  const init="initialize-friendship";
+  await redis(["SET","policy:fixture","reserved"]);
+  assert.equal((await call(init,"blocked"))[0],-4);
+  await redis(["DEL","policy:fixture"]);
+  for(const key of ["test:retained","consent:fixture"]){
+    await redis(["SET",key,"retained"]);
+    assert.equal((await call(init,"blocked-"+key))[0],-6);
+    assert.equal(await redis(["GET",key]),"retained");
+    await redis(["DEL",key]);
+  }
+  assert.equal(await redis(["EXISTS","friendship:fixture"]),"0");
+  await redis(["ZADD","chat:a--b:messages","1","existing"]);
+  const attempts=await Promise.all([call(init,"one"),call(init,"two","bob")]);
+  assert.deepEqual(attempts.map(x=>x[0]).sort(),[0,1]);
+  const created=attempts.find(x=>x[0]===1)[1];
+  assert.match(created.generation,/^[a-f0-9]{64}$/);
+  assert.equal(created.state,"none");
+  assert.equal(created.encryptionActive,false);
+  assert.equal((await call("propose","stale-legacy"))[0],0);
+  assert.equal(await redis(["GET","friendship:fixture"]),created.generation);
+  assert.equal(await redis(["TTL","friendship:fixture"]),"-1");
+  assert.equal(await redis(["EXISTS","consent:fixture","policy:fixture"]),"0");
+  assert.equal(await redis(["ZRANGE","chat:a--b:messages","0","-1"]),"existing");
+  await redis(["DEL","friendship:fixture","chat:a--b:messages"]);
   assert.equal((await call("status","initial"))[1].state,"none");
   assert.equal((await call("propose","p1"))[1].state,"offered");
   assert.equal((await call("accept","self"))[0],-2);

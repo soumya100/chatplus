@@ -18,6 +18,7 @@ const registry=(id:string)=>"e2ee:devices:"+digest(id)
 // no branch can delete, replace or expire the latch (KEYS[9]).
 const consentAtomic = `
 -- chatplus-e2ee-consent-v1
+local KEYS={unpack(KEYS)}
 local aRaw=redis.call("GET",KEYS[1])
 local bRaw=redis.call("GET",KEYS[2])
 if not aRaw or not bRaw then return {0,"{}"} end
@@ -39,7 +40,7 @@ local function active(key,id,ed,curve)
 end
 if not active(KEYS[3],ARGV[4],ARGV[5],ARGV[6]) then return {0,"{}"} end
 local action=ARGV[7]
-if action~="status" and action~="propose" and action~="accept" and action~="cancel" and action~="attest" and action~="readiness-context" and action~="invalidate" and action~="approve-preparation" and action~="commit-staging-pilot" then return {0,"{}"} end
+if action~="initialize-friendship" and action~="status" and action~="propose" and action~="accept" and action~="cancel" and action~="attest" and action~="readiness-context" and action~="invalidate" and action~="approve-preparation" and action~="commit-staging-pilot" then return {0,"{}"} end
 local stagingPilot=ARGV[22]=="staging-only"
 if stagingPilot then
   for _,key in ipairs(KEYS) do
@@ -80,6 +81,16 @@ end
 local function registryFor(id)
   if id==actor then return KEYS[3] elseif id==peer then return KEYS[4] end
   return nil
+end
+-- A signed, explicit setup step for pre-generation friendships. Never
+-- replace an epoch or orphan existing consent or retained test messages.
+if action=="initialize-friendship" then
+  if generation~="" or redis.call("EXISTS",KEYS[9])==1 then return {-4,"{}"} end
+  local candidate=ARGV[23]
+  if not candidate or #candidate~=64 or not string.match(candidate,"^[0-9a-f]+$") then return {0,"{}"} end
+  local history=KEYS[#KEYS]
+  if redis.call("EXISTS",KEYS[8],history)~=0 then return {-6,"{}"} end
+  generation=candidate
 end
 local raw=redis.call("GET",KEYS[8])
 local current=raw and cjson.decode(raw) or nil
@@ -278,6 +289,13 @@ local function view()
   end
   return {1,cjson.encode(result)}
 end
+if action=="initialize-friendship" then
+  -- Restore the usual bundle and upload key layout for readiness checks.
+  table.remove(KEYS)
+  local result=view()
+  if not redis.call("SET",KEYS[10],generation,"NX") then return {-2,"{}"} end
+  return result
+end
 if action=="status" or action=="readiness-context" then return view() end
 if action=="invalidate" then
   -- Any current device on either side may revoke preparation evidence.
@@ -414,9 +432,10 @@ export async function processConsent(origin:string,actor:string,version:number,r
     "e2ee:conversation-consent:"+digest(JSON.stringify([origin,...[actor,peer].sort()])),conversationPolicyKey([actor,peer].sort().join("--")),friendshipGenerationKey(actor,peer),
     `chat:${canonical}:messages`,`chat:${reverse}:messages`,`chat:${canonical}:delivery:outbox`,`chat:${reverse}:delivery:outbox`,
     ...bundles.map(d=>"e2ee:initial-keys:"+digest(JSON.stringify([d.accountId,d.deviceId]))),legacyUploadWatermarkKey(canonical)]
+  if(request.action==="initialize-friendship")keys.push("e2ee:experimental-messages:"+digest(JSON.stringify([origin,...[actor,peer].sort()])))
   const [status,raw]=await db.eval(consentAtomic,keys,[actor,peer,String(version),own.deviceId,own.ed25519,own.curve25519,request.action,String(request.timestamp),
     "offerId" in request?request.offerId:"","ownRoster" in request?JSON.stringify(request.ownRoster):"[]",
-    "peerRoster" in request?JSON.stringify(request.peerRoster):"[]",String(CONSENT_TTL_MS),JSON.stringify(bundles),request.generation,request.action==="attest"?JSON.stringify(request.confirmations):"[]",experimentalRoomFor(origin,actor,peer,request.generation),randomBytes(16).toString("hex"),request.action==="attest"?JSON.stringify(request.siblingConfirmations||[]):"[]",request.action==="approve-preparation"||request.action==="commit-staging-pilot"?request.activationRevision:"",(request.action==="attest"||request.action==="commit-staging-pilot")?request.directPreparationId||"":"",(request.action==="attest"||request.action==="commit-staging-pilot")&&request.directPreparationId?directRoomFor(origin,actor,peer,request.generation,request.directPreparationId):"",stagingPilot?"staging-only":""]) as [number|string,unknown]
+    "peerRoster" in request?JSON.stringify(request.peerRoster):"[]",String(CONSENT_TTL_MS),JSON.stringify(bundles),request.generation,request.action==="attest"?JSON.stringify(request.confirmations):"[]",experimentalRoomFor(origin,actor,peer,request.generation),randomBytes(16).toString("hex"),request.action==="attest"?JSON.stringify(request.siblingConfirmations||[]):"[]",request.action==="approve-preparation"||request.action==="commit-staging-pilot"?request.activationRevision:"",(request.action==="attest"||request.action==="commit-staging-pilot")?request.directPreparationId||"":"",(request.action==="attest"||request.action==="commit-staging-pilot")&&request.directPreparationId?directRoomFor(origin,actor,peer,request.generation,request.directPreparationId):"",stagingPilot?"staging-only":"",request.action==="initialize-friendship"?randomBytes(32).toString("hex"):""]) as [number|string,unknown]
   if(Number(status)!==1)return {status:Number(status),body:{}}
   return {status:1,body:consentStatusSchema.parse(typeof raw==="string"?JSON.parse(raw):raw)}
 }
