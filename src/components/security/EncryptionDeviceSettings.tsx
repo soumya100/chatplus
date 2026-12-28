@@ -186,7 +186,7 @@ function SessionEncryptionDeviceSettings({sessionIdentity}:{sessionIdentity:stri
     } finally { setBusy(false) }
   }
 
-  async function consentAction(action:"status"|"propose"|"accept"|"cancel"|"attest"|"approve-preparation"|"commit-staging-pilot",directPreparation=false){
+  async function consentAction(action:"status"|"initialize-friendship"|"propose"|"accept"|"cancel"|"attest"|"approve-preparation"|"commit-staging-pilot",directPreparation=false){
     if(!consentEnabled||busy||!accountId||!localIdentity||!peer)return
     if(action!=="status"&&!consent)return
     if((action==="propose"||action==="accept"||action==="approve-preparation")&&!consentConfirmed)return
@@ -201,6 +201,10 @@ function SessionEncryptionDeviceSettings({sessionIdentity}:{sessionIdentity:stri
       setConsent(next)
       setConsentConfirmed(false)
       setPilotConfirmed(false)
+      if(action==="initialize-friendship"){
+        setMessage("Direct setup is available. Both people must still agree. This chat is not encrypted.")
+        return
+      }
       setMessage(action==="commit-staging-pilot"&&next.state==="agreed"?(next.pilotCutover?.committed?"Staging pilot reserved permanently. Open the conversation to use its synthetic ciphertext composer.":"Irreversible staging approval recorded. Waiting for the other participant."):action==="approve-preparation"&&next.state==="agreed"?(next.activationPreparation?.bothApproved?"Both participants approved the preparation snapshot. Encryption is still inactive.":"Preparation approval recorded for two minutes. Encryption is still inactive."):next.state==="agreed"?"Mutual consent recorded. Conversation encryption is not active.":action==="propose"?"Consent proposal recorded. Waiting for the other participant.":action==="cancel"?"Experimental consent withdrawn.":"Consent status refreshed.")
     }catch(cause){
       setConsent(null)
@@ -445,8 +449,13 @@ function SessionEncryptionDeviceSettings({sessionIdentity}:{sessionIdentity:stri
             </div>}
             <button type="button" disabled={busy} onClick={()=>void consentAction("status")} className="min-h-[44px] rounded-xl border px-3 text-sm font-medium disabled:opacity-50">Refresh consent status</button>
             {consent && !consent.plaintextBlocked && !consent.generation &&
-              <p role="note" className="text-xs">This older friendship only supports a test room. Direct chat setup requires a new friendship record. Keep your existing chat and history.</p>}
-            {consent && !consent.plaintextBlocked && (consent.state==="none" || (consent.state==="offered" && !consent.proposedByMe)) && <>
+              <div className="space-y-2 text-xs">
+                <p role="note">This older chat needs a one-time update before direct setup. Your messages stay unchanged and unencrypted. This step gives no consent on either person’s behalf.</p>
+                {consent.state==="none"?
+                  <button type="button" disabled={busy} onClick={()=>void consentAction("initialize-friendship")} className="min-h-[44px] rounded-xl border px-3 font-semibold disabled:opacity-50">Prepare existing friendship</button>:
+                  <p>Withdraw the current test proposal or wait for it to expire first.</p>}
+              </div>}
+            {consent && !consent.plaintextBlocked && ((consent.state==="none" && consent.generation) || (consent.state==="offered" && !consent.proposedByMe)) && <>
               <label className="flex items-start gap-2 text-sm"><input type="checkbox" checked={consentConfirmed} disabled={busy} onChange={event=>setConsentConfirmed(event.target.checked)}/>I agree to prepare encrypted messaging with the compared devices. I understand this does not activate encryption.</label>
               <button type="button" disabled={busy||!consentConfirmed||!peerDevices.length||peerDevices.some(d=>d.comparison!=="matched")} onClick={()=>void consentAction(consent.state==="none"?"propose":"accept")} className="min-h-[44px] rounded-xl bg-indigo-600 px-3 text-sm font-semibold text-white disabled:opacity-50">{consent.state==="none"?"Propose encryption":"Accept proposal"}</button>
             </>}

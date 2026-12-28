@@ -1,5 +1,5 @@
 const assert = require("node:assert/strict");
-const { randomUUID, randomBytes, createHash } = require("node:crypto");
+const { randomUUID, randomBytes } = require("node:crypto");
 const bcrypt = require("bcryptjs");
 const { Redis } = require("@upstash/redis");
 const { runLocalJourney } = require("./staging-e2ee-messages.cjs");
@@ -26,13 +26,7 @@ async function main(scenario) {
   await db.sadd(prefix + "user:" + ALICE.id + ":friends", BOB.id);
   await db.sadd(prefix + "user:" + BOB.id + ":friends", ALICE.id);
 
-  if (scenario === "preparation") {
-    // New friendships have a generation. Other scenarios retain legacy coverage.
-    const pair = JSON.stringify([ALICE.id, BOB.id].sort());
-    const id = createHash("sha256").update(pair).digest("hex");
-    await db.set(prefix + "e2ee:friendship-generation:" + id, randomBytes(32).toString("hex"));
-  }
-
+  // Start with a legacy friendship so the UI must initialize the generation.
   async function authenticate(browser, base, role) {
     const { email, password, id } = accounts[role];
     const context = await browser.newContext({ serviceWorkers: "block" });

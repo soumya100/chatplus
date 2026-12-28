@@ -314,6 +314,8 @@ async function verifyDirectPreparation(alice,bob,base){
     await success.waitFor({timeout});
   };
   await refresh(a,"No active proposal");
+  await action(a,"Prepare existing friendship",/Direct setup is available/);
+  assert.equal(await a.getByRole("button",{name:"Prepare existing friendship"}).count(),0);
   await a.getByRole("checkbox",{name:proposal}).check();
   await action(a,"Propose encryption","Waiting for peer approval");
   await refresh(b,"Peer has proposed encryption");
