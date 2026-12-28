@@ -394,10 +394,15 @@ async function verifyDirectDelivery(redis,alice,bob,base,chatId,activationId){
   const url=base+"/dashboard/chats/"+chatId;
   const sender=alice.page,recipient=bob.page;
   const sentinel="synthetic-direct-"+randomUUID();
+  const reply="synthetic-reply-"+randomUUID();
+  const deniedRequests=[];
   let leak=false;
   for(const page of [sender,recipient]){
     page.on("request",req=>{
-      if(req.url().includes(sentinel)||req.postData()?.includes(sentinel))leak=true;
+      if([sentinel,reply].some(value=>req.url().includes(value)||req.postData()?.includes(value)))leak=true;
+    });
+    page.on("response",response=>{
+      if(response.url().startsWith(base+"/api/e2ee/")&&response.status()>=400)deniedRequests.push(response.status());
     });
   }
   await sender.goto(url);
@@ -432,7 +437,21 @@ async function verifyDirectDelivery(redis,alice,bob,base,chatId,activationId){
   await waitText(recipient,sentinel);
   await recipient.reload();
   await waitText(recipient,sentinel);
+  await waitText(recipient,ready);
+  await recipient.getByLabel("Synthetic test message",{exact:true}).fill(reply);
+  await click(recipient,"Encrypt and send pilot message");
+  await waitText(recipient,reply);
+  await sender.reload();
+  await waitText(sender,reply);
+  for(const page of [sender,recipient]){
+    await page.locator('form[aria-busy="false"] #main-chat-test-message').waitFor({timeout});
+    // Stop polling before revoking either device. Context requests still
+    // authenticate the cleanup independently of the two closed pages.
+    await page.close();
+  }
+  assert.deepEqual(deniedRequests,[]);
   assert.equal(leak,false);
+  console.log("PASS: authenticated direct reply decrypted on original sender reload without API denials.");
   console.log("PASS: permanent direct pilot delivered ciphertext, Redis audit and recipient reload decryption.");
 }
 
