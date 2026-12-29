@@ -1,6 +1,6 @@
 "use strict";
 const assert = require("node:assert/strict");
-const {randomUUID} = require("node:crypto");
+const {createHash, randomUUID} = require("node:crypto");
 const {execFileSync} = require("node:child_process");
 const {mkdtempSync, writeFileSync, rmSync} = require("node:fs");
 const {join} = require("node:path");
@@ -23,6 +23,38 @@ async function start(name) {
   }
   throw Error("Disposable Redis did not become ready");
 }
+
+// Synthetic storage values only. No account, browser key or real message is
+// needed to check that restoring a chat preserves its permanent policy,
+// opaque event bytes, index membership and independent expiration deadlines.
+function directRecords(id, deadline) {
+  const digest = value => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+  const scope = digest(["direct", "alice", "bob"]);
+  const activationId = id.replaceAll("-", "");
+  const roomId = "!chatplus-direct-"+digest(id)+":chatplus.invalid";
+  const room = digest(["direct", "https://fixture.invalid", roomId, activationId]);
+  const field = digest(["alice", "fixture-device", activationId]);
+  const policy = "chatplus-e2ee-direct-v2:"+JSON.stringify({
+    version:1, mode:"encrypted-direct", participants:["alice","bob"],
+    generation:digest(scope), activationId, roomId, activatedAt:Date.now()
+  });
+  const row = JSON.stringify({
+    activationId, roomId, sequence:1, expiresAt:Number(deadline),
+    content:{ciphertext:Buffer.from(id).toString("base64")}
+  });
+  const string = (key,value) => [["SET",key,value],["GET",key],value];
+  const index = (key,score) => [["ZADD",key,score,field],["ZSCORE",key,field],score,deadline];
+  const messages = "e2ee:direct-messages:"+room;
+  return [
+    string("e2ee:conversation-policy:"+scope,policy),
+    string("e2ee:direct-message-sequence:"+room,"1"),
+    string("e2ee:direct-index-version:"+room,"v1"),
+    [["HSET",messages,field,row],["HGET",messages,field],row,deadline],
+    index("e2ee:direct-sequence-index:"+room,"1"),
+    index("e2ee:direct-expiry-index:"+room,deadline),
+  ];
+}
+
 module.exports = async function drill(roundTrip) {
   const id = randomUUID();
   const source = "backup-source-"+id, target = "backup-target-"+id;
@@ -41,15 +73,19 @@ module.exports = async function drill(roundTrip) {
       [["SADD","members","fixture"],["SMEMBERS","members"],"fixture"],
       [["ZADD","history","2","second","1","first"],["ZRANGE","history","0","-1","WITHSCORES"],"first\n1\nsecond\n2"],
       [["RPUSH","queue","a","b"],["LRANGE","queue","0","-1"],"a\nb"],
-      [["SET","temporary","fixture","PXAT",deadline],["GET","temporary"],"fixture"],
+      [["SET","temporary","fixture"],["GET","temporary"],"fixture",deadline],
+      ...directRecords(id, deadline),
     ];
-    for (const [write] of records) redis(source,...write);
+    for (const [write,,,expires] of records) {
+      redis(source,...write);
+      if (expires) assert.equal(redis(source,"PEXPIREAT",write[1],expires),"1");
+    }
     function verify(name,tolerance=0) {
       assert.equal(redis(name,"DBSIZE"),String(records.length));
-      for (const [,read,value] of records) {
+      for (const [,read,value,expires] of records) {
         assert.equal(redis(name,...read),value);
         const expiry=redis(name,"PEXPIRETIME",read[1]);
-        if(read[1]==="temporary") assert.ok(Number(expiry)<=Number(deadline)+10 && Number(deadline)-Number(expiry)<=tolerance);
+        if(expires) assert.ok(Number(expiry)<=Number(expires)+10 && Number(expires)-Number(expiry)<=tolerance);
         else assert.equal(expiry,"-1");
       }
     }
@@ -71,7 +107,7 @@ module.exports = async function drill(roundTrip) {
     await start(other);
     logical.restore(logicalBytes,other);
     verify(other,5000);
-    console.log("Logical backup restored all six keys; TTL within 5 seconds.");
+    console.log("Logical restore verified",records.length,"keys including direct policy, message and indexes; TTL within 5 seconds.");
     docker("stop",source);
     const recovered = roundTrip(original);
     assert.ok(original.equals(recovered),"Snapshot bytes changed");
@@ -80,7 +116,7 @@ module.exports = async function drill(roundTrip) {
     docker("cp",file,target+":/data/dump.rdb");
     await start(target);
     verify(target);
-    console.log("Restored all six synthetic Redis keys with matching values, scores and absolute expirations.");
+    console.log("RDB restore verified",records.length,"synthetic keys with matching values, scores and absolute expirations.");
   } finally {
     rmSync(dir,{recursive:true,force:true});
     if (containers.length) docker("rm","-fv",...containers);
