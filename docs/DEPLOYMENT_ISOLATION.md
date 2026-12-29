@@ -6,6 +6,8 @@ Deploy this workflow change through staging and review the full staging-to-main 
 
 Manual redeploy requires a successful quality gate in the latest main push run for the exact revision. If deployment failed after validation, check Vercel status before retrying. If validation failed, fix the failure or rerun the affected checks. Both deployment paths share one concurrency group. A newer push can still arrive during a remote build. Verify the production alias and commit after deployment. For rollback, use a reviewed revert through the same gate and check the health monitor and sign-in afterwards.
 
+Both production jobs attach the tested SHA to a local `main` branch before invoking the Vercel CLI. They still compare that SHA against GitHub immediately before deployment. Afterwards, they check that the canonical production alias resolves to a ready deployment for the expected project, branch and SHA. A failed post-deploy check can occur after traffic has switched. Inspect the live alias before retrying. This check does not roll back a deployment, grant E2EE approval or change enrollment flags.
+
 ## Credential migration
 
 Inventory project, team and branch settings by name and scope only. A staging override leaves other preview branches and local development exposed to any inherited values. Limit preview deployment access during migration. Avoid copying production credentials to new targets.

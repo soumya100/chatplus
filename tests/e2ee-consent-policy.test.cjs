@@ -184,7 +184,7 @@ test("production activation requires exact reviewed main, origin, pair and every
   assert.equal(allowed(origin,"alice","other",env),false);
   assert.equal(allowed("http://localhost:3102","alice","bob",env),false);
   for(const change of [...flags.map(key=>({[key]:"false"})),{REDIS_KEY_PREFIX:"staging:"},{VERCEL_ENV:"preview"},{VERCEL_GIT_COMMIT_REF:"staging"},
-    {E2EE_DIRECT_REVIEWED_SHA:undefined},{VERCEL_GIT_COMMIT_SHA:"b".repeat(40)},{E2EE_PRODUCTION_DIRECT_PAIR:"alice,bob,eve"},
+    {VERCEL_GIT_COMMIT_REF:"HEAD"},{VERCEL_GIT_COMMIT_REF:undefined},{E2EE_DIRECT_REVIEWED_SHA:undefined},{VERCEL_GIT_COMMIT_SHA:"b".repeat(40)},{E2EE_PRODUCTION_DIRECT_PAIR:"alice,bob,eve"},
     {CHATAPP_DISPOSABLE_CI_PAIR:"alice,bob"},{E2EE_STAGING_CUTOVER_ENABLED:"true"}])
     assert.equal(allowed(origin,"alice","bob",{...env,...change}),false);
 });
