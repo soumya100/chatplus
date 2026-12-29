@@ -394,16 +394,27 @@ async function verifyDirectDelivery(redis,alice,bob,base,chatId,activationId){
   const url=base+"/dashboard/chats/"+chatId;
   const first="synthetic-direct-"+randomUUID();
   const reply="synthetic-reply-"+randomUUID();
+  const pages=[alice.page,bob.page];
+  const errors=[];
   let leak=false;
-  for(const page of [alice.page,bob.page]){
+  for(const page of pages){
+    page.on("response",response=>{
+      if(response.url().startsWith(base+"/api/e2ee/")&&response.status()>=400)errors.push(response.status());
+    });
     page.on("request",req=>{
       if([first,reply].some(value=>req.url().includes(value)||req.postData()?.includes(value)))leak=true;
     });
   }
   await verifyDirectLeg(redis,alice,bob,base,url,activationId,first,true);
   await verifyDirectLeg(redis,bob,alice,base,url,activationId,reply,false);
+  // Reload can render history before the last device lookup finishes. Stop
+  // polling on both pages before cleanup revokes either fixture device.
+  // Keep their browser contexts open for authenticated revocation checks.
+  await Promise.all(pages.map(page=>page.locator('form[aria-busy="false"] #main-chat-test-message').waitFor({timeout})));
+  await Promise.all(pages.map(page=>page.close()));
+  assert.deepEqual(errors,[],"Unexpected encrypted API error during direct delivery or reload");
   assert.equal(leak,false);
-  console.log("PASS: bidirectional direct pilot delivery, Redis ciphertext audit and decryption after reload on both browsers.");
+  console.log("PASS: bidirectional direct pilot delivery, Redis ciphertext audit, reload decryption and clean browser shutdown before revocation.");
 }
 
 async function verifyDirectLeg(redis,author,reader,base,url,activationId,sentinel,openChat){
