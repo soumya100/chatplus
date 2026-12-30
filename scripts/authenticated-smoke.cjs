@@ -75,7 +75,44 @@ async function verifyOfflineOwnership(sender, other, groupChat) {
   }
 }
 
-async function verifyComposer(engine, sender, recipient, chatId, kind) {
+async function verifyMobileHistory(page, path, db, chatId, sender, recipient) {
+  // Add older rows only to disposable CI Redis. Never send fixture messages.
+  const key = prefix + "chat:" + chatId + ":messages";
+  const start = Date.now() - 3600000;
+  const rows = Array.from({length: 40}, (_, i) => ({
+    score: start + i,
+    member: JSON.stringify({id: randomUUID(), timestamp: start + i, senderId: sender.id,
+      receiverId: recipient.id, text: "Mobile history sample " + i})
+  }));
+  try {
+    await db.zadd(key, ...rows);
+    await page.setViewportSize({width: 360, height: 640});
+    await page.goto(path, {waitUntil: "networkidle"});
+    const history = page.getByRole("log", {name: "Chat message history"});
+    const editor = page.locator("#chat-message-input");
+    await editor.waitFor();
+    const menu = page.getByRole("button", {name: "Menu", exact: true});
+    const status = page.locator('[aria-label="Conversation encryption status"]');
+    assert.ok((await menu.boundingBox()).y + (await menu.boundingBox()).height <= (await status.boundingBox()).y);
+    assert.ok(await history.evaluate(el => el.scrollHeight > el.clientHeight && el.clientHeight > 80));
+    await history.evaluate(el => { el.scrollTop = -el.scrollHeight; });
+    const more = page.getByRole("button", {name: "Load earlier messages"});
+    await more.click();
+    await page.getByText("Mobile history sample 0", {exact: true}).waitFor({state: "attached"});
+    await page.setViewportSize({width: 360, height: 420});
+    await editor.focus();
+    await page.waitForFunction(() => {
+      const box = document.getElementById("chat-message-input").getBoundingClientRect();
+      return box.top > 0 && box.bottom <= 421;
+    }, undefined, {timeout: 5000});
+    assert.ok(await history.evaluate(el => Math.abs(el.scrollTop) > 80), "pagination must preserve reading position");
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  } finally {
+    await db.zrem(key, ...rows.map(row => row.member));
+  }
+}
+
+async function verifyComposer(engine, sender, recipient, chatId, kind, db) {
   const browser = await engine.launch({ headless: true });
   let stage = "open";
   try {
@@ -139,6 +176,10 @@ async function verifyComposer(engine, sender, recipient, chatId, kind) {
     const history = await recipient.client.get("/api/message/history?chatId="+encodeURIComponent(chatId)+"&limit=30");
     assert.equal(history.status(), 200);
     assert.equal((await history.json()).messages.filter(item => item.text === marker).length, 1);
+    if (kind === "direct") {
+      stage = "mobile history and keyboard resize";
+      await verifyMobileHistory(reader, path, db, chatId, sender, recipient);
+    }
     stage = "uncaught page errors";
     assert.deepEqual(errors, []);
     console.log("Composer retry passed", engine.name(), kind);
@@ -470,7 +511,7 @@ async function main() {
     }}), 412, "stale browser account");
     await verifyOfflineOwnership(owner, member, chat);
     for (const engine of [chromium, firefox, webkit]) {
-      await verifyComposer(engine, member, owner, direct, "direct");
+      await verifyComposer(engine, member, owner, direct, "direct", db);
       await verifyComposer(engine, owner, member, chat, "group");
     }
 

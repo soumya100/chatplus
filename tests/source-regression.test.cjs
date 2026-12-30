@@ -827,7 +827,9 @@ test("mobile navigation exposes AI Assistant above chats with active state and d
   assert.match(mobile, /pathname === '\/dashboard\/ai' \|\| pathname\.startsWith\('\/dashboard\/ai\/'\)/);
   assert.ok(mobile.indexOf(link) < mobile.indexOf("<ChatList"), "AI Assistant must not be pushed below a long chat list");
   assert.match(desktop, /href='\/dashboard\/ai'/);
-  assert.match(layout, /className="md:hidden"/);
+  assert.match(layout, /<header className="[^"]*\bmd:hidden\b[^"]*"/);
+  assert.doesNotMatch(mobile, /<div className='fixed [^']*inset-x-0/);
+  assert.match(layout, /flex-col md:flex-row/);
   assert.match(e2e, /for \(const width of \[360, 393\]\)/);
   assert.match(e2e, /await aiLink\.click\(\)/);
   assert.match(e2e, /await expect\(drawer\)\.toBeHidden\(\)/);
@@ -839,7 +841,7 @@ test("experimental encryption settings never advertise registered devices as ver
   const settings = read("src/app/(dashboard)/dashboard/security/page.tsx");
   const route = read("src/app/api/e2ee/devices/route.ts");
   assert.match(settings, /<EncryptionDeviceSettings\s*\/>/);
-  assert.match(ui, /Message encryption is not active/);
+  assert.match(ui, /Device registration alone does not encrypt chats/);
   assert.match(ui, /if \(!enabled && !error\) return null/);
   assert.match(ui, /Confirm encryption device revocation/);
   assert.match(ui, /action: "revoke", deviceId: pending.deviceId/);
@@ -968,7 +970,8 @@ test("direct chat security mode gates legacy mounting, offline replay and upload
   const experimental=read("src/components/Chat/ExperimentalConversation.tsx");
   assert.match(route,/db\.exists\(conversationPolicyKey\(chatId\)\)/);
   assert.match(route,/hasCurrentChatAccess/);
-  assert.match(route,/encryptionActive:false/);
+  assert.match(route,/encryptionActive:Boolean\(direct&&origin==="https:\/\/chatplus-delta\.vercel\.app"&&process\.env\.VERCEL_ENV==="production"\)/);
+  assert.match(chat,/productionDirect=\{status.encryptionActive\}/);
   assert.match(page,/initialPolicy === 'legacy' \? await getChatMessages\(chatId\) : \[\]/);
   assert.match(chat,/if\(reserved\.current\|\|!status\|\|unavailable\)return/);
   assert.match(chat,/beforePlaintextSend\) await beforePlaintextSend\(\)[\s\S]*?axios\.post<Message>\('\/api\/message\/send'/);

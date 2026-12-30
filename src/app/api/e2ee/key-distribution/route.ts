@@ -33,9 +33,15 @@ export async function POST(req: Request) {
     const origin = deviceRegistryOrigin()
     if (!origin || process.env.E2EE_KEY_DISTRIBUTION_ENABLED !== "true" || req.headers.get("origin") !== origin ||
         !Number.isSafeInteger(session.user.authVersion) || Number(session.user.authVersion) < 0) return json({ message: "Key distribution unavailable." }, 403)
-    if (!(await rateLimit(session.user.id, "e2ee-key-distribution", { limit: 30, windowSeconds: 60 })).success) return json({ message: "Too many requests." }, 429)
+    // Both peers recheck trust during enrollment, first delivery and reload.
+    // Keep a shared 30/min sustained budget, including malformed requests.
+    if (!(await rateLimit(session.user.id, "e2ee-key-distribution", { limit: 60, windowSeconds: 120 })).success) return json({ message: "Too many requests." }, 429)
     const body = await readRequest(req).catch(() => null)
     if (!body) return json({ message: "Invalid signed key request." }, 400)
+    // A lookup burst must never increase the per-minute one-time key claim allowance.
+    if (body.action === "claim" && !(await rateLimit(session.user.id, "e2ee-key-claim", { limit: 30, windowSeconds: 60 })).success) {
+      return json({ message: "Too many requests." }, 429)
+    }
     const result = await distributeKeys(session.user.id, session.user.authVersion!, origin, body)
     if (result.status === -1) return json({ message: "Signed request already used." }, 409)
     if (result.status !== 1) return json({ message: "Key request denied." }, 403)

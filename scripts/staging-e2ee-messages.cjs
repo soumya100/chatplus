@@ -286,6 +286,173 @@ async function rotate(account,peer){
   await click(peer.page,"Retrieve test events");
   await waitText(peer.page,/1 encrypted test event\(s\) processed and acknowledged/);
 }
+// CI only. Exercise real browser signatures, Redis and two separate crypto stores.
+// The withdrawal scenario and permanent scenario use separate local accounts.
+async function verifyDirectPreparation(alice,bob,base,disposableRedis){
+  assert.equal(base,"http://localhost:3102");
+  const a=alice.page,b=bob.page;
+  const proposal=/I agree to prepare encrypted messaging/;
+  const approval=/I approve this preparation snapshot only/;
+  const refresh=async(page,expected)=>{
+    await click(page,"Refresh consent status");
+    await waitText(page,expected);
+  };
+  const action=async(page,name,expected)=>{
+    await click(page,name);
+    const alert=page.locator('section[aria-labelledby="encryption-devices-heading"] [role="alert"]').first();
+    const success=page.getByText(expected).first();
+    await success.or(alert).first().waitFor({state:"visible",timeout});
+    if(await alert.isVisible()){
+      // Classify known failures without emitting raw errors, credentials or packet data.
+      const category=await alert.evaluate(node=>{
+        const msg=node.textContent||"";
+        return ["Rotate and exchange","SDK rotated","Invalid","Current","Unexpected","Device","Direct preparation changed","Compared recipient","Peer discarded","Register","unrecognized_keys","invalid_type","invalid_string","too_big","Failed to","session","challenge","key","identity","room","encrypt","operation"].find(label=>msg.includes(label))||"unknown";
+      });
+      console.error("Direct setup stage failed",name,category);
+      throw Error("Direct setup failed");
+    }
+    await success.waitFor({timeout});
+  };
+  await refresh(a,"No active proposal");
+  await action(a,"Prepare existing friendship",/Direct setup is available/);
+  assert.equal(await a.getByRole("button",{name:"Prepare existing friendship"}).count(),0);
+  await a.getByRole("checkbox",{name:proposal}).check();
+  await action(a,"Propose encryption","Waiting for peer approval");
+  await refresh(b,"Peer has proposed encryption");
+  await b.getByRole("checkbox",{name:proposal}).check();
+  await action(b,"Accept proposal","Separate direct-room preparation");
+  await refresh(a,"Separate direct-room preparation");
+  for(const page of [a,b]){
+    assert.ok(await page.getByRole("checkbox",{name:approval}).isDisabled());
+    await page.getByRole("list",{name:"Direct chat setup steps"}).waitFor();
+  }
+  await prepare(alice);
+  const exchange=page=>action(page,"Exchange direct preparation keys",/Separate direct preparation room key queued/);
+  const receive=page=>action(page,"Retrieve direct preparation keys",/^[12] direct preparation key event\(s\) processed and acknowledged/);
+  await exchange(a);
+  await receive(b);
+  await prepare(bob);
+  await exchange(b);
+  await receive(a);
+  // Finish both rotations before either challenge. A rotation changes the epoch.
+  for(const [sender,recipient] of [[a,b],[b,a]]){
+    await action(sender,"Challenge direct preparation session",/Direct preparation challenge queued/);
+    await receive(recipient);
+    await receive(sender);
+    await action(sender,"Check direct preparation confirmations",/1 of 1 peer and 0 of 0 sibling device/);
+    await action(sender,"Submit signed direct-room readiness",/Mutual consent recorded/);
+  }
+  await refresh(a,/Server checks passed at last refresh/);
+  for (const page of [a,b]){
+    const readiness=page.getByText("Signed readiness from every device",{exact:true}).locator("..");
+    await readiness.getByText("Pass",{exact:true}).waitFor({timeout});
+    await page.getByRole("checkbox",{name:approval}).check();
+    await action(page,"Approve preparation snapshot",page===a?/Preparation approval recorded/:/Both participants approved/);
+    assert.equal(await page.getByRole("button",{name:"Approve irreversible staging cutover"}).count(),disposableRedis?1:0);
+  }
+  const chatId=[alice.id,bob.id].sort().join("--");
+  const status=await responseJson(await alice.context.request.get(base+"/api/e2ee/conversation-status?chatId="+encodeURIComponent(chatId)),200,"Conversation status");
+  assert.equal(status.mode,"legacy");
+  assert.equal(status.encryptionActive,false);
+  assert.ok(!status.directPilot);
+  if(disposableRedis){
+    assert.equal(process.env.CHATAPP_DISPOSABLE_CI_PAIR,[alice.id,bob.id].join(","));
+    const confirm=page=>page.getByRole("checkbox",{name:/I explicitly approve permanently blocking plaintext/}).check();
+    const commit="Approve irreversible staging cutover";
+    await refresh(a,/Peer approval: recorded/);
+    await confirm(a);
+    await action(a,commit,/Irreversible staging approval recorded/);
+    const query=base+"/api/e2ee/conversation-status?chatId="+encodeURIComponent(chatId);
+    const read=async actor=>responseJson(await actor.context.request.get(query,{maxRedirects:0}),200,"Direct status");
+    assert.equal((await read(bob)).mode,"legacy");
+    await refresh(b,/Your cutover approval: pending · Peer: recorded/);
+    await confirm(b);
+    await action(b,commit,/Staging pilot reserved permanently/);
+    const active=await read(alice);
+    assert.equal(active.mode,"reserved");
+    assert.ok(active.directPilot?.activationId);
+    assert.equal((await read(bob)).directPilot?.activationId,active.directPilot.activationId);
+    await verifyDirectDelivery(disposableRedis,alice,bob,base,chatId,active.directPilot.activationId);
+    return;
+  }
+  await action(b,"Withdraw consent","No active proposal");
+  await refresh(a,"No active proposal");
+  assert.equal(await a.getByRole("checkbox",{name:approval}).count(),0);
+  console.log("PASS: two-browser direct key exchange, signed readiness, bilateral preparation and withdrawal without activation.");
+}
+
+async function verifyDirectDelivery(redis,alice,bob,base,chatId,activationId){
+  const reverse=chatId.split("--").reverse().join("--");
+  for(const actor of [alice,bob])for(const id of [chatId,reverse]){
+    const denied=await actor.context.request.post(base+"/api/message/send",{
+      headers:{origin:base},data:{chatId:id,text:"synthetic blocked write"},maxRedirects:0
+    });
+    assert.equal(denied.status(),409);
+    assert.match(await denied.text(),/plaintext writes are disabled/);
+  }
+  console.log("PASS: both approvals required and both plaintext aliases blocked.");
+  const url=base+"/dashboard/chats/"+chatId;
+  const first="synthetic-direct-"+randomUUID();
+  const reply="synthetic-reply-"+randomUUID();
+  const pages=[alice.page,bob.page];
+  const errors=[];
+  let leak=false;
+  for(const page of pages){
+    page.on("response",response=>{
+      if(response.url().startsWith(base+"/api/e2ee/")&&response.status()>=400)errors.push(response.status());
+    });
+    page.on("request",req=>{
+      if([first,reply].some(value=>req.url().includes(value)||req.postData()?.includes(value)))leak=true;
+    });
+  }
+  await verifyDirectLeg(redis,alice,bob,base,url,activationId,first,true);
+  await verifyDirectLeg(redis,bob,alice,base,url,activationId,reply,false);
+  // Reload can render history before the last device lookup finishes. Stop
+  // polling on both pages before cleanup revokes either fixture device.
+  // Keep their browser contexts open for authenticated revocation checks.
+  await Promise.all(pages.map(page=>page.locator('form[aria-busy="false"] #main-chat-test-message').waitFor({timeout})));
+  await Promise.all(pages.map(page=>page.close()));
+  assert.deepEqual(errors,[],"Unexpected encrypted API error during direct delivery or reload");
+  assert.equal(leak,false);
+  console.log("PASS: bidirectional direct pilot delivery, Redis ciphertext audit, reload decryption and clean browser shutdown before revocation.");
+}
+
+async function verifyDirectLeg(redis,author,reader,base,url,activationId,sentinel,openChat){
+  const sender=author.page,recipient=reader.page;
+  if(openChat)await sender.goto(url);
+  const ready="Ready for synthetic direct pilot text.";
+  await waitText(sender,ready).catch(async error=>{
+    const category=await sender.evaluate(()=>{
+      const text=document.body.innerText;
+      return ["Conversation reserved","Compare every","Rotate","Refresh","Checking","Unable","Ready","Recover","key","session","Unavailable"].find(value=>text.includes(value))||"unknown";
+    });
+    console.error("Composer failure",category);
+    throw error;
+  });
+  await sender.getByLabel("Synthetic test message",{exact:true}).fill(sentinel);
+  const accepted=sender.waitForResponse(response=>{
+    const request=response.request();
+    return response.url()===base+"/api/e2ee/direct-messages"&&request.method()==="POST"&&request.postDataJSON().action==="send";
+  },{timeout});
+  await click(sender,"Encrypt and send pilot message");
+  const response=await accepted;
+  const receipt=await responseJson(response,202,"Direct send");
+  const send=response.request().postDataJSON();
+  assert.equal(receipt.eventId,send.eventId);
+  const room=digest(["direct",base,send.roomId,activationId]);
+  const field=digest([author.id,author.deviceId,send.eventId]);
+  const raw=await redis.hget("staging:e2ee:direct-messages:"+room,field);
+  assert.ok(raw&&!JSON.stringify(raw).includes(sentinel));
+  const stored=typeof raw==="string"?JSON.parse(raw):raw;
+  assert.ok(stored.content.ciphertext);
+  assert.equal(stored.content.ciphertext,send.content.ciphertext);
+  assert.equal(stored.content.algorithm,"m.megolm.v1.aes-sha2");
+  await recipient.goto(url);
+  await waitText(recipient,sentinel);
+  await recipient.reload();
+  await waitText(recipient,sentinel);
+}
+
 async function requestMessage(account,base,payload){
   return account.context.request.post(base+endpoint,{headers:{origin:base},data:payload,maxRedirects:0});
 }
@@ -375,6 +542,8 @@ async function runJourney(base,redis,prefix,authenticate,scenario="staging"){
     }
     await compare(alice,bob);
     await compare(bob,alice);
+    if(scenario==="cutover")return await verifyDirectPreparation(alice,bob,base,redis);
+    if(scenario==="preparation")return await verifyDirectPreparation(alice,bob,base);
     await prepare(alice);
     await rotate(alice,bob);
     const sentinel="synthetic-e2ee-"+randomUUID();
@@ -507,12 +676,14 @@ async function runJourney(base,redis,prefix,authenticate,scenario="staging"){
 // CI can only call the journey against an isolated loopback service. The
 // staging CLI above still requires the dedicated origin and read-only Redis.
 async function runLocalJourney(redis,authenticate,scenario){
-  assert.ok(["messages","sas"].includes(scenario));
+  assert.ok(["messages","sas","preparation","cutover"].includes(scenario));
   assert.equal(process.env.CHATAPP_E2EE_VALIDATE_SAS,"true");
   assert.equal(process.env.GITHUB_ACTIONS,"true");
   assert.equal(process.env.NEXTAUTH_URL,"http://localhost:3102");
-  assert.equal(process.env.REDIS_KEY_PREFIX,"ci-passkeys:");
-  return runJourney("http://localhost:3102",redis,"ci-passkeys:",authenticate,scenario);
+  const prefix=scenario==="cutover"?"staging:":"ci-passkeys:";
+  assert.equal(process.env.REDIS_KEY_PREFIX,prefix);
+  assert.equal(process.env.UPSTASH_REDIS_REST_URL,"http://127.0.0.1:8079");
+  return runJourney("http://localhost:3102",redis,prefix,authenticate,scenario);
 }
 module.exports = { auditStorage, runLocalJourney, ensureFixtures, revokeCreated };
 if (require.main === module) main().catch(error=>{

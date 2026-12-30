@@ -3,10 +3,10 @@ import {z} from "zod"
 export const chatEncryptionStatusSchema=z.object({
   chatId:z.string().min(1).max(256),
   mode:z.enum(["legacy","reserved"]),
-  encryptionActive:z.literal(false),
+  encryptionActive:z.boolean(),
   experimentAvailable:z.boolean(),
   directPilot:z.object({activationId:z.string().regex(/^[a-f0-9]{32}$/)}).strict().optional(),
-}).strict().refine(s=>!s.directPilot||(s.mode==="reserved"&&!s.experimentAvailable),"Invalid direct pilot mode")
+}).strict().refine(s=>(!s.encryptionActive||Boolean(s.directPilot))&&(!s.directPilot||(s.mode==="reserved"&&!s.experimentAvailable)),"Invalid direct pilot mode")
 export type ChatEncryptionStatus=z.infer<typeof chatEncryptionStatusSchema>
 
 export async function fetchChatEncryptionStatus(chatId:string,signal?:AbortSignal):Promise<ChatEncryptionStatus>{

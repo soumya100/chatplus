@@ -42,6 +42,11 @@ test("browser inbox validation binds both devices and reconstructs the original 
   assert.throws(()=>contract.validateDeviceInbox({events:[event],hasMore:false},"bob",own,"alice",peer,"a".repeat(64),now));
   assert.equal(contract.deviceEventRequestSchema.safeParse({...event,generation:"invalid"}).success,false);
   assert.deepEqual(contract.extractOlmEnvelope(contract.olmEventContent(envelope),peer.curve25519,own.curve25519),envelope);
+  const native = {...contract.olmEventContent(envelope), "org.matrix.msgid":"challenge-1"};
+  assert.deepEqual(contract.extractOlmEnvelope(native,peer.curve25519,own.curve25519),envelope);
+  for (const extra of [{"org.matrix.msgid":""},{"org.matrix.msgid":"x".repeat(256)},{unexpected:true}]) {
+    assert.throws(()=>contract.extractOlmEnvelope({...native,...extra},peer.curve25519,own.curve25519));
+  }
   for(const changed of [{...event,recipientDeviceId:"other-device"},{...event,senderAccountId:"other"},{...event,expiresAt:now},{...event,envelope:{...envelope,senderKey:key(3)}}]) assert.throws(()=>contract.validateDeviceInbox({events:[changed],hasMore:false},"bob",own,"alice",peer,"",now));
   assert.throws(()=>contract.validateDeviceInbox({events:[event,event],hasMore:false},"bob",own,"alice",peer,"",now));
   assert.throws(()=>contract.extractOlmEnvelope(contract.olmEventContent(envelope),peer.curve25519,key(3)));

@@ -4,7 +4,7 @@ import {rateLimit} from "@/lib/ratelimit"
 import {deviceRegistryOrigin,recentDeviceSession} from "@/lib/e2ee/device-policy"
 import {consentRequestSchema} from "@/lib/e2ee/consent-contract"
 import {processConsent} from "@/lib/e2ee/consent-store"
-import {stagingCutoverAllowed} from "@/lib/e2ee/staging-cutover-policy"
+import {stagingCutoverAllowed,productionCutoverAllowed} from "@/lib/e2ee/staging-cutover-policy"
 
 export const runtime="nodejs"
 export const dynamic="force-dynamic"
@@ -35,6 +35,7 @@ export async function POST(req:Request){
     const body=await readRequest(req).catch(()=>null)
     if(!body)return json({message:"Invalid signed consent request."},400)
     if(body.action==="commit-staging-pilot"&&!stagingCutoverAllowed(origin,session.user.id,body.peerAccountId))return json({message:"Staging cutover unavailable."},403)
+    if(body.action==="commit-production-direct"&&!productionCutoverAllowed(origin,session.user.id,body.peerAccountId))return json({message:"Direct activation unavailable."},403)
     const maintenance=body.action==="readiness-context"||body.action==="invalidate"
     if(!maintenance&&(process.env.E2EE_EXPERIMENTAL_MESSAGES_ENABLED!=="true"||process.env.E2EE_CONSENT_ENABLED!=="true"))return json({message:"Experimental consent unavailable."},403)
     if(!(await rateLimit(session.user.id,maintenance?"e2ee-readiness-maintenance":"e2ee-consent",{limit:maintenance?60:20,windowSeconds:60})).success)return json({message:"Too many requests."},429)
@@ -44,6 +45,7 @@ export async function POST(req:Request){
     if(result.status===-2)return json({message:"Consent proposal changed. Refresh consent status."},409)
     if(result.status===-3)return json({message:"Device roster changed. Compare current devices again."},409)
     if(result.status===-4)return json({message:"Conversation is reserved; activation changes are unavailable."},409)
+    if(result.status===-6)return json({message:"An existing proposal or test room still has data. Wait for it to expire before starting direct setup."},409)
     if(result.status===-5)return json({message:"Activation preparation checks no longer pass. Refresh and resolve the blockers."},409)
     if(result.status!==1)return json({message:"Consent request denied."},403)
     return json(result.body)

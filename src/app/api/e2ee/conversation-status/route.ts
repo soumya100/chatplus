@@ -32,6 +32,6 @@ export async function GET(req:Request){
       process.env.E2EE_KEY_DISTRIBUTION_ENABLED==="true"&&process.env.E2EE_DEVICE_EVENTS_ENABLED==="true"&&
       Number.isSafeInteger(session.user.authVersion)&&Number(session.user.authVersion)>=0
       ?await getDirectEncryptedRoomContext(origin,actor,peer):null
-    return json({chatId,mode:reserved?"reserved":"legacy",encryptionActive:false,experimentAvailable,...(direct?{directPilot:{activationId:direct.activationId}}:{})})
+    return json({chatId,mode:reserved?"reserved":"legacy",encryptionActive:Boolean(direct&&origin==="https://chatplus-delta.vercel.app"&&process.env.VERCEL_ENV==="production"),experimentAvailable,...(direct?{directPilot:{activationId:direct.activationId}}:{})})
   }catch{return json({message:"Conversation security status unavailable."},503)}
 }

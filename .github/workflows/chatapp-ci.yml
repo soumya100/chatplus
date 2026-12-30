@@ -237,7 +237,7 @@ jobs:
           yarn test:a11y
 
       - name: Authenticated group, community, session and passkey smoke with disposable Redis
-        timeout-minutes: 15
+        timeout-minutes: 20
         env:
           NEXTAUTH_URL: http://127.0.0.1:3101
           CHATAPP_SMOKE_URL: http://127.0.0.1:3101
@@ -281,7 +281,7 @@ jobs:
           export PASSKEYS_ENABLED=true REDIS_KEY_PREFIX=ci-passkeys:
           export E2EE_DEVICE_REGISTRY_ENABLED=true E2EE_KEY_DISTRIBUTION_ENABLED=true
           export E2EE_DEVICE_EVENTS_ENABLED=true E2EE_EXPERIMENTAL_MESSAGES_ENABLED=true
-          export E2EE_SAS_ENABLED=true CHATAPP_E2EE_VALIDATE_SAS=true
+          export E2EE_SAS_ENABLED=true CHATAPP_E2EE_VALIDATE_SAS=true E2EE_CONSENT_ENABLED=true
           export NODE_OPTIONS="--dns-result-order=ipv4first"
           CHATPLUS_TOTP_ENCRYPTION_KEY="$(openssl rand -hex 32)"
           echo "::add-mask::$CHATPLUS_TOTP_ENCRYPTION_KEY"
@@ -292,6 +292,20 @@ jobs:
           passkey_status=0
           node scripts/ci-passkeys.cjs || passkey_status=$?
           node scripts/ci-encrypted-chat.cjs
+
+          # Fresh local process and random accounts for the permanent policy.
+          # Redis is the disposable container above, never the staging service.
+          kill "$server_pid"
+          wait "$server_pid" || true
+          server_pid=""
+          export REDIS_KEY_PREFIX=staging:
+          export E2EE_DIRECT_CIPHERTEXT_PILOT_ENABLED=true E2EE_STAGING_CUTOVER_ENABLED=true
+          CHATAPP_DISPOSABLE_CI_PAIR="$(openssl rand -hex 16),$(openssl rand -hex 16)"
+          export CHATAPP_DISPOSABLE_CI_PAIR
+          node node_modules/next/dist/bin/next start --hostname 127.0.0.1 --port 3102 > "$RUNNER_TEMP/disposable-direct.log" 2>&1 &
+          server_pid=$!
+          node scripts/wait-for-server.cjs
+          node scripts/ci-encrypted-chat.cjs --disposable-direct
           test "$passkey_status" -eq 0
           exit "$chat_status"
 
@@ -843,6 +857,9 @@ jobs:
       - name: Install pinned Vercel CLI
         run: npm install --global vercel@68.0.0
 
+      - name: Preserve the tested main branch for Vercel
+        run: node scripts/production-revision.cjs prepare
+
       - name: Link Vercel project
         env:
           VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
@@ -862,3 +879,10 @@ jobs:
         env:
           VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
         run: vercel deploy --yes --prod --token="$VERCEL_TOKEN"
+
+      - name: Check production alias and Git metadata
+        env:
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
+          VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
+        run: node scripts/production-revision.cjs verify

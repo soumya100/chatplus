@@ -6,7 +6,13 @@ const { runLocalJourney } = require("./staging-e2ee-messages.cjs");
 const { assertCredentialsOrigin } = require("./staging-target.cjs");
 
 async function main(scenario) {
-  const prefix = "ci-passkeys:";
+  const direct = scenario === "cutover";
+  const prefix = direct ? "staging:" : "ci-passkeys:";
+  const pair = direct ? process.env.CHATAPP_DISPOSABLE_CI_PAIR.split(",") : [];
+  if (direct) {
+    assert.equal(pair.length, 2);
+    assert.ok(pair.every(id => /^[a-f0-9]{32}$/.test(id)) && pair[0] !== pair[1]);
+  }
   const url = "http://127.0.0.1:8079";
   assert.equal(process.env.GITHUB_ACTIONS, "true");
   assert.equal(process.env.REDIS_KEY_PREFIX, prefix);
@@ -15,7 +21,7 @@ async function main(scenario) {
   const db = new Redis({ url, token: process.env.UPSTASH_REDIS_REST_TOKEN });
   const accounts = {};
   for (const role of ["ALICE", "BOB", "OUTSIDER"]) {
-    const id = randomUUID();
+    const id = pair.shift() || randomUUID();
     const email = id + "@example.invalid";
     const password = randomBytes(24).toString("hex");
     accounts[role] = { id, email, password };
@@ -26,6 +32,7 @@ async function main(scenario) {
   await db.sadd(prefix + "user:" + ALICE.id + ":friends", BOB.id);
   await db.sadd(prefix + "user:" + BOB.id + ":friends", ALICE.id);
 
+  // Start with a legacy friendship so the UI must initialize the generation.
   async function authenticate(browser, base, role) {
     const { email, password, id } = accounts[role];
     const context = await browser.newContext({ serviceWorkers: "block" });
@@ -33,6 +40,8 @@ async function main(scenario) {
       ? route.continue() : route.abort());
     await context.routeWebSocket("**/*", socket => socket.close());
     const page = await context.newPage();
+    // Exercise sender enrollment, verification and encrypted retries on a phone-sized page.
+    if (role === "ALICE") await page.setViewportSize({ width: 360, height: 640 });
     page.on("response", response => {
       const path = new URL(response.url()).pathname;
       if (path.startsWith("/api/e2ee/") && !response.ok()) {
@@ -64,7 +73,7 @@ function report(scenario, error) {
 
 // Use fresh accounts for each scenario so a SAS failure cannot mask a message failure.
 (async () => {
-  for (const scenario of ["messages", "sas"]) {
+  for (const scenario of process.argv[2] === "--disposable-direct" ? ["cutover"] : ["messages", "sas", "preparation"]) {
     try {
       await main(scenario);
     } catch (error) {
