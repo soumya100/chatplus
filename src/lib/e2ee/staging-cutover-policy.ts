@@ -23,10 +23,25 @@ export function stagingCutoverAllowed(origin:string,actor:string,peer:string,env
   return pair.length===2&&pair.every(valid)&&pair[0]!==pair[1]&&actor!==peer&&pair.includes(actor)&&pair.includes(peer)
 }
 
+const productionOrigin="https://chatplus-delta.vercel.app"
+
+// A partial rollout or misconfigured production alias must never expose
+// staging test controls. Only new enrollment uses the reviewed pair.
+export function productionScope(origin:string|null,env:Record<string,string|undefined>=process.env){
+  return env.VERCEL_ENV==="production"||origin===productionOrigin||
+    env.NEXTAUTH_URL?.replace(/\/$/,"")===productionOrigin
+}
+
+export function canEnrollDevice(origin:string,actor:string,env:Record<string,string|undefined>=process.env){
+  if(!productionScope(origin,env))return true
+  const peer=env.E2EE_PRODUCTION_DIRECT_PAIR?.split(",").find(id=>id!==actor)
+  return !!peer&&productionCutoverAllowed(origin,actor,peer,env)
+}
+
 // Independent from the synthetic cutover. Disabling enrollment must not
 // remove reader access or unlock a conversation after commitment.
 export function productionCutoverAllowed(origin:string,actor:string,peer:string,env:Record<string,string|undefined>=process.env){
-  const canonical="https://chatplus-delta.vercel.app"
+  const canonical=productionOrigin
   if(origin!==canonical||env.NEXTAUTH_URL?.replace(/\/$/,"")!==canonical||
      env.VERCEL_ENV!=="production"||env.VERCEL_GIT_COMMIT_REF!=="main"||
      env.REDIS_KEY_PREFIX||env.CHATAPP_STAGING_CONFIRMATION||env.CHATAPP_DISPOSABLE_CI_PAIR||
