@@ -24,6 +24,8 @@ export default function EncryptionDeviceSettings() {
 
 function SessionEncryptionDeviceSettings({sessionIdentity}:{sessionIdentity:string}) {
   const [enabled, setEnabled] = useState(false)
+  const [enrollmentEnabled, setEnrollmentEnabled] = useState(false)
+  const [testRoomsEnabled, setTestRoomsEnabled] = useState(false)
   const [distributionEnabled, setDistributionEnabled] = useState(false)
   const [deviceEventsEnabled, setDeviceEventsEnabled] = useState(false)
   const [experimentalMessagesEnabled,setExperimentalMessagesEnabled]=useState(false)
@@ -65,6 +67,8 @@ function SessionEncryptionDeviceSettings({sessionIdentity}:{sessionIdentity:stri
     if (!response.ok) throw new Error(data.message || "Unable to load encryption devices.")
     if(data.enabled===true&&sasSessionIdentity(data.accountId,data.authVersion,data.authenticatedAt)!==sessionIdentity)throw new Error("Encryption session changed. Sign in again.")
     setEnabled(data.enabled === true)
+    setEnrollmentEnabled(data.enrollmentEnabled === true)
+    setTestRoomsEnabled(data.testRoomsEnabled === true)
     setDistributionEnabled(data.keyDistributionEnabled === true)
     setDeviceEventsEnabled(data.deviceEventsEnabled === true)
     setExperimentalMessagesEnabled(data.experimentalMessagesEnabled === true)
@@ -186,12 +190,12 @@ function SessionEncryptionDeviceSettings({sessionIdentity}:{sessionIdentity:stri
     } finally { setBusy(false) }
   }
 
-  async function consentAction(action:"status"|"propose"|"accept"|"cancel"|"attest"|"approve-preparation"|"commit-staging-pilot",directPreparation=false){
+  async function consentAction(action:"status"|"initialize-friendship"|"propose"|"accept"|"cancel"|"attest"|"approve-preparation"|"commit-staging-pilot"|"commit-production-direct",directPreparation=false){
     if(!consentEnabled||busy||!accountId||!localIdentity||!peer)return
     if(action!=="status"&&!consent)return
     if((action==="propose"||action==="accept"||action==="approve-preparation")&&!consentConfirmed)return
     if(action==="approve-preparation"&&(consent?.state!=="agreed"||!consent.activationPreparation?.eligible))return
-    if(action==="commit-staging-pilot"&&(!pilotConfirmed||consent?.state!=="agreed"||!consent.pilotCutover?.eligible||!consent.directPreparationId))return
+    if((action==="commit-staging-pilot"||action==="commit-production-direct")&&(!pilotConfirmed||consent?.state!=="agreed"||!consent.pilotCutover?.eligible||!consent.directPreparationId))return
     if((action==="accept"||action==="cancel")&&(!consent||consent.state==="none"))return
     setBusy(true)
     setError("")
@@ -201,6 +205,14 @@ function SessionEncryptionDeviceSettings({sessionIdentity}:{sessionIdentity:stri
       setConsent(next)
       setConsentConfirmed(false)
       setPilotConfirmed(false)
+      if(action==="initialize-friendship"){
+        setMessage("Direct setup is available. Both people must still agree. This chat is not encrypted.")
+        return
+      }
+      if(action==="commit-production-direct"&&next.state==="agreed"){
+        setMessage(next.pilotCutover?.committed?"Encrypted text activated. Open the direct chat on this device.":"Approval saved for up to two minutes. Your contact must also approve.")
+        return
+      }
       setMessage(action==="commit-staging-pilot"&&next.state==="agreed"?(next.pilotCutover?.committed?"Staging pilot reserved permanently. Open the conversation to use its synthetic ciphertext composer.":"Irreversible staging approval recorded. Waiting for the other participant."):action==="approve-preparation"&&next.state==="agreed"?(next.activationPreparation?.bothApproved?"Both participants approved the preparation snapshot. Encryption is still inactive.":"Preparation approval recorded for two minutes. Encryption is still inactive."):next.state==="agreed"?"Mutual consent recorded. Conversation encryption is not active.":action==="propose"?"Consent proposal recorded. Waiting for the other participant.":action==="cancel"?"Experimental consent withdrawn.":"Consent status refreshed.")
     }catch(cause){
       setConsent(null)
@@ -344,13 +356,14 @@ function SessionEncryptionDeviceSettings({sessionIdentity}:{sessionIdentity:stri
         <div className="flex min-w-0 items-start gap-3">
           <span className="rounded-xl bg-indigo-500/10 p-2.5 text-indigo-600 dark:text-indigo-300"><ShieldCheck size={22} aria-hidden="true"/></span>
           <div><h2 id="encryption-devices-heading" className="font-semibold text-slate-900 dark:text-white">Encryption devices</h2>
-            <p className="mt-1 text-sm text-slate-500 dark:text-zinc-400">Experimental registry · Message encryption is not active.</p></div>
+            <p className="mt-1 text-sm text-slate-500 dark:text-zinc-400">Device registration alone does not encrypt chats. Check each conversation for its status.</p></div>
         </div>
         <button type="button" disabled={busy || !loaded} onClick={() => { setError(""); void load().catch(() => setError("Unable to refresh devices.")) }} className="inline-flex min-h-[44px] items-center gap-2 rounded-xl border border-slate-200 px-3 text-xs font-semibold dark:border-zinc-700 disabled:opacity-50"><RefreshCw size={15} aria-hidden="true"/>Refresh</button>
       </div>
       {error && <p role="alert" className="text-sm text-rose-600 dark:text-rose-300">{error}</p>}
       {message && <p role="status" className="text-sm text-emerald-700 dark:text-emerald-300">{message}</p>}
       {enabled && <>
+        {enrollmentEnabled ? <>
         <p className="text-xs text-slate-500 dark:text-zinc-400">Register this browser only on a device you control. Public-key registration does not establish peer trust. Sign in again if your session is older than 10 minutes.</p>
         <form className="space-y-2 rounded-xl border border-slate-200 p-3 dark:border-zinc-700" onSubmit={event => { event.preventDefault(); void enroll() }}>
           <label htmlFor="encryption-device-name" className="block text-sm font-medium">Register this browser</label>
@@ -358,8 +371,9 @@ function SessionEncryptionDeviceSettings({sessionIdentity}:{sessionIdentity:stri
             <input id="encryption-device-name" required maxLength={64} value={name} disabled={busy} onChange={event => setName(event.target.value)} placeholder="e.g. Personal phone" className="min-w-0 flex-1 rounded-xl border border-slate-300 bg-white px-3 py-2.5 text-sm dark:border-zinc-700 dark:bg-zinc-950"/>
             <button type="submit" disabled={busy || !accountId || !name.trim()} className="min-h-[44px] rounded-xl bg-indigo-600 px-4 py-2 text-sm font-semibold text-white disabled:opacity-50">{busy ? "Working…" : "Register browser"}</button>
           </div>
-          <p className="text-xs text-slate-500 dark:text-zinc-400">Clearing browser data can permanently lose these keys. Recovery and encrypted messaging are not active.</p>
+          <p className="text-xs text-slate-500 dark:text-zinc-400">Clearing browser data can permanently lose these keys. Keep this browser available to read encrypted messages.</p>
         </form>
+        </> : <p role="status" className="text-sm">New registrations are paused. You can still manage existing devices.</p>}
         {localIdentity && <div className="space-y-2 rounded-xl border border-slate-200 p-3 dark:border-zinc-700">
           <p className="text-sm font-medium">Initial public keys</p>
           <p className="text-xs text-slate-500 dark:text-zinc-400">Publish the signed device and one-time public keys for this browser. Initial publication is explicit. When experimental key distribution is enabled, this visible settings page checks and replenishes available keys. Message encryption remains inactive.</p>
@@ -431,7 +445,9 @@ function SessionEncryptionDeviceSettings({sessionIdentity}:{sessionIdentity:stri
               <p className="text-xs font-semibold">Server preparation checks</p>
               {([
                 ["Mutual consent current",consent.readiness.mutualConsent],
-                ["Signed readiness from every device",consent.readiness.signedSessionReadiness],
+                ["Signed readiness from every device",consent.state==="agreed" && consent.directPreparationId
+                  ? consent.directSessionReadiness === true
+                  : consent.readiness.signedSessionReadiness],
                 ["Published keys for all agreed devices",consent.readiness.publishedDeviceKeys],
                 ["No legacy history in either chat ID",consent.readiness.legacyHistoryEmpty],
                 ["No pending legacy delivery",consent.readiness.legacyOutboxEmpty],
@@ -442,12 +458,25 @@ function SessionEncryptionDeviceSettings({sessionIdentity}:{sessionIdentity:stri
               <p className="text-xs text-slate-500 dark:text-zinc-400">Checks are a snapshot, not permission to activate encryption. Published keys do not prove session readiness or key receipt. The upload window excludes pre-upgrade tokens and does not prove in-flight uploads have drained. Real chat activation is unavailable.</p>
             </div>}
             <button type="button" disabled={busy} onClick={()=>void consentAction("status")} className="min-h-[44px] rounded-xl border px-3 text-sm font-medium disabled:opacity-50">Refresh consent status</button>
-            {consent && !consent.plaintextBlocked && (consent.state==="none" || (consent.state==="offered" && !consent.proposedByMe)) && <>
+            {consent && !consent.plaintextBlocked && !consent.generation &&
+              <div className="space-y-2 text-xs">
+                <p role="note">This older chat needs a one-time update before direct setup. Your messages stay unchanged and unencrypted. This step gives no consent on either person’s behalf.</p>
+                {consent.state==="none"?
+                  <button type="button" disabled={busy} onClick={()=>void consentAction("initialize-friendship")} className="min-h-[44px] rounded-xl border px-3 font-semibold disabled:opacity-50">Prepare existing friendship</button>:
+                  <p>Withdraw the current test proposal or wait for it to expire first.</p>}
+              </div>}
+            {consent && !consent.plaintextBlocked && ((consent.state==="none" && consent.generation) || (consent.state==="offered" && !consent.proposedByMe)) && <>
               <label className="flex items-start gap-2 text-sm"><input type="checkbox" checked={consentConfirmed} disabled={busy} onChange={event=>setConsentConfirmed(event.target.checked)}/>I agree to prepare encrypted messaging with the compared devices. I understand this does not activate encryption.</label>
               <button type="button" disabled={busy||!consentConfirmed||!peerDevices.length||peerDevices.some(d=>d.comparison!=="matched")} onClick={()=>void consentAction(consent.state==="none"?"propose":"accept")} className="min-h-[44px] rounded-xl bg-indigo-600 px-3 text-sm font-semibold text-white disabled:opacity-50">{consent.state==="none"?"Propose encryption":"Accept proposal"}</button>
             </>}
             {consent?.state==="agreed"&&!consent.plaintextBlocked&&consent.directPreparationId&&<div className="space-y-2 rounded-xl border p-3 dark:border-zinc-700">
               <p className="text-sm font-semibold">Separate direct-room preparation</p>
+                <ol aria-label="Direct chat setup steps" className="list-decimal space-y-1 pl-5 text-xs">
+                  <li>Both people must prepare peer sessions and exchange direct preparation keys.</li>
+                  <li>On each device, retrieve the other person’s direct preparation keys.</li>
+                  <li>Challenge each verified device. Both people must retrieve again to process challenges and once more to receive responses.</li>
+                  <li>Check direct preparation confirmations and submit signed readiness on each device. Refresh consent status after both people submit.</li>
+                </ol>
               <p className="text-xs text-slate-500">Prepare native room keys independently of the synthetic test room. All current devices must be compared. These keys do not enable live messaging.</p>
               <button type="button" disabled={busy} onClick={()=>void exchangeTestRoomKey(false,true)} className="min-h-[44px] rounded-xl border px-3 text-xs font-semibold disabled:opacity-50">Exchange direct preparation keys</button>
               <button type="button" disabled={busy} onClick={()=>void exchangeTestRoomKey(true,true)} className="min-h-[44px] rounded-xl border px-3 text-xs font-semibold disabled:opacity-50">Recover direct preparation key exchange</button>
@@ -462,17 +491,17 @@ function SessionEncryptionDeviceSettings({sessionIdentity}:{sessionIdentity:stri
               <label className="flex items-start gap-2 text-sm"><input type="checkbox" checked={consentConfirmed} disabled={busy||!consent.activationPreparation.eligible} onChange={event=>setConsentConfirmed(event.target.checked)}/>I approve this preparation snapshot only, not activation.</label>
               <button type="button" disabled={busy||!consentConfirmed||!consent.activationPreparation.eligible||consent.activationPreparation.approvedByMe} onClick={()=>void consentAction("approve-preparation")} className="min-h-[44px] rounded-xl border px-3 text-sm font-medium disabled:opacity-50">Approve preparation snapshot</button>
               {consent.pilotCutover&&<div className="space-y-2 rounded-xl border border-amber-300 p-3">
-                <p className="text-sm font-semibold">Irreversible staging-only cutover</p>
-                <p className="text-xs text-slate-500">Disposable QA accounts only. Both participants must explicitly approve this exact snapshot. Plaintext and legacy history will be permanently blocked for this pair. Pilot storage is limited to 30 days and 2,048 messages; no live user data. Older pilot records retain their original expiry.</p>
+                <p className="text-sm font-semibold">{consent.pilotCutover.production?"Turn on end-to-end encrypted text permanently":"Irreversible staging-only cutover"}</p>
+                <p className="text-xs text-slate-500">{consent.pilotCutover.production?"Both people must approve. This empty conversation will permanently reject ordinary messages and attachments. Text expires after at most 30 days. The limit is 2,048 messages. Losing browser keys can make messages unreadable.":"Disposable QA accounts only. Both participants must explicitly approve this exact snapshot. Plaintext and legacy history will be permanently blocked for this pair. Pilot storage is limited to 30 days and 2,048 messages; no live user data. Older pilot records retain their original expiry."}</p>
                 <p className="text-xs">Your cutover approval: {consent.pilotCutover.approvedByMe?"recorded":"pending"} · Peer: {consent.pilotCutover.approvedByPeer?"recorded":"pending"}</p>
-                <label className="flex items-start gap-2 text-sm"><input type="checkbox" checked={pilotConfirmed} disabled={busy||!consent.pilotCutover.eligible} onChange={event=>setPilotConfirmed(event.target.checked)}/>I explicitly approve permanently blocking plaintext for this disposable staging conversation.</label>
-                <button type="button" disabled={busy||!pilotConfirmed||!consent.pilotCutover.eligible||consent.pilotCutover.approvedByMe} onClick={()=>void consentAction("commit-staging-pilot")} className="min-h-[44px] rounded-xl border border-amber-500 px-3 text-sm font-semibold disabled:opacity-50">Approve irreversible staging cutover</button>
+                <label className="flex items-start gap-2 text-sm"><input type="checkbox" checked={pilotConfirmed} disabled={busy||!consent.pilotCutover.eligible} onChange={event=>setPilotConfirmed(event.target.checked)}/>{consent.pilotCutover.production?"I understand that this change cannot be undone. Require encrypted text for this chat.":"I explicitly approve permanently blocking plaintext for this disposable staging conversation."}</label>
+                <button type="button" disabled={busy||!pilotConfirmed||!consent.pilotCutover.eligible||consent.pilotCutover.approvedByMe} onClick={()=>void consentAction(consent.pilotCutover?.production?"commit-production-direct":"commit-staging-pilot")} className="min-h-[44px] rounded-xl border border-amber-500 px-3 text-sm font-semibold disabled:opacity-50">{consent.pilotCutover.production?"Approve permanent encryption":"Approve irreversible staging cutover"}</button>
               </div>}
             </div>}
             {consent?.state==="agreed"&&!consent.plaintextBlocked&&<div className="space-y-1"><button type="button" disabled={busy} onClick={()=>void consentAction("attest")} className="min-h-[44px] rounded-xl border px-3 text-sm font-medium disabled:opacity-50">Submit signed session readiness</button><p className="text-xs text-slate-500">After mutual consent, finish all test key exchanges on both accounts first. Then challenge every peer and sibling device and submit from each registered device. Any rotation or recovery resets readiness for both accounts. This is preparation only.</p></div>}
             {consent && consent.state!=="none" && <button type="button" disabled={busy} onClick={()=>void consentAction("cancel")} className="min-h-[44px] rounded-xl border px-3 text-sm font-medium disabled:opacity-50">Withdraw consent</button>}
           </section>}
-          {experimentalMessagesEnabled && peer && <section aria-label="Experimental encrypted test conversation" className="space-y-3 rounded-xl border border-indigo-200 bg-indigo-50/40 p-3 dark:border-indigo-900 dark:bg-indigo-950/20">
+          {testRoomsEnabled && experimentalMessagesEnabled && peer && <section aria-label="Experimental encrypted test conversation" className="space-y-3 rounded-xl border border-indigo-200 bg-indigo-50/40 p-3 dark:border-indigo-900 dark:bg-indigo-950/20">
             <p className="text-sm font-semibold">Encrypted test conversation</p>
             <p className="text-xs text-slate-600 dark:text-zinc-400">Use synthetic test text only. Exchange a test room key first; the recipient must retrieve test events before decrypting. This is not production chat encryption.</p>
             <div aria-label="Test message history" className="max-h-72 space-y-2 overflow-auto rounded-lg border border-slate-200 p-2 dark:border-zinc-700">

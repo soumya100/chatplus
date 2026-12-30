@@ -2,6 +2,7 @@ import { getServerSession } from "next-auth"
 import { authOptions } from "@/lib/auth"
 import { rateLimit } from "@/lib/ratelimit"
 import { deviceRegistryOrigin, deviceRequestSchema, recentDeviceSession } from "@/lib/e2ee/device-policy"
+import { canEnrollDevice, productionScope } from "@/lib/e2ee/staging-cutover-policy"
 import { issueDeviceChallenge, listRegisteredDevices, registerDevice, revokeDevice } from "@/lib/e2ee/device-store"
 
 export const runtime = "nodejs"
@@ -29,9 +30,17 @@ export async function GET() {
   try {
     const session = await getServerSession(authOptions)
     if (!session?.user?.id || session.user.mfaPending) return json({ message: "Unauthorized" }, 401)
-    if (!deviceRegistryOrigin()) return json({ enabled: false, devices: [] })
-    if (!(await rateLimit(session.user.id, "e2ee-device-list", { limit: 30, windowSeconds: 60 })).success) return json({ message: "Too many requests." }, 429)
-    return json({ enabled: true, accountId: session.user.id, authVersion: session.user.authVersion, authenticatedAt: session.user.authenticatedAt, keyDistributionEnabled: process.env.E2EE_KEY_DISTRIBUTION_ENABLED === "true", deviceEventsEnabled: process.env.E2EE_KEY_DISTRIBUTION_ENABLED === "true" && process.env.E2EE_DEVICE_EVENTS_ENABLED === "true", sasEnabled: process.env.E2EE_KEY_DISTRIBUTION_ENABLED === "true" && process.env.E2EE_SAS_ENABLED === "true", consentEnabled: process.env.E2EE_KEY_DISTRIBUTION_ENABLED === "true" && process.env.E2EE_DEVICE_EVENTS_ENABLED === "true" && process.env.E2EE_EXPERIMENTAL_MESSAGES_ENABLED === "true" && process.env.E2EE_CONSENT_ENABLED === "true", experimentalMessagesEnabled: process.env.E2EE_KEY_DISTRIBUTION_ENABLED === "true" && process.env.E2EE_DEVICE_EVENTS_ENABLED === "true" && process.env.E2EE_EXPERIMENTAL_MESSAGES_ENABLED === "true", devices: await listRegisteredDevices(session.user.id), encryptionActive: false })
+    const origin = deviceRegistryOrigin()
+    if (!origin) return json({ enabled: false, devices: [] })
+    // Enrollment, bilateral verification and the first direct chat refresh
+    // all recheck revocation. Allow this burst without caching trust or
+    // increasing the sustained budget of 30 directory reads per minute.
+    if (!(await rateLimit(session.user.id, "e2ee-device-list", { limit: 60, windowSeconds: 120 })).success) return json({ message: "Too many requests." }, 429)
+    const enrollmentEnabled = canEnrollDevice(origin, session.user.id)
+    const devices = await listRegisteredDevices(session.user.id)
+    // Keep registered devices readable and revocable after a release change.
+    if (!enrollmentEnabled && devices.length === 0) return json({ enabled: false, devices: [] })
+    return json({ enabled: true, enrollmentEnabled, testRoomsEnabled: !productionScope(origin), accountId: session.user.id, authVersion: session.user.authVersion, authenticatedAt: session.user.authenticatedAt, keyDistributionEnabled: process.env.E2EE_KEY_DISTRIBUTION_ENABLED === "true", deviceEventsEnabled: process.env.E2EE_KEY_DISTRIBUTION_ENABLED === "true" && process.env.E2EE_DEVICE_EVENTS_ENABLED === "true", sasEnabled: process.env.E2EE_KEY_DISTRIBUTION_ENABLED === "true" && process.env.E2EE_SAS_ENABLED === "true", consentEnabled: process.env.E2EE_KEY_DISTRIBUTION_ENABLED === "true" && process.env.E2EE_DEVICE_EVENTS_ENABLED === "true" && process.env.E2EE_EXPERIMENTAL_MESSAGES_ENABLED === "true" && process.env.E2EE_CONSENT_ENABLED === "true", experimentalMessagesEnabled: process.env.E2EE_KEY_DISTRIBUTION_ENABLED === "true" && process.env.E2EE_DEVICE_EVENTS_ENABLED === "true" && process.env.E2EE_EXPERIMENTAL_MESSAGES_ENABLED === "true", devices, encryptionActive: false })
   } catch { return json({ message: "Device registry unavailable." }, 503) }
 }
 
@@ -47,6 +56,7 @@ export async function POST(req: Request) {
     if (!(await rateLimit(userId, "e2ee-device-mutation", { limit: 20, windowSeconds: 900 })).success) return json({ message: "Too many requests." }, 429)
     const body = await readRequest(req).catch(() => null)
     if (!body) return json({ message: "Invalid request." }, 400)
+    if (body.action !== "revoke" && !canEnrollDevice(origin, userId)) return json({ message: "Device enrollment unavailable." }, 403)
     if (body.action === "challenge") return json(await issueDeviceChallenge(userId, authVersion, origin, body.device), 201)
     if (body.action === "register") {
       const result = await registerDevice(userId, authVersion, origin, body.challengeId, body.signature)

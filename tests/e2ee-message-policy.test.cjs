@@ -91,6 +91,7 @@ test("experimental message route publishes only after new durable send and never
       "@/lib/auth":{authOptions:{}},
       "@/lib/ratelimit":{rateLimit:async()=>({success:true})},
       "@/lib/e2ee/device-policy":{deviceRegistryOrigin:()=>"https://fixture.example"},
+      "@/lib/e2ee/staging-cutover-policy":load("src/lib/e2ee/staging-cutover-policy.ts"),
       "@/lib/e2ee/message-contract":c,
       "@/lib/e2ee/message-store":{getExperimentalRoomContext:async(_o,_a,peer)=>roomAllowed?{peerAccountId:peer,generation:"",roomId:request.roomId}:null,processExperimentalMessage:async(_a,_v,_o,body)=>{commits++;return {status,body:body.action==="send"?{eventId,sequence:1,duplicate}:{events:[],nextAfter:0,hasMore:false}}}},
       "@/lib/e2ee/wakeup-contract":w,
@@ -98,6 +99,15 @@ test("experimental message route publishes only after new durable send and never
     });
     const post=body=>route.POST(new Request("https://fixture.example/api/e2ee/experimental-messages",{method:"POST",headers:{"Content-Type":"application/json",origin:"https://fixture.example"},body:JSON.stringify(body)}));
     const get=peer=>route.GET(new Request("https://fixture.example/api/e2ee/experimental-messages?peerAccountId="+peer));
+    const previousEnv=process.env.VERCEL_ENV;
+    try{
+      process.env.VERCEL_ENV="production";
+      assert.equal((await get("bob")).status,200);
+      assert.equal((await post(request)).status,403);
+      assert.equal(commits,0);
+    }finally{
+      if(previousEnv===undefined)delete process.env.VERCEL_ENV;else process.env.VERCEL_ENV=previousEnv;
+    }
     assert.equal((await get("bob")).status,200);
     assert.equal((await get("alice")).status,400);
     roomAllowed=false;

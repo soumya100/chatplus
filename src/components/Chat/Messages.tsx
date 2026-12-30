@@ -316,8 +316,10 @@ const Messages: FC<MessagesProps> = ({
   const touchStartX = useRef<number>(0)
   const touchStartY = useRef<number>(0)
   const isHorizontalGesture = useRef<boolean | null>(null)
-  const scrollDownRef = useRef<HTMLDivElement | null>(null)
-  const isInitialMount = useRef<boolean>(true)
+  const history = useRef<HTMLDivElement>(null)
+  const followingLatest = useRef(true)
+  const latestId = messages[0]?.clientRequestId || messages[0]?.id
+  const latestSender = messages[0]?.senderId
   const isGroupChat = chatId.startsWith('group--')
 
   const scrollToMessage = (targetMessageId: string) => {
@@ -378,27 +380,19 @@ const Messages: FC<MessagesProps> = ({
     }
   }
 
-  const scrollToBottom = (behavior: ScrollBehavior = 'auto') => {
-    const el = document.getElementById('messages')
-    if (el) {
-      el.scrollTo({ top: 0, behavior })
-    } else if (scrollDownRef.current) {
-      scrollDownRef.current.scrollIntoView({ behavior, block: 'nearest', inline: 'nearest' })
-    }
-  }
-
-  // Auto-scroll on mount and on new messages
+  // In a reversed column the newest end is zero. Loading older pages changes
+  // the count but not the newest id, and must never jump back to the composer.
   useEffect(() => {
-    if (isInitialMount.current) {
-      scrollToBottom('auto')
-      isInitialMount.current = false
-    }
-  }, [])
+    followingLatest.current = true
+    if (history.current) history.current.scrollTop = 0
+  }, [chatId])
 
-  // Auto-scroll on latest message sent or received
   useEffect(() => {
-    scrollToBottom('smooth')
-  }, [messages.length])
+    if (history.current && (followingLatest.current || latestSender === sessionId)) {
+      history.current.scrollTop = 0
+      followingLatest.current = true
+    }
+  }, [latestId, latestSender, sessionId])
 
   // Mark conversation as read whenever chatId changes or messages from partner arrive
   useEffect(() => {
@@ -458,7 +452,6 @@ const Messages: FC<MessagesProps> = ({
         }
         return [incoming, ...prev]
       })
-      scrollToBottom('smooth')
     }
 
     // Message edited
@@ -665,13 +658,15 @@ const Messages: FC<MessagesProps> = ({
 
   return (
     <div
+      ref={history}
+      onScroll={event => { followingLatest.current = Math.abs(event.currentTarget.scrollTop) < 48 }}
       id='messages'
       role='log'
       aria-label='Chat message history'
       aria-live='polite'
       className='flex min-h-0 min-w-0 flex-1 flex-col-reverse gap-4 p-4 overflow-y-auto overscroll-contain overflow-x-hidden scrollbar-thumb-blue scrollbar-thumb-rounded scrollbar-track-blue-lighter scrollbar-w-2 scrolling-touch'
     >
-      <div ref={scrollDownRef} />
+
 
       {/* Typing Bubble */}
       {isPartnerTyping && (
@@ -732,8 +727,13 @@ const Messages: FC<MessagesProps> = ({
             onDoubleClick={message.isDeleted ? undefined : () => onReplyToMessage?.(message)}
             onTouchStart={message.isDeleted ? undefined : (e) => handleTouchStart(message.id, e)}
             onTouchMove={message.isDeleted ? undefined : (e) => handleTouchMove(message.id, e)}
+            onTouchCancel={() => {
+              setSwipingMessageId(null)
+              setSwipeOffset(0)
+              isHorizontalGesture.current = null
+            }}
             onTouchEnd={message.isDeleted ? undefined : () => handleTouchEnd(message)}
-            className={cn('group relative transition-all duration-200 select-text', {
+            className={cn('group relative shrink-0 transition-all duration-200 select-text', {
               'ring-2 ring-yellow-400/80 rounded-2xl p-1 bg-yellow-50/20': isMatch,
               'ring-2 ring-indigo-500 rounded-2xl p-1 bg-indigo-50/30 dark:bg-indigo-950/30':
                 jumpHighlightId === message.id,

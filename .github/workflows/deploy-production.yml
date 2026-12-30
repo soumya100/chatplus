@@ -63,6 +63,9 @@ jobs:
         # to npm at deploy time with production credentials in reach.
         run: npm install --global vercel@68.0.0
 
+      - name: Preserve the tested main branch for Vercel
+        run: node scripts/production-revision.cjs prepare
+
       - name: Link Vercel project
         env:
           VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
@@ -96,6 +99,13 @@ jobs:
             echo "::error::Vercel did not confirm the expected production alias"
             exit 1
           }
+
+      - name: Check production alias and Git metadata
+        env:
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
+          VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
+        run: node scripts/production-revision.cjs verify
 
       - name: Verify deployed application
         env:
