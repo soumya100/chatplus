@@ -4,7 +4,7 @@ import {rateLimit} from "@/lib/ratelimit"
 import {deviceRegistryOrigin,recentDeviceSession} from "@/lib/e2ee/device-policy"
 import {consentRequestSchema} from "@/lib/e2ee/consent-contract"
 import {processConsent} from "@/lib/e2ee/consent-store"
-import {stagingCutoverAllowed,productionCutoverAllowed} from "@/lib/e2ee/staging-cutover-policy"
+import {stagingCutoverAllowed,productionCutoverAllowed,productionScope} from "@/lib/e2ee/staging-cutover-policy"
 
 export const runtime="nodejs"
 export const dynamic="force-dynamic"
@@ -37,6 +37,9 @@ export async function POST(req:Request){
     if(body.action==="commit-staging-pilot"&&!stagingCutoverAllowed(origin,session.user.id,body.peerAccountId))return json({message:"Staging cutover unavailable."},403)
     if(body.action==="commit-production-direct"&&!productionCutoverAllowed(origin,session.user.id,body.peerAccountId))return json({message:"Direct activation unavailable."},403)
     const maintenance=body.action==="readiness-context"||body.action==="invalidate"
+    // Closing enrollment still permits withdrawal and existing-room maintenance.
+    if(productionScope(origin)&&!maintenance&&body.action!=="cancel"&&body.action!=="status"&&
+      !productionCutoverAllowed(origin,session.user.id,body.peerAccountId))return json({message:"Direct setup unavailable."},403)
     if(!maintenance&&(process.env.E2EE_EXPERIMENTAL_MESSAGES_ENABLED!=="true"||process.env.E2EE_CONSENT_ENABLED!=="true"))return json({message:"Experimental consent unavailable."},403)
     if(!(await rateLimit(session.user.id,maintenance?"e2ee-readiness-maintenance":"e2ee-consent",{limit:maintenance?60:20,windowSeconds:60})).success)return json({message:"Too many requests."},429)
     if(!maintenance&&body.action!=="status"&&!recentDeviceSession(session.user))return json({message:"Sign in again before changing experimental consent."},403)
