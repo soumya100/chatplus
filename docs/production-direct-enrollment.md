@@ -13,3 +13,9 @@ Use dedicated QA accounts first. Enroll browsers, confirm device identities inde
 Only empty direct chats qualify. Existing history, pending delivery or an active upload can prevent activation. Never clear messages or queues to force eligibility. Attachments and group chat are outside this path. Text lasts up to 30 days with a limit of 2,048 messages. Loss of browser keys can cause permanent loss of access.
 
 To stop new enrollment turn off E2EE_PRODUCTION_DIRECT_ENABLED. Leave reader, device and delivery services running. Committed policies remain permanent. Never remove the policy or roll back to a build unaware of the plaintext block.
+
+## Verify setup scope
+
+After the reviewed build is deployed, the two approved accounts should see **Set up encrypted text** in their direct chat. The chat stays labeled **Not end-to-end encrypted** during preparation. Existing history, uploads or queues can still block final activation. Other chats should show **Why?** and no test composer. Production rejects synthetic test messages.
+
+On a revision change, new device enrollment and approvals pause until the new revision has been reviewed. Keep the device registry, key transport and direct message services available. Check that previously enrolled users can read their activated chat and revoke a device. Changing the approved pair does not revoke any device or undo an activation.

@@ -24,6 +24,8 @@ export default function EncryptionDeviceSettings() {
 
 function SessionEncryptionDeviceSettings({sessionIdentity}:{sessionIdentity:string}) {
   const [enabled, setEnabled] = useState(false)
+  const [enrollmentEnabled, setEnrollmentEnabled] = useState(false)
+  const [testRoomsEnabled, setTestRoomsEnabled] = useState(false)
   const [distributionEnabled, setDistributionEnabled] = useState(false)
   const [deviceEventsEnabled, setDeviceEventsEnabled] = useState(false)
   const [experimentalMessagesEnabled,setExperimentalMessagesEnabled]=useState(false)
@@ -65,6 +67,8 @@ function SessionEncryptionDeviceSettings({sessionIdentity}:{sessionIdentity:stri
     if (!response.ok) throw new Error(data.message || "Unable to load encryption devices.")
     if(data.enabled===true&&sasSessionIdentity(data.accountId,data.authVersion,data.authenticatedAt)!==sessionIdentity)throw new Error("Encryption session changed. Sign in again.")
     setEnabled(data.enabled === true)
+    setEnrollmentEnabled(data.enrollmentEnabled === true)
+    setTestRoomsEnabled(data.testRoomsEnabled === true)
     setDistributionEnabled(data.keyDistributionEnabled === true)
     setDeviceEventsEnabled(data.deviceEventsEnabled === true)
     setExperimentalMessagesEnabled(data.experimentalMessagesEnabled === true)
@@ -359,6 +363,7 @@ function SessionEncryptionDeviceSettings({sessionIdentity}:{sessionIdentity:stri
       {error && <p role="alert" className="text-sm text-rose-600 dark:text-rose-300">{error}</p>}
       {message && <p role="status" className="text-sm text-emerald-700 dark:text-emerald-300">{message}</p>}
       {enabled && <>
+        {enrollmentEnabled ? <>
         <p className="text-xs text-slate-500 dark:text-zinc-400">Register this browser only on a device you control. Public-key registration does not establish peer trust. Sign in again if your session is older than 10 minutes.</p>
         <form className="space-y-2 rounded-xl border border-slate-200 p-3 dark:border-zinc-700" onSubmit={event => { event.preventDefault(); void enroll() }}>
           <label htmlFor="encryption-device-name" className="block text-sm font-medium">Register this browser</label>
@@ -366,8 +371,9 @@ function SessionEncryptionDeviceSettings({sessionIdentity}:{sessionIdentity:stri
             <input id="encryption-device-name" required maxLength={64} value={name} disabled={busy} onChange={event => setName(event.target.value)} placeholder="e.g. Personal phone" className="min-w-0 flex-1 rounded-xl border border-slate-300 bg-white px-3 py-2.5 text-sm dark:border-zinc-700 dark:bg-zinc-950"/>
             <button type="submit" disabled={busy || !accountId || !name.trim()} className="min-h-[44px] rounded-xl bg-indigo-600 px-4 py-2 text-sm font-semibold text-white disabled:opacity-50">{busy ? "Working…" : "Register browser"}</button>
           </div>
-          <p className="text-xs text-slate-500 dark:text-zinc-400">Clearing browser data can permanently lose these keys. Recovery and encrypted messaging are not active.</p>
+          <p className="text-xs text-slate-500 dark:text-zinc-400">Clearing browser data can permanently lose these keys. Keep this browser available to read encrypted messages.</p>
         </form>
+        </> : <p role="status" className="text-sm">New registrations are paused. You can still manage existing devices.</p>}
         {localIdentity && <div className="space-y-2 rounded-xl border border-slate-200 p-3 dark:border-zinc-700">
           <p className="text-sm font-medium">Initial public keys</p>
           <p className="text-xs text-slate-500 dark:text-zinc-400">Publish the signed device and one-time public keys for this browser. Initial publication is explicit. When experimental key distribution is enabled, this visible settings page checks and replenishes available keys. Message encryption remains inactive.</p>
@@ -495,7 +501,7 @@ function SessionEncryptionDeviceSettings({sessionIdentity}:{sessionIdentity:stri
             {consent?.state==="agreed"&&!consent.plaintextBlocked&&<div className="space-y-1"><button type="button" disabled={busy} onClick={()=>void consentAction("attest")} className="min-h-[44px] rounded-xl border px-3 text-sm font-medium disabled:opacity-50">Submit signed session readiness</button><p className="text-xs text-slate-500">After mutual consent, finish all test key exchanges on both accounts first. Then challenge every peer and sibling device and submit from each registered device. Any rotation or recovery resets readiness for both accounts. This is preparation only.</p></div>}
             {consent && consent.state!=="none" && <button type="button" disabled={busy} onClick={()=>void consentAction("cancel")} className="min-h-[44px] rounded-xl border px-3 text-sm font-medium disabled:opacity-50">Withdraw consent</button>}
           </section>}
-          {experimentalMessagesEnabled && peer && <section aria-label="Experimental encrypted test conversation" className="space-y-3 rounded-xl border border-indigo-200 bg-indigo-50/40 p-3 dark:border-indigo-900 dark:bg-indigo-950/20">
+          {testRoomsEnabled && experimentalMessagesEnabled && peer && <section aria-label="Experimental encrypted test conversation" className="space-y-3 rounded-xl border border-indigo-200 bg-indigo-50/40 p-3 dark:border-indigo-900 dark:bg-indigo-950/20">
             <p className="text-sm font-semibold">Encrypted test conversation</p>
             <p className="text-xs text-slate-600 dark:text-zinc-400">Use synthetic test text only. Exchange a test room key first; the recipient must retrieve test events before decrypting. This is not production chat encryption.</p>
             <div aria-label="Test message history" className="max-h-72 space-y-2 overflow-auto rounded-lg border border-slate-200 p-2 dark:border-zinc-700">
