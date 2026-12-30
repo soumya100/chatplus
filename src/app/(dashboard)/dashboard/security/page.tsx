@@ -171,6 +171,13 @@ export default function SecurityPage() {
         </section>
       )}
 
+      <section id="message-encryption" aria-labelledby="message-encryption-title" className="scroll-mt-4 rounded-2xl border border-slate-200 bg-white p-5 dark:border-zinc-800 dark:bg-zinc-900">
+        <h2 id="message-encryption-title" className="font-semibold">Message encryption</h2>
+        <p className="mt-2 text-sm text-slate-700 dark:text-slate-300">
+          End-to-end encryption is unavailable for regular chats. The server can read messages in these chats.
+          Passkeys and two-step verification protect sign-in only. There is no device setting that turns on encryption for these messages.
+        </p>
+      </section>
       {recoveryCodes.length === 0 && <><PasskeySettings /><EncryptionDeviceSettings /></>}
 
       <section className="rounded-2xl border border-slate-200 bg-white p-5 dark:border-zinc-800 dark:bg-zinc-900">

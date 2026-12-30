@@ -26,6 +26,11 @@ test("consent proof binds account, exact offer, action, roster and session",()=>
   const signature=sign(null,Buffer.from(c.consentStatement(origin,"alice",2,req)),privateKey).toString("base64").replace(/=+$/,"");
   const signed=c.consentRequestSchema.parse({...req,signature});
   assert.equal(p.verifyConsent(origin,"alice",2,signed,own,now),true);
+  const init={action:"initialize-friendship",deviceId:own.deviceId,peerAccountId:"bob",generation:"",timestamp:now,nonce:"e".repeat(64)};
+  const proof=c.consentRequestSchema.parse({...init,signature:sign(null,Buffer.from(c.consentStatement(origin,"alice",2,init)),privateKey).toString("base64").replace(/=+$/,"")});
+  assert.equal(p.verifyConsent(origin,"alice",2,proof,own,now),true);
+  assert.equal(p.verifyConsent(origin,"alice",2,{...proof,action:"status"},own,now),false);
+  assert.equal(c.consentRequestSchema.safeParse({...proof,generation:"c".repeat(64)}).success,false);
   for(const changed of [{...signed,generation:"a".repeat(64)},{...signed,action:"accept"},{...signed,offerId:"c".repeat(32)},{...signed,peerAccountId:"charlie"},{...signed,peerRoster:[{...signed.peerRoster[0],curve25519:key(4)}]}])assert.equal(p.verifyConsent(origin,"alice",2,changed,own,now),false);
   assert.equal(p.verifyConsent(origin,"alice",3,signed,own,now),false);
   assert.equal(p.verifyConsent(origin,"alice",2,signed,{...own,revokedAt:now},now),false);
@@ -135,6 +140,18 @@ test("staging cutover is explicit, account-pair restricted and never authorized 
   for(const flag of ["E2EE_DEVICE_REGISTRY_ENABLED","E2EE_KEY_DISTRIBUTION_ENABLED","E2EE_DEVICE_EVENTS_ENABLED","E2EE_EXPERIMENTAL_MESSAGES_ENABLED","E2EE_CONSENT_ENABLED","E2EE_DIRECT_CIPHERTEXT_PILOT_ENABLED","E2EE_STAGING_CUTOVER_ENABLED"])env[flag]="true";
   assert.equal(allowed(origin,"alice","bob",env),true);
   assert.equal(allowed(origin,"bob","alice",env),true);
+  const local="http://localhost:3102",a="a".repeat(32),b="b".repeat(32);
+  const ci={...env,VERCEL_ENV:undefined,VERCEL_GIT_COMMIT_REF:undefined,CHATAPP_STAGING_CONFIRMATION:undefined,
+    E2EE_STAGING_CUTOVER_PAIR:undefined,GITHUB_ACTIONS:"true",GITHUB_REPOSITORY:"soumya100/chatplus",
+    NEXTAUTH_URL:local,UPSTASH_REDIS_REST_URL:"http://127.0.0.1:8079",CHATAPP_DISPOSABLE_CI_PAIR:a+","+b};
+  assert.equal(allowed(local,a,b,ci),true);
+  assert.equal(allowed(origin,a,b,ci),false);
+  assert.equal(allowed(local,a,"c".repeat(32),ci),false);
+  for(const change of [{VERCEL_ENV:"preview"},{VERCEL_ENV:"production"},{VERCEL:"1"},{VERCEL_URL:"example.invalid"},
+    {GITHUB_ACTIONS:undefined},{GITHUB_REPOSITORY:"another/repo"},{NEXTAUTH_URL:origin},{UPSTASH_REDIS_REST_URL:"https://example.invalid"},
+    {REDIS_KEY_PREFIX:""},{CHATAPP_STAGING_CONFIRMATION:"staging-only"},{E2EE_STAGING_CUTOVER_PAIR:a+","+b},{E2EE_CONSENT_ENABLED:"false"}]){
+    assert.equal(allowed(local,a,b,{...ci,...change}),false);
+  }
   for(const change of [{REDIS_KEY_PREFIX:""},{VERCEL_ENV:"production"},{VERCEL_GIT_COMMIT_REF:"main"},{CHATAPP_STAGING_CONFIRMATION:""},{E2EE_STAGING_CUTOVER_ENABLED:"false"},{E2EE_DIRECT_CIPHERTEXT_PILOT_ENABLED:"false"},{E2EE_STAGING_CUTOVER_PAIR:"alice,bob,charlie"},{E2EE_STAGING_CUTOVER_PAIR:"alice,alice"}])assert.equal(allowed(origin,"alice","bob",{...env,...change}),false);
   assert.equal(allowed(origin,"alice","charlie",env),false);
   assert.equal(allowed("https://chatplus.vercel.app","alice","bob",env),false);
@@ -144,8 +161,66 @@ test("staging cutover is explicit, account-pair restricted and never authorized 
   const now=Date.now(),request={action:"commit-staging-pilot",deviceId:own.deviceId,peerAccountId:"bob",generation:"a".repeat(64),timestamp:now,nonce:"b".repeat(64),offerId:"c".repeat(32),activationRevision:"d".repeat(32),directPreparationId:"e".repeat(32)};
   const signed=c.consentRequestSchema.parse({...request,signature:sign(null,Buffer.from(c.consentStatement(origin,"alice",2,request)),privateKey).toString("base64").replace(/=+$/,"")});
   assert.equal(p.verifyConsent(origin,"alice",2,signed,own,now),true);
+  assert.equal(p.verifyConsent(origin,"alice",2,{...signed,action:"commit-production-direct"},own,now),false);
+  const live={...request,action:"commit-production-direct"};
+  const liveOrigin="https://chatplus-delta.vercel.app";
+  const approved=c.consentRequestSchema.parse({...live,signature:sign(null,Buffer.from(c.consentStatement(liveOrigin,"alice",2,live)),privateKey).toString("base64").replace(/=+$/,"")});
+  assert.equal(p.verifyConsent(liveOrigin,"alice",2,approved,own,now),true);
+  assert.equal(p.verifyConsent(liveOrigin,"alice",2,{...approved,action:"commit-staging-pilot"},own,now),false);
   assert.equal(p.verifyConsent(origin,"alice",2,{...signed,action:"approve-preparation"},own,now),false);
   assert.equal(p.verifyConsent(origin,"alice",2,{...signed,directPreparationId:"f".repeat(32)},own,now),false);
   assert.equal(p.verifyConsent(origin,"alice",2,{...signed,activationRevision:"f".repeat(32)},own,now),false);
   assert.equal(c.consentRequestSchema.safeParse({...signed,directPreparationId:undefined}).success,false);
+});
+
+test("production activation requires exact reviewed main, origin, pair and every prerequisite",()=>{
+  const {productionCutoverAllowed:allowed}=load("src/lib/e2ee/staging-cutover-policy.ts");
+  const origin="https://chatplus-delta.vercel.app",sha="a".repeat(40);
+  const env={NEXTAUTH_URL:origin,VERCEL_ENV:"production",VERCEL_GIT_COMMIT_REF:"main",VERCEL_GIT_COMMIT_SHA:sha,
+    E2EE_DIRECT_REVIEWED_SHA:sha,E2EE_PRODUCTION_DIRECT_PAIR:"alice,bob"};
+  const flags=["DEVICE_REGISTRY","KEY_DISTRIBUTION","DEVICE_EVENTS","EXPERIMENTAL_MESSAGES","CONSENT","DIRECT_CIPHERTEXT_PILOT","SAS","PRODUCTION_DIRECT"].map(x=>"E2EE_"+x+"_ENABLED");
+  for(const flag of flags)env[flag]="true";
+  assert.ok(allowed(origin,"alice","bob",env)&&allowed(origin,"bob","alice",env));
+  assert.equal(allowed(origin,"alice","other",env),false);
+  assert.equal(allowed("http://localhost:3102","alice","bob",env),false);
+  for(const change of [...flags.map(key=>({[key]:"false"})),{REDIS_KEY_PREFIX:"staging:"},{VERCEL_ENV:"preview"},{VERCEL_GIT_COMMIT_REF:"staging"},
+    {VERCEL_GIT_COMMIT_REF:"HEAD"},{VERCEL_GIT_COMMIT_REF:undefined},{E2EE_DIRECT_REVIEWED_SHA:undefined},{VERCEL_GIT_COMMIT_SHA:"b".repeat(40)},{E2EE_PRODUCTION_DIRECT_PAIR:"alice,bob,eve"},
+    {CHATAPP_DISPOSABLE_CI_PAIR:"alice,bob"},{E2EE_STAGING_CUTOVER_ENABLED:"true"}])
+    assert.equal(allowed(origin,"alice","bob",{...env,...change}),false);
+});
+
+test("only an authenticated reserved production conversation with a validated room can report active",async()=>{
+  const prior=process.env.VERCEL_ENV;
+  let reserved=false,room=null,origin="https://chatplus-delta.vercel.app";
+  const flags=["E2EE_DIRECT_CIPHERTEXT_PILOT_ENABLED","E2EE_KEY_DISTRIBUTION_ENABLED","E2EE_DEVICE_EVENTS_ENABLED"];
+  const saved=flags.map(key=>process.env[key]);
+  const {GET}=load("src/app/api/e2ee/conversation-status/route.ts",{
+    "next-auth":{getServerSession:async()=>({user:{id:"alice",authVersion:1}})},
+    "@/lib/auth":{authOptions:{}}, "@/lib/db":{db:{exists:async()=>reserved}},
+    "@/lib/chat-access":{hasCurrentChatAccess:async()=>true},
+    "@/lib/e2ee/conversation-policy":{conversationPolicyKey:id=>id},
+    "@/lib/e2ee/device-policy":{deviceRegistryOrigin:()=>origin},
+    "@/lib/ratelimit":{rateLimit:async()=>({success:true})},
+    "@/lib/e2ee/message-store":{getDirectEncryptedRoomContext:async()=>room}
+  });
+  const {chatEncryptionStatusSchema:schema}=load("src/lib/e2ee/chat-status-contract.ts");
+  const read=async()=>schema.parse(await (await GET(new Request(origin+"/api/e2ee/conversation-status?chatId=alice--bob"))).json());
+  try{
+    for(const flag of flags)process.env[flag]="true";
+    process.env.VERCEL_ENV="production";
+    const legacy=await read();
+    assert.equal(legacy.encryptionActive,false);
+    assert.equal(schema.safeParse({...legacy,encryptionActive:true}).success,false);
+    reserved=true;
+    assert.equal((await read()).encryptionActive,false);
+    room={activationId:"a".repeat(32)};
+    assert.equal((await read()).encryptionActive,true);
+    process.env.VERCEL_ENV="preview";
+    assert.equal((await read()).encryptionActive,false);
+    process.env.VERCEL_ENV="production";
+    origin="https://other.example";
+    assert.equal((await read()).encryptionActive,false);
+  }finally{
+    [...flags,"VERCEL_ENV"].forEach((key,i)=>{const old=[...saved,prior][i];if(old===undefined)delete process.env[key];else process.env[key]=old});
+  }
 });
