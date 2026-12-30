@@ -200,6 +200,7 @@ test("only an authenticated reserved production conversation with a validated ro
     "@/lib/chat-access":{hasCurrentChatAccess:async()=>true},
     "@/lib/e2ee/conversation-policy":{conversationPolicyKey:id=>id},
     "@/lib/e2ee/device-policy":{deviceRegistryOrigin:()=>origin},
+    "@/lib/e2ee/staging-cutover-policy":load("src/lib/e2ee/staging-cutover-policy.ts"),
     "@/lib/ratelimit":{rateLimit:async()=>({success:true})},
     "@/lib/e2ee/message-store":{getDirectEncryptedRoomContext:async()=>room}
   });
@@ -210,6 +211,10 @@ test("only an authenticated reserved production conversation with a validated ro
     process.env.VERCEL_ENV="production";
     const legacy=await read();
     assert.equal(legacy.encryptionActive,false);
+    assert.equal(legacy.experimentAvailable,false);
+    assert.equal(legacy.directSetupAvailable,undefined);
+    assert.equal(schema.safeParse({...legacy,directSetupAvailable:true,experimentAvailable:true}).success,false);
+    assert.equal(schema.safeParse({...legacy,directSetupAvailable:true,mode:"reserved"}).success,false);
     assert.equal(schema.safeParse({...legacy,encryptionActive:true}).success,false);
     reserved=true;
     assert.equal((await read()).encryptionActive,false);

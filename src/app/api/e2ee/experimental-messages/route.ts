@@ -2,6 +2,7 @@ import { getServerSession } from "next-auth"
 import { authOptions } from "@/lib/auth"
 import { rateLimit } from "@/lib/ratelimit"
 import { deviceRegistryOrigin } from "@/lib/e2ee/device-policy"
+import { productionScope } from "@/lib/e2ee/staging-cutover-policy"
 import { experimentalMessageRequestSchema } from "@/lib/e2ee/message-contract"
 import { getExperimentalRoomContext, processExperimentalMessage } from "@/lib/e2ee/message-store"
 import { pusherServer } from "@/lib/pusher"
@@ -49,7 +50,9 @@ export async function POST(req:Request){
     const session=await getServerSession(authOptions)
     if(!session?.user?.id||session.user.mfaPending) return json({message:"Unauthorized"},401)
     const origin=deviceRegistryOrigin()
-    if(!origin||process.env.E2EE_KEY_DISTRIBUTION_ENABLED!=="true"||process.env.E2EE_DEVICE_EVENTS_ENABLED!=="true"||
+    // GET supplies the friendship context needed for direct keys. The test
+    // room POST is separate from delivery into an activated direct room.
+    if(!origin||productionScope(origin)||process.env.E2EE_KEY_DISTRIBUTION_ENABLED!=="true"||process.env.E2EE_DEVICE_EVENTS_ENABLED!=="true"||
        process.env.E2EE_EXPERIMENTAL_MESSAGES_ENABLED!=="true"||req.headers.get("origin")!==origin||
        !Number.isSafeInteger(session.user.authVersion)||Number(session.user.authVersion)<0) return json({message:"Experimental messaging unavailable."},403)
     if(!(await rateLimit(session.user.id,"e2ee-experimental-messages",{limit:60,windowSeconds:60})).success) return json({message:"Too many requests."},429)
