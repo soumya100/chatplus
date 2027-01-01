@@ -11,8 +11,8 @@ const compile = input => ts.transpileModule(input, {
 }).outputText
 const browser = compile(source + `
   export { directSessionKey, directSessionEntry, requireDirectSession }
-  withRegisteredBrowser = async (_, fn) => fn("scope", f.local, f.devices, f.machine, 1)
-  matchedDiagnosticDevice = async () => ({peer: f.peer, user: "user", context: f.room})
+  withRegisteredBrowser = async (_, fn) => fn("scope", f.local, f.devices, f.machine, 1, 0, async () => ({machine: f.machine, commit: entries => f.commit(entries)}), f.priorBefore)
+  matchedDiagnosticDevice = async () => ({peer: f.peer, device: {free() {}}, user: "user", context: f.room})
   queryPeer = async () => ({context: f.room, devices: [f.peer], user: "user"})
   directPreparationContext = activeDirectRoomContext = experimentalRoomContext = async () => f.room
   eventRequest = async (...args) => f.request(args[8])
@@ -40,7 +40,7 @@ function setup() {
     encryptionInfo = {senderCurve25519Key: peer.curve25519}
     rawEvent = JSON.stringify(f.incoming)
   }
-  const sdk = {UserId: class {}, DecryptedToDeviceEvent, DeviceLists: class {}, RoomId: class {}, DecryptionSettings: class {}, TrustRequirement: {}}
+  const sdk = {DeviceKeyId: class {}, UserId: class {}, DecryptedToDeviceEvent, DeviceLists: class {}, RoomId: class {}, DecryptionSettings: class {}, TrustRequirement: {}}
   const modules = {
     "@matrix-org/matrix-sdk-crypto-wasm": sdk,
     "./device-event-contract": {...deviceContract, validateDeviceInbox: x => x, olmEventContent: () => ({})},
@@ -65,7 +65,7 @@ function setup() {
       receiveSyncChangesMsc4186() { f.imports++; return [new DecryptedToDeviceEvent()] },
       decryptRoomEvent() {
         f.reads++
-        const outgoing = message.senderAccountId === "local"
+        const outgoing = message.senderAccountId === (f.actor || "local")
         const sender = outgoing && message.senderDeviceId === local.deviceId ? local : peer
         return {sender: outgoing ? "@u_scope:chatplus.invalid" : "user", senderDevice: sender.deviceId, senderCurve25519Key: sender.curve25519,
           senderClaimedEd25519Key: sender.ed25519, event: JSON.stringify({type: "m.room.message", content: {body: "fixture"}})}
@@ -73,7 +73,7 @@ function setup() {
     },
   }
   const api = {}
-  new Function("exports", "require", "f", browser)(api, name => modules[name] || {}, f)
+  new Function("exports", "require", "f", "location", browser)(api, name => modules[name] || {}, f, {origin:"https://fixture.invalid"})
   f.api = api
   f.receive = (prepare = false) => api.receiveDeviceProbes("local", "peer", peer.deviceId, false, undefined, prepare, prepare ? undefined : room.activationId)
   f.page = async () => (await api.readDirectMessagePage("local", "peer", room.activationId, 0)).messages[0]
@@ -174,4 +174,67 @@ test("a peer with the same device ID as this browser still requires a receipt", 
   assert.equal(f.reads, 0)
   await f.receive()
   assert.equal((await f.page()).body, "fixture")
+})
+
+function olderMessage() {
+  const {generateKeyPairSync,sign}=require("node:crypto")
+  const pair=generateKeyPairSync("ed25519")
+  const sender=setup(), receiver=setup()
+  sender.local.ed25519=receiver.peer.ed25519=Buffer.from(pair.publicKey.export({format:"jwk"}).x,"base64url").toString("base64").replace(/=+$/, "")
+  sender.actor="peer"
+  sender.local.deviceId=receiver.peer.deviceId
+  sender.local.curve25519=receiver.peer.curve25519
+  sender.machine.sign=async statement=>({getSignature:()=>({toBase64:()=>sign(null,Buffer.from(statement),pair.privateKey).toString("base64").replace(/=+$/,"")})})
+  const now=Date.now()
+  for (const f of [sender,receiver]){
+    f.priorBefore=now
+    f.room.activatedAt=now-30000
+    Object.assign(f.message,{activationId:f.room.activationId,senderAccountId:"peer",peerAccountId:"local",
+      createdAt:now-12000,queuedAt:now-11000,proof:{timestamp:now-12000},expiresAt:now+day,fingerprint:"a".repeat(64)})
+  }
+  // Both sides use the same sender and recipient identities on the wire.
+  const read=async()=> (await sender.api.readDirectMessagePage("peer","local",sender.room.activationId,0)).messages[0]
+  const issue=async()=>sender.api.confirmEarlierMessage("peer","local",sender.room.activationId,0,(await read()).id,"issue","",new AbortController().signal)
+  const obtain=async code=>receiver.api.confirmEarlierMessage("local","peer",receiver.room.activationId,0,(await receiver.page()).id,"obtain",code,new AbortController().signal)
+  return {sender,receiver,issue,obtain,read}
+}
+test("an original-device confirmation restores only the selected earlier message, never a session",async()=>{
+  const {receiver,read,issue,obtain}=olderMessage()
+  assert.equal((await read()).priorConfirmation,"issue")
+  assert.equal((await receiver.page()).priorConfirmation,"obtain")
+  const code=await issue()
+  assert.equal(code.length,86)
+  await assert.rejects(obtain("a".repeat(86)),/Unable to confirm/)
+  assert.equal(receiver.reads,0)
+  assert.equal(await obtain(code),"confirmed")
+  assert.equal((await receiver.page()).body,"fixture")
+  assert.deepEqual([...receiver.store.keys()].map(k=>JSON.parse(k)[0]),["prior-message-v1"])
+  receiver.message.fingerprint="b".repeat(64)
+  await assert.rejects(obtain(code),/Unable to confirm/)
+  assert.equal((await receiver.page()).body,null)
+  assert.equal(receiver.reads,2)
+})
+test("fresh installs and deliveries after the upgrade never use earlier-message confirmations",async()=>{
+  const {receiver,issue,obtain}=olderMessage()
+  const code=await issue()
+  const cutoff=receiver.priorBefore
+  receiver.priorBefore=undefined
+  await assert.rejects(obtain(code),/Unable to confirm/)
+  receiver.priorBefore=cutoff
+  receiver.message.proof.timestamp=cutoff
+  await assert.rejects(obtain(code),/Unable to confirm/)
+  assert.equal(receiver.reads,0)
+})
+test("an earlier confirmation is invalid across activation, identity and room changes",async()=>{
+  const {receiver,issue,obtain}=olderMessage()
+  const code=await issue()
+  for(const [record,field] of [[receiver.room,"activationId"],[receiver.room,"generation"],
+    [receiver.room,"roomId"],[receiver.message,"eventId"],[receiver.message,"peerAccountId"],
+    [receiver.peer,"ed25519"]]){
+    const original=record[field]
+    record[field]="changed"
+    await assert.rejects(obtain(code),/Unable to confirm/)
+    record[field]=original
+  }
+  assert.equal(receiver.reads,0)
 })
