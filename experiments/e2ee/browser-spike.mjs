@@ -1,6 +1,7 @@
 // Isolated interoperability experiment. Not imported by ChatPlus runtime.
 // Only synthetic identities and localhost; no credentials or external service.
 import assert from "node:assert/strict";
+import { stripTypeScriptTypes } from "node:module";
 import { createServer } from "node:http";
 import { readFile, copyFile, mkdtemp, rm } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
@@ -26,6 +27,9 @@ const journalSource=await readFile(new URL("../../src/lib/e2ee/browser-enrollmen
 const journalConstants=journalSource.slice(journalSource.indexOf('const DB_NAME ='),journalSource.indexOf('const hex ='));
 const journalOpen=journalSource.slice(journalSource.indexOf('function openDatabase():'),journalSource.indexOf('async function localRecord('));
 const journalScript=journalConstants+journalOpen.replace('(): Promise<IDBDatabase>', '()')+"\n";
+const journalIO = journalSource.slice(journalSource.indexOf("async function journalRead<T>"), journalSource.indexOf("async function journalWrite("));
+assert.ok(journalIO.includes("async function journalUpdate("));
+const journalTestScript = journalScript + stripTypeScriptTypes(journalIO);
 const root = resolve("node_modules/@matrix-org/matrix-sdk-crypto-wasm");
 const allowed = new Map([
   ["/crypto/index.mjs", ["index.mjs", "text/javascript"]],
@@ -378,14 +382,43 @@ async function journalUpgradeScenario(browser,options) {
       req.onsuccess=()=>{req.result.close();reject(Error("Obsolete writer reopened journal"));};
     }));
     assert.equal(oldResult,"VersionError");
+    await checkReceiptTransaction(newTab);
   }finally{await context.close();}
+}
+
+// A synchronous cloning error on the final write must leave the intent
+// intact. Check durable state in a new document after both outcomes.
+async function checkReceiptTransaction(page) {
+  const reopen = async () => {
+    await page.reload();
+    await page.addScriptTag({ content: journalTestScript });
+  };
+  const read = () => page.evaluate(async () => ({
+    intent: (await journalRead("intent")) ?? null,
+    receipt: (await journalRead("receipt")) ?? null,
+    session: (await journalRead("session")) ?? null,
+  }));
+  await reopen();
+  await page.evaluate(() => journalUpdate([["intent", "processing"]]));
+  const failure = await page.evaluate(async () => {
+    try {
+      await journalUpdate([["receipt", "received"], ["intent", undefined], ["session", () => {}]]);
+      return "unexpected success";
+    } catch (error) { return error.name; }
+  });
+  assert.equal(failure, "DataCloneError");
+  await reopen();
+  assert.deepEqual(await read(), {intent: "processing", receipt: null, session: null});
+  await page.evaluate(() => journalUpdate([["receipt", "received"], ["intent", undefined], ["session", "accepted"]]));
+  await reopen();
+  assert.deepEqual(await read(), {intent: null, receipt: "received", session: "accepted"});
 }
 
 async function scenario(name, engine, options = {}) {
   const browser = await engine.launch();
   try {
     await journalUpgradeScenario(browser,options);
-    console.log(name+": IndexedDB v3 to v4 journal preservation and obsolete writer fence PASS");
+    console.log(name+": IndexedDB upgrade, obsolete writer fence and atomic receipt commit PASS");
     const a = await (await browser.newContext(options)).newPage();
     const b = await (await browser.newContext(options)).newPage();
     const x = await (await browser.newContext(options)).newPage();
