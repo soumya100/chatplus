@@ -6,7 +6,7 @@ import {pusherClient} from "@/lib/pusher"
 import {e2eeWakeupChannel,e2eeWakeupSchema,E2EE_WAKEUP_EVENT} from "@/lib/e2ee/wakeup-contract"
 import {sasSessionIdentity} from "@/lib/e2ee/sas-contract"
 import Link from "next/link"
-import {recoverPilotReceipts,deliverPilotHistory,reconcilePilotHistory,reviewPilotHistory,type LegacyReview,inspectExperimentalComposer,readExperimentalMessages,readDirectMessagePage,readDirectMessageWindow,sendExperimentalMessage,maintainDirectSession,queueOfflineDirectMessage,reconcileDirectPending,clearOfflineDirectGrant,type TestMessageView} from "@/lib/e2ee/browser-enrollment"
+import {confirmEarlierMessage,recoverPilotReceipts,deliverPilotHistory,reconcilePilotHistory,reviewPilotHistory,type LegacyReview,inspectExperimentalComposer,readExperimentalMessages,readDirectMessagePage,readDirectMessageWindow,sendExperimentalMessage,maintainDirectSession,queueOfflineDirectMessage,reconcileDirectPending,clearOfflineDirectGrant,type TestMessageView} from "@/lib/e2ee/browser-enrollment"
 import {fetchChatEncryptionStatus,requireDirectForwardDestination} from "@/lib/e2ee/chat-status-contract"
 import {advanceDirectSync,projectDirectSyncedPage,type DirectSyncState,type DirectAction} from "@/lib/e2ee/direct-message-actions"
 import {DIRECT_OUTBOX_LIMIT} from "@/lib/e2ee/direct-outbox"
@@ -324,6 +324,13 @@ function ActiveExperimentalConversation({accountId,peerId,peerName,productionDir
         {item.replyPreview&&<p className="mt-1 border-l-2 pl-2 text-xs opacity-80 break-words">{item.replyPreview}</p>}
         {item.importedAt!==undefined&&<p className="text-xs font-semibold">Historical copy · {new Date(item.importedAt).toISOString()} · Original authorship unverified</p>}
         <p className="mt-1 whitespace-pre-wrap break-words text-sm">{item.removed?"Message removed in synchronized history":item.body??(item.status==="decrypted"?"":"Encrypted message unavailable: missing key or unverified sender.")}{item.edited&&!item.removed&&<span className="ml-2 text-xs opacity-75">(edited)</span>}</p>
+        {directActivationId && item.priorConfirmation && !item.removed && !item.edited &&
+          <EarlierMessageConfirmation mode={item.priorConfirmation} disabled={busy||offline}
+            onConfirm={async(code,signal)=>{
+              const result=await confirmEarlierMessage(accountId,peerId,directActivationId,cursor.current,item.id,item.priorConfirmation!,code,signal)
+              if (item.priorConfirmation==="obtain" && !signal.aborted) void refresh(true,undefined,undefined,true)
+              return result
+            }}/>}
         {actionReady&&item.reference&&item.status==="decrypted"&&!item.removed&&item.body!==null&&(!item.action||item.action.kind==="reply"||item.action.kind==="forward")&&<div className="mt-2 flex flex-wrap gap-3 text-xs font-medium">
           <button type="button" onClick={()=>chooseAction(item,"reply")}>Reply</button>
           <button type="button" disabled={forwardResult?.uncertain===true} onClick={()=>chooseAction(item,"forward")}>Forward copy</button>
@@ -365,6 +372,48 @@ function ActiveExperimentalConversation({accountId,peerId,peerName,productionDir
   </section>
 }
 
+
+function EarlierMessageConfirmation({mode,disabled,onConfirm}:{
+  mode:"issue"|"obtain"; disabled:boolean; onConfirm:(code:string,signal:AbortSignal)=>Promise<string>
+}) {
+  const [code,setCode]=useState("")
+  const [notice,setNotice]=useState("")
+  const [working,setWorking]=useState(false)
+  const controller=useRef<AbortController|null>(null)
+  useEffect(()=>()=>controller.current?.abort(),[])
+  const issue=mode==="issue"
+  async function confirmEarlier(){
+    if(disabled||controller.current)return
+    const attempt=new AbortController()
+    controller.current=attempt
+    setWorking(true)
+    setNotice("")
+    try{
+      const result=await onConfirm(code,AbortSignal.any([attempt.signal,AbortSignal.timeout(20000)]))
+      if(attempt.signal.aborted)return
+      if(issue)setCode(result)
+      else {setCode("");setNotice("Confirmed. Refresh history if the message is still unavailable.")}
+    }catch{
+      if(!attempt.signal.aborted)setNotice(issue?"Use the original sending browser and try again.":"Check the message, original devices and confirmation, then try again.")
+    }finally{
+      if(!attempt.signal.aborted)setWorking(false)
+      controller.current=null
+    }
+  }
+  return <details className="mt-2 max-w-full text-xs" onToggle={event=>{
+    if(!event.currentTarget.open){controller.current?.abort();controller.current=null;setCode("");setNotice("");setWorking(false)}
+  }}>
+    <summary className="cursor-pointer underline">{issue?"Confirm this earlier message":"Recover this earlier message"}</summary>
+    <p className="my-2">{issue?"Give this confirmation only to the intended recipient through a separate trusted channel. It covers this message only.":"Ask the sender to confirm this exact message on their original browser. You still need your original device keys."}</p>
+    {(!issue||code)&&<textarea rows={3} aria-label="Earlier message confirmation" maxLength={86}
+      autoComplete="off" spellCheck={false} readOnly={issue} value={code}
+      onChange={event=>setCode(event.target.value.trim())}
+      className="w-full rounded border bg-white p-2 font-mono text-xs text-gray-900"/>}
+    {(!issue||!code)&&<button type="button" className="min-h-11 underline disabled:opacity-60" onClick={()=>void confirmEarlier()}
+      disabled={disabled||working||(!issue&&code.length!==86)}>{issue?"Create confirmation":"Verify and restore this message"}</button>}
+    {notice&&<p role="status">{notice}</p>}
+  </details>
+}
 
 function PilotHistoryReview({accountId,peerId,activationId}:{accountId:string;peerId:string;activationId:string}){
   const dialog=useRef<HTMLDialogElement>(null)
