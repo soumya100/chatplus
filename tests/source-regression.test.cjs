@@ -1003,7 +1003,10 @@ test("experimental session readiness requires native decryption and an encrypted
   assert.match(browser,/origin_server_ts:event\.proof\.createdAt,content:challenge\.ciphertext/);
   assert.doesNotMatch(browser,/origin_server_ts:event\.createdAt,content:challenge\.ciphertext/);
   assert.match(browser,/evidence\.commitment!==await sha256Text/);
-  assert.match(browser,/await journalUpdate\(\[\[key,receipt\],\[intentKey,undefined\],\.\.\.evidenceUpdates\]\)[\s\S]*?if\(receipt\.response\)/);
+  assert.match(browser,/const intake = await beginIntake\(\)\s+machine = intake\.machine\s+const processed = await machine\.receiveSyncChangesMsc4186/);
+  assert.match(browser,/await journalUpdate\(entries, \{from: reserved, to: next\}\)/);
+  assert.match(browser,/swap \? \[STORE, EVENT_JOURNAL\] : EVENT_JOURNAL, "readwrite",\{durability:"strict"\}/);
+  assert.match(browser,/await intake\.commit\(\[\[key,receipt\],\[intentKey,undefined\],\.\.\.evidenceUpdates\]\)[\s\S]*?if\(receipt\.response\)/);
   assert.match(contract,/SESSION_CHALLENGE_TTL_MS=10\*60\*1000/);
   assert.match(browser,/Real chat activation remains unavailable/);
 });

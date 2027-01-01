@@ -1,6 +1,7 @@
 // Isolated interoperability experiment. Not imported by ChatPlus runtime.
 // Only synthetic identities and localhost; no credentials or external service.
 import assert from "node:assert/strict";
+import { stripTypeScriptTypes } from "node:module";
 import { createServer } from "node:http";
 import { readFile, copyFile, mkdtemp, rm } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
@@ -26,6 +27,24 @@ const journalSource=await readFile(new URL("../../src/lib/e2ee/browser-enrollmen
 const journalConstants=journalSource.slice(journalSource.indexOf('const DB_NAME ='),journalSource.indexOf('const hex ='));
 const journalOpen=journalSource.slice(journalSource.indexOf('function openDatabase():'),journalSource.indexOf('async function localRecord('));
 const journalScript=journalConstants+journalOpen.replace('(): Promise<IDBDatabase>', '()')+"\n";
+const journalIO = journalSource.slice(journalSource.indexOf("async function journalRead<T>"), journalSource.indexOf("async function journalWrite("));
+assert.ok(journalIO.includes("async function journalUpdate("));
+const journalTestScript = journalScript + stripTypeScriptTypes(journalIO);
+// Load the actual store selector, snapshot and promotion code. The synthetic
+// account directory is the only server dependency for these local operations.
+const intakeSource = await readFile(new URL("../../src/lib/e2ee/native-intake.ts",import.meta.url),"utf8");
+function excerpt(from, to) {
+  const first=journalSource.indexOf(from), last=journalSource.indexOf(to, first);
+  assert.ok(first>=0 && last>first, "missing browser fixture boundary: "+from);
+  return journalSource.slice(first,last);
+}
+const intakeScript=journalTestScript+"\n"+stripTypeScriptTypes([
+  intakeSource.replace(/^export /gm,""),
+  excerpt("const hex =", "function openDatabase():"),
+  excerpt("async function localRecord(", "async function request("),
+  excerpt("type JournalEntries =", "export async function inspectBrowserIdentity("),
+  'async function request(){ return globalThis.directory }',
+].join("\n").replaceAll('import("@matrix-org/matrix-sdk-crypto-wasm")','import("/crypto/index.mjs")'));
 const root = resolve("node_modules/@matrix-org/matrix-sdk-crypto-wasm");
 const allowed = new Map([
   ["/crypto/index.mjs", ["index.mjs", "text/javascript"]],
@@ -130,7 +149,7 @@ async function learn(page, identity, bundle) {
   }, { identity, keys: bundle.device_keys });
 }
 
-async function establish(sender, receiver, recipient, bundle, senderIdentity) {
+async function establish(sender, receiver, recipient, bundle, senderIdentity, deliver) {
   const claim = await sender.evaluate(async user => {
     const { sdk, machine } = globalThis.fixture;
     const req = await machine.getMissingSessions([new sdk.UserId(user)]);
@@ -159,7 +178,8 @@ async function establish(sender, receiver, recipient, bundle, senderIdentity) {
     const encrypted = packet.body.messages[recipient.user]?.[recipient.device];
     assert.ok(encrypted, "room key delivery must target recipient device");
     assert.equal(encrypted.algorithm, "m.olm.v1.curve25519-aes-sha2");
-    await receiver.evaluate(async ({ packet, encrypted, senderIdentity }) => {
+    if (deliver) await deliver({sender:senderIdentity.user,type:packet.event,content:encrypted});
+    else await receiver.evaluate(async ({ packet, encrypted, senderIdentity }) => {
       const { sdk, machine } = globalThis.fixture;
       await machine.receiveSyncChanges(JSON.stringify([{
         sender: senderIdentity.user, type: packet.event, content: encrypted,
@@ -340,7 +360,7 @@ async function journalUpgradeScenario(browser,options) {
     const oldValue={eventId:"synthetic-v3-record",content:{ciphertext:"opaque-fixture"}};
     await oldTab.evaluate(async value=>{
       const db=await new Promise((resolve,reject)=>{
-        const req=indexedDB.open("chatplus-e2ee-local-devices",3);
+        const req=indexedDB.open("chatplus-e2ee-local-devices",4);
         req.onupgradeneeded=()=>{
           req.result.createObjectStore("identities",{keyPath:"scope"});
           req.result.createObjectStore("identity-comparisons");
@@ -350,7 +370,8 @@ async function journalUpgradeScenario(browser,options) {
         req.onerror=()=>reject(req.error);
       });
       await new Promise((resolve,reject)=>{
-        const tx=db.transaction("device-event-journal","readwrite");
+        const tx=db.transaction(["device-event-journal","identities"],"readwrite");
+        tx.objectStore("identities").put({scope:"legacy-test",deviceId:"synthetic-device",storeSecret:"fixture"});
         tx.objectStore("device-event-journal").put(value,"fixture");
         tx.oncomplete=resolve; tx.onerror=tx.onabort=()=>reject(tx.error);
       });
@@ -371,21 +392,145 @@ async function journalUpgradeScenario(browser,options) {
         return {version:db.version,value,stores:Array.from(db.objectStoreNames).sort()};
       }finally{db.close();}
     });
-    assert.deepEqual(migrated,{version:4,value:oldValue,stores:["device-event-journal","identities","identity-comparisons"]});
+    assert.deepEqual(migrated,{version:5,value:oldValue,stores:["device-event-journal","identities","identity-comparisons"]});
+    const legacy=await newTab.evaluate(async()=>{
+      const db=await openDatabase();
+      try {
+        const row=await new Promise((resolve,reject)=>{
+          const req=db.transaction("identities").objectStore("identities").get("legacy-test");
+          req.onsuccess=()=>resolve(req.result);req.onerror=()=>reject(req.error);
+        });
+        return {same:row.deviceId==="synthetic-device"&&row.storeSecret==="fixture",eligible:Number.isSafeInteger(row.priorHistoryBefore)};
+      } finally {db.close()}
+    });
+    assert.deepEqual(legacy,{same:true,eligible:true});
     const oldResult=await oldTab.evaluate(()=>new Promise((resolve,reject)=>{
-      const req=indexedDB.open("chatplus-e2ee-local-devices",3);
+      const req=indexedDB.open("chatplus-e2ee-local-devices",4);
       req.onerror=()=>resolve(req.error.name);
       req.onsuccess=()=>{req.result.close();reject(Error("Obsolete writer reopened journal"));};
     }));
     assert.equal(oldResult,"VersionError");
+    await checkReceiptTransaction(newTab);
   }finally{await context.close();}
+}
+
+// A synchronous cloning error on the final write must leave the intent
+// intact. Check durable state in a new document after both outcomes.
+async function checkReceiptTransaction(page) {
+  const reopen = async () => {
+    await page.reload();
+    await page.addScriptTag({ content: journalTestScript });
+  };
+  const read = () => page.evaluate(async () => ({
+    intent: (await journalRead("intent")) ?? null,
+    receipt: (await journalRead("receipt")) ?? null,
+    session: (await journalRead("session")) ?? null,
+  }));
+  await reopen();
+  await page.evaluate(() => journalUpdate([["intent", "processing"]]));
+  const failure = await page.evaluate(async () => {
+    try {
+      await journalUpdate([["receipt", "received"], ["intent", undefined], ["session", () => {}]]);
+      return "unexpected success";
+    } catch (error) { return error.name; }
+  });
+  assert.equal(failure, "DataCloneError");
+  await reopen();
+  assert.deepEqual(await read(), {intent: "processing", receipt: null, session: null});
+  await page.evaluate(() => journalUpdate([["receipt", "received"], ["intent", undefined], ["session", "accepted"]]));
+  await reopen();
+  assert.deepEqual(await read(), {intent: null, receipt: "received", session: "accepted"});
+}
+
+async function isolatedIntakeScenario(browser,options) {
+  const left=await browser.newContext(options),right=await browser.newContext(options);
+  try {
+    const a=await left.newPage(),b=await right.newPage();
+    await boot(a,alice);
+    await b.goto(origin);
+    await b.addScriptTag({content:intakeScript});
+    const recipient=await b.evaluate(async()=>{
+      const sdk=await import("/crypto/index.mjs");
+      await sdk.initAsync();
+      const scope=await accountScope("fixture-receiver");
+      const record=await localRecord(scope,true);
+      const user="@u_"+scope+":chatplus.invalid";
+      const machine=await sdk.OlmMachine.initialize(new sdk.UserId(user),new sdk.DeviceId(record.deviceId),activeStoreName(record),record.storeSecret);
+      globalThis.fixture={sdk,machine};
+      return {user,device:record.deviceId};
+    });
+    const identity=await publicIdentity(b,recipient);
+    const directory={enabled:true,accountId:"fixture-receiver",authVersion:1,devices:[{...identity,revokedAt:null}]};
+    const [aKeys,bKeys]=await Promise.all([upload(a),upload(b)]);
+    await Promise.all([learn(a,recipient,bKeys),learn(b,alice,aKeys)]);
+    await b.evaluate(d=>{fixture.machine.close();globalThis.directory=d},directory);
+    let delivery;
+    await establish(a,b,recipient,bKeys,alice,event=>{delivery=event});
+    assert.ok(delivery);
+    const message=await encrypt(a,"synthetic accepted message","$intake:fixture.invalid");
+    const reopen=async()=>{
+      await b.reload();
+      await b.addScriptTag({content:intakeScript});
+      return b.evaluate(async d=>{
+        globalThis.directory=d;
+        return withRegisteredBrowser("fixture-receiver",async(scope,identity,devices,machine)=>{
+          const record=await localRecord(scope,false);
+          if(record.priorHistoryBefore!==undefined)throw Error("New device received earlier-history eligibility");
+          return {keys:(await machine.roomKeyCounts()).total, pending:!!record.pending, receipt:!!(await journalRead("accepted"))};
+        });
+      },directory);
+    };
+    const attempt=action=>b.evaluate(async ({event,action,room})=>{
+      return withRegisteredBrowser("fixture-receiver",async(scope,identity,devices,original,version,at,begin)=>{
+        const sdk=await import("/crypto/index.mjs");
+        const tx=await begin();
+        const output=await tx.machine.receiveSyncChangesMsc4186(JSON.stringify([event]),new sdk.DeviceLists(),new Map());
+        if(output.length!==1||!(output[0] instanceof sdk.DecryptedToDeviceEvent))throw Error("Expected one native event");
+        const received=JSON.parse(output[0].rawEvent);
+        if(received.type!=="m.room_key"||received.content.room_id!==room)throw Error("Unexpected synthetic room");
+        if(action==="stop")throw Error("Synthetic interruption");
+        if(action==="close"){globalThis.staged=true;await new Promise(()=>{});}
+        const entries=[["accepted",true]];
+        if(action==="abort")entries.push(["invalid",()=>{}]);
+        await tx.commit(entries);
+      });
+    },{event:delivery,action,room:action==="reject"?otherRoom:room});
+    const before=await reopen();
+    assert.deepEqual(before,{keys:0,pending:false,receipt:false});
+    await assert.rejects(attempt("reject"),/Unexpected synthetic room/);
+    assert.deepEqual(await reopen(),before);
+    await assert.rejects(attempt("stop"),/Synthetic interruption/);
+    assert.deepEqual(await reopen(),before);
+    await assert.rejects(attempt("abort"),/clone|serializ|DataCloneError/i);
+    assert.deepEqual(await reopen(),before);
+    const interrupted=attempt("close").catch(()=>undefined);
+    await b.waitForFunction(()=>globalThis.staged===true);
+    assert.deepEqual(await reopen(),before);
+    await interrupted;
+    await attempt("accept");
+    assert.deepEqual(await reopen(),{keys:1,pending:false,receipt:true});
+    // A second promotion must preserve the first session and current identity.
+    await b.evaluate(async()=>withRegisteredBrowser("fixture-receiver",async(scope,identity,devices,machine,version,at,begin)=>{
+      const tx=await begin();
+      await tx.commit([["second",true]]);
+    }));
+    assert.deepEqual(await reopen(),{keys:1,pending:false,receipt:true});
+    const readable=await b.evaluate(async ({message,room})=>withRegisteredBrowser("fixture-receiver",async(scope,identity,devices,machine)=>{
+      const sdk=await import("/crypto/index.mjs");
+      const result=await machine.decryptRoomEvent(JSON.stringify(message),new sdk.RoomId(room),new sdk.DecryptionSettings(sdk.TrustRequirement.Untrusted));
+      return JSON.parse(result.event).content.body==="synthetic accepted message";
+    }),{message,room});
+    assert.equal(readable,true);
+  } finally { await left.close();await right.close() }
 }
 
 async function scenario(name, engine, options = {}) {
   const browser = await engine.launch();
   try {
+    await isolatedIntakeScenario(browser,options);
+    console.log(name+": native intake isolation, rollback and promotion PASS");
     await journalUpgradeScenario(browser,options);
-    console.log(name+": IndexedDB v3 to v4 journal preservation and obsolete writer fence PASS");
+    console.log(name+": IndexedDB upgrade, obsolete writer fence and atomic receipt commit PASS");
     const a = await (await browser.newContext(options)).newPage();
     const b = await (await browser.newContext(options)).newPage();
     const x = await (await browser.newContext(options)).newPage();

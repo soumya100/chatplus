@@ -12,10 +12,10 @@ import {prepareNativeOlmClaim,type OlmClaimIntent} from "./olm-claim-recovery"
 import {experimentalComposerState,directRotationNeeded,directMaintenanceDecision,type ExperimentalComposerState} from "./experimental-composer-state"
 import {readDirectOutbox,appendDirectOutbox,removeDirectHead,reserveDirectAttempt,canAppendDirectOutbox,type DirectOutbox} from "./direct-outbox"
 import {makeDirectPlaintext,parseDirectPlaintext,type DirectAction,type DirectReference} from "./direct-message-actions"
-import {directRoomInput,directRoomContextSchema,directMessageRequestSchema,directMessageStatement,directMessageIdentity,reconstructDirectSend,validateDirectHistory,directReceiptSchema,type DirectSend,type DirectRoomContext,type DirectMessageProof,type DirectHistoryEvent} from "./direct-message-contract"
+import {DIRECT_MESSAGE_RETENTION_MS,directRoomInput,directRoomContextSchema,directMessageRequestSchema,directMessageStatement,directMessageIdentity,reconstructDirectSend,validateDirectHistory,directReceiptSchema,type DirectSend,type DirectRoomContext,type DirectMessageProof,type DirectHistoryEvent} from "./direct-message-contract"
 import { DEVICE_PROBE_TYPE, DEVICE_EVENT_RETENTION_MS, deviceProbeContent, deviceEventStatement, deviceEventIdentity, deviceEventRequestSchema, validateDeviceInbox, reconstructSendProof, olmEventContent, extractOlmEnvelope, validateMultiAccountRoomKeyPackets, validateTestRoomKey, validateDirectPreparationRoomKey, type DeviceEventProof, type DeviceEnvelope, type QueuedDeviceEvent } from "./device-event-contract"
 
-type LocalDevice = { scope: string; deviceId: string; storeSecret: string }
+import { activeStoreName, copyForIntake, retirePending, type DeviceStore as LocalDevice } from "./native-intake"
 type RemoteDevice = EnrollmentPublicIdentity & { revokedAt: number | null }
 const DB_NAME = "chatplus-e2ee-local-devices"
 const STORE = "identities"
@@ -29,14 +29,26 @@ async function accountScope(accountId: string) {
 }
 // Version 4 is a one-way writer fence for the multi-message outbox.
 // A v3 tab must never interpret a FIFO journal as a single ciphertext.
-// Upgrade preserves all existing stores and records; no eager rewrite or reset.
+// Preserve the old outbox and tag only pre-existing identities at upgrade.
 function openDatabase(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
-    const request = indexedDB.open(DB_NAME, 4)
+    // Version 5 fences clients unaware of the active SDK store selector.
+    const request = indexedDB.open(DB_NAME, 5)
     let abandoned = false
-    request.onupgradeneeded = () => {
+    request.onupgradeneeded = event => {
       if (abandoned) { request.transaction?.abort(); return }
       if (!request.result.objectStoreNames.contains(STORE)) request.result.createObjectStore(STORE, { keyPath: "scope" })
+      else if (event.oldVersion > 0 && event.oldVersion < 5) {
+        // Only identities present at upgrade can request a new sender
+        // confirmation for earlier signed ciphertext. Never infer a session.
+        const before = Date.now()
+        const cursor = request.transaction?.objectStore(STORE).openCursor()
+        if (!cursor) throw Error("Missing storage upgrade transaction.")
+        cursor.onsuccess = () => {
+          const item = cursor.result
+          if (item) { item.update({...item.value, priorHistoryBefore: before}); item.continue() }
+        }
+      }
       if (!request.result.objectStoreNames.contains(COMPARISONS)) request.result.createObjectStore(COMPARISONS)
       if (!request.result.objectStoreNames.contains(EVENT_JOURNAL)) request.result.createObjectStore(EVENT_JOURNAL)
     }
@@ -104,7 +116,7 @@ export async function enrollCurrentBrowser(accountId: string, name: string): Pro
     const sdk = await import("@matrix-org/matrix-sdk-crypto-wasm")
     await sdk.initAsync()
     const matrixUser = "@u_" + scope + ":chatplus.invalid"
-    const machine = await sdk.OlmMachine.initialize(new sdk.UserId(matrixUser), new sdk.DeviceId(record.deviceId), "chatplus-e2ee-" + scope, record.storeSecret)
+    const machine = await sdk.OlmMachine.initialize(new sdk.UserId(matrixUser), new sdk.DeviceId(record.deviceId), activeStoreName(record), record.storeSecret)
     try {
       const identity: EnrollmentPublicIdentity = {
         deviceId: record.deviceId, name: label,
@@ -153,10 +165,22 @@ async function writePins(scope: string, deviceId: string, pins: IdentityPin[], p
   } finally { db.close() }
 }
 
+type JournalEntries = readonly (readonly [string,unknown])[]
+type BeginIntake = () => Promise<{machine: Machine; commit: (entries: JournalEntries) => Promise<void>}>
+
+// Persist the reservation first. On interruption, only the last committed
+// store can be reopened. Cleanup always re-reads the durable selector.
+async function clearDetachedStore(scope: string) {
+  const state = await localRecord(scope, false)
+  if (!state || state.pending === undefined) return
+  await retirePending(state)
+  await journalUpdate([], {from: state, to: {...state, pending: undefined}})
+}
+
 // Read only existing browser identities. Never create a new device or send
 // private keys when inspecting/comparing the directory. Require the current
 // browser's actual SDK keys to match its active registry entry.
-async function withRegisteredBrowser<T>(accountId: string, fn: (scope: string, identity: EnrollmentPublicIdentity, devices: RemoteDevice[], machine: import("@matrix-org/matrix-sdk-crypto-wasm").OlmMachine, authVersion: number, authenticatedAt: number) => Promise<T>, exclusiveNow=false, signal?:AbortSignal): Promise<T | null> {
+async function withRegisteredBrowser<T>(accountId: string, fn: (scope: string, identity: EnrollmentPublicIdentity, devices: RemoteDevice[], machine: import("@matrix-org/matrix-sdk-crypto-wasm").OlmMachine, authVersion: number, authenticatedAt: number, beginIntake: BeginIntake, priorHistoryBefore?: number) => Promise<T>, exclusiveNow=false, signal?:AbortSignal): Promise<T | null> {
   const scope = await accountScope(accountId)
   return navigator.locks.request("chatplus-e2ee:" + scope, {ifAvailable:exclusiveNow}, async lock => {
     if(!lock)throw new Error("Another encryption operation or verification is active. Close it and retry.")
@@ -171,14 +195,48 @@ async function withRegisteredBrowser<T>(accountId: string, fn: (scope: string, i
     if (!own || own.revokedAt !== null) return null
     const sdk = await import("@matrix-org/matrix-sdk-crypto-wasm")
     await sdk.initAsync()
-    const machine = await sdk.OlmMachine.initialize(new sdk.UserId("@u_" + scope + ":chatplus.invalid"), new sdk.DeviceId(record.deviceId), "chatplus-e2ee-" + scope, record.storeSecret)
+    const start = async (name: string) => {
+      const m = await sdk.OlmMachine.initialize(new sdk.UserId("@u_" + scope + ":chatplus.invalid"), new sdk.DeviceId(record.deviceId), name, record.storeSecret)
+      const identity = {ed25519: m.identityKeys.ed25519.toBase64(), curve25519: m.identityKeys.curve25519.toBase64()}
+      if (own.ed25519 !== identity.ed25519 || own.curve25519 !== identity.curve25519) {
+        m.close()
+        throw Error("Local browser keys do not match the registry. Verification stopped.")
+      }
+      m.roomKeyRequestsEnabled = false
+      m.roomKeyForwardingEnabled = false
+      return m
+    }
+    const identity = {deviceId: record.deviceId, name: own.name, ed25519: own.ed25519, curve25519: own.curve25519}
+    if (record.pending !== undefined) await clearDetachedStore(scope)
+    let machine: Machine | undefined = await start(activeStoreName(record))
+    let staged = false
+    const beginIntake: BeginIntake = async () => {
+      signal?.throwIfAborted()
+      machine?.close()
+      machine = undefined
+      if (staged) await clearDetachedStore(scope)
+      const current = await localRecord(scope, false)
+      if (!current || current.deviceId !== record.deviceId || current.pending !== undefined) throw Error("Device store changed.")
+      const reserved = {...current, pending: hex(crypto.getRandomValues(new Uint8Array(16)))}
+      activeStoreName(reserved)
+      await journalUpdate([], {from: current, to: reserved})
+      staged = true
+      const candidate = await start(await copyForIntake(reserved))
+      machine = candidate
+      signal?.throwIfAborted()
+      return {machine: candidate, commit: async entries => {
+        signal?.throwIfAborted()
+        if (machine !== candidate) throw Error("Stale device intake.")
+        const next = {...reserved, active: reserved.pending, pending: reserved.active}
+        await journalUpdate(entries, {from: reserved, to: next})
+      }}
+    }
     try {
-      const identity = { deviceId: record.deviceId, name: own.name, ed25519: machine.identityKeys.ed25519.toBase64(), curve25519: machine.identityKeys.curve25519.toBase64() }
-      if (own.ed25519 !== identity.ed25519 || own.curve25519 !== identity.curve25519) throw new Error("Local browser keys do not match the registry. Verification stopped.")
-      machine.roomKeyRequestsEnabled = false
-      machine.roomKeyForwardingEnabled = false
-      return await fn(scope, identity, devices, machine, directory.authVersion, directory.authenticatedAt)
-    } finally { machine.close() }
+      return await fn(scope, identity, devices, machine, directory.authVersion, directory.authenticatedAt, beginIntake, record.priorHistoryBefore)
+    } finally {
+      machine?.close()
+      if (staged) await clearDetachedStore(scope)
+    }
   })
 }
 
@@ -430,6 +488,39 @@ export async function replenishBrowserKeys(accountId: string): Promise<string> {
 type PendingProbe = { eventId: string; createdAt: number; envelope: DeviceEnvelope }
 type ProbeReceipt = { fingerprint: string; expiresAt: number; response?: PendingProbe }
 type InboundIntent = { fingerprint:string; expiresAt:number; state:"processing" }
+// The SDK may persist a room key before returning its event to ChatPlus.
+// Only the transaction committing the validated event receipt may authorize
+// direct reads. Store public binding metadata only, never the room key.
+// A preparation and its activated room deliberately share this identity.
+type DirectSessionContext = Pick<DirectRoomContext, "generation" | "activationId" | "roomId">
+type DirectSessionDevice = Pick<EnrollmentPublicIdentity, "deviceId" | "ed25519" | "curve25519">
+type DirectSessionReceipt = { version: 1; fingerprint: string; acceptedAt: number; expiresAt: number }
+
+// Allow key delivery, the sender's one-hour rotation window and the full
+// history lifetime. The seven-day transport receipt alone expires too early.
+const DIRECT_SESSION_RECEIPT_MS = DEVICE_EVENT_RETENTION_MS + 3_600_000 + DIRECT_MESSAGE_RETENTION_MS
+
+function directSessionKey(scope: string, local: DirectSessionDevice, conversationPeer: string,
+  senderAccount: string, sender: DirectSessionDevice, room: DirectSessionContext, sessionId: string) {
+  return JSON.stringify(["direct-in-session-v1", scope, local.deviceId, local.ed25519, local.curve25519,
+    conversationPeer, senderAccount, sender.deviceId, sender.ed25519, sender.curve25519,
+    room.generation, room.activationId, room.roomId, sessionId])
+}
+
+function directSessionEntry(key: string, fingerprint: string, now = Date.now()): readonly [string, DirectSessionReceipt] {
+  return [key, {version: 1, fingerprint, acceptedAt: now, expiresAt: now + DIRECT_SESSION_RECEIPT_MS}]
+}
+
+async function requireDirectSession(key: string) {
+  const receipt = await journalRead<DirectSessionReceipt>(key)
+  const now = Date.now()
+  if (receipt?.version !== 1 || typeof receipt.fingerprint !== "string" || !/^[a-f0-9]{64}$/.test(receipt.fingerprint) ||
+      !Number.isSafeInteger(receipt.acceptedAt) || receipt.acceptedAt <= 0 || receipt.acceptedAt > now ||
+      receipt.expiresAt !== receipt.acceptedAt + DIRECT_SESSION_RECEIPT_MS || receipt.expiresAt <= now) {
+    throw new Error("No accepted direct session for this device. Retrieve direct keys or request a fresh session.")
+  }
+}
+
 async function journalRead<T>(key: string): Promise<T | undefined> {
   const db = await openDatabase()
   try {
@@ -441,15 +532,31 @@ async function journalRead<T>(key: string): Promise<T | undefined> {
     })
   } finally { db.close() }
 }
-async function journalUpdate(entries:readonly (readonly [string,unknown])[]) {
+async function journalUpdate(entries: JournalEntries, swap?: {from: LocalDevice; to: LocalDevice}) {
   const db = await openDatabase()
   try {
     await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(EVENT_JOURNAL, "readwrite",{durability:"strict"})
+      const tx = db.transaction(swap ? [STORE, EVENT_JOURNAL] : EVENT_JOURNAL, "readwrite",{durability:"strict"})
       const store = tx.objectStore(EVENT_JOURNAL)
-      for(const [key,value] of entries){
-        if (value === undefined) store.delete(key)
-        else store.put(value, key)
+      if (swap) {
+        const devices = tx.objectStore(STORE)
+        const get = devices.get(swap.from.scope)
+        get.onsuccess = () => {
+          const actual = get.result as LocalDevice | undefined
+          if (!actual || actual.deviceId !== swap.from.deviceId || actual.storeSecret !== swap.from.storeSecret ||
+              actual.active !== swap.from.active || actual.pending !== swap.from.pending) { tx.abort(); return }
+          devices.put(swap.to)
+        }
+      }
+      try {
+        for(const [key,value] of entries){
+          if (value === undefined) store.delete(key)
+          else store.put(value, key)
+        }
+      } catch (error) {
+        // A synchronous put failure must roll back earlier queued writes too.
+        tx.abort()
+        throw error
       }
       tx.oncomplete = () => resolve()
       tx.onabort = tx.onerror = () => reject(new Error("Unable to persist device-event journal."))
@@ -569,12 +676,13 @@ export async function sendDeviceProbe(accountId: string, target: string, targetI
 
 // Only fixed probes and native test-room keys are acknowledged. A receipt is committed locally after
 // successful SDK decryption and content/identity validation, before the ACK.
-// SDK state and the journal are separate stores: a crash between them can
-// leave a replay undecryptable; fail closed instead of acknowledging it.
+// The selector and receipt commit together. Unpublished work stays detached
+// and an interrupted intent always needs explicit recovery.
 export async function receiveDeviceProbes(accountId: string, target: string, targetId: string, recoverInterrupted=false,conversationAccountId?:string,directPreparation=false,directActivationId?:string,signal?:AbortSignal) {
-  const result = await withRegisteredBrowser(accountId, async (scope, identity, _devices, machine, version) => {
+  const result = await withRegisteredBrowser(accountId, async (scope, identity, _devices, machine, version, _authenticatedAt, beginIntake) => {
     signal?.throwIfAborted()
-    const {peer, user, device, context} = await matchedDiagnosticDevice(machine,scope,identity,_devices,accountId,version,target,targetId)
+    const {peer, user, device: initialDevice, context} = await matchedDiagnosticDevice(machine,scope,identity,_devices,accountId,version,target,targetId)
+    initialDevice.free()
     const sibling=target===accountId
     if(conversationAccountId&&(!sibling||conversationAccountId===accountId))throw new Error("Invalid sibling conversation scope.")
     const scopedContext=conversationAccountId?await experimentalRoomContext(accountId,conversationAccountId):context
@@ -619,11 +727,12 @@ export async function receiveDeviceProbes(accountId: string, target: string, tar
       }
       if(!receipt&&intent)throw new Error("Interrupted native decryption. Recover the interrupted test event explicitly; it was not acknowledged.")
       if (!receipt) {
-        // Native SDK state and the app journal are separate databases.
-        // Persist intent before calling native code. After a crash, do not
-        // replay an ambiguous ratchet transition or invent a receipt.
+        // Persist intent before native work. Never replay an ambiguous
+        // transition or invent a receipt after an interrupted attempt.
         await journalWrite(intentKey,{fingerprint:event.fingerprint,expiresAt:event.expiresAt,state:"processing"})
         const evidenceUpdates:(readonly [string,unknown])[]=[]
+        const intake = await beginIntake()
+        machine = intake.machine
         const processed = await machine.receiveSyncChangesMsc4186(JSON.stringify([{type:"m.room.encrypted", sender:user, content:olmEventContent(event.envelope)}]), new sdk.DeviceLists(), new Map())
         if (processed.length !== 1 || !(processed[0] instanceof sdk.DecryptedToDeviceEvent) || processed[0].encryptionInfo.senderCurve25519Key !== peer.curve25519) throw new Error("Diagnostic could not be decrypted; no acknowledgement sent.")
         const decrypted = JSON.parse(processed[0].rawEvent)
@@ -639,16 +748,22 @@ export async function receiveDeviceProbes(accountId: string, target: string, tar
           const content = deviceProbeContent.safeParse(decrypted.content)
           if (!content.success || content.data.eventId !== event.eventId) throw new Error("Unexpected diagnostic; no acknowledgement sent.")
         } else if (decrypted.type === "m.room_key") {
-          // The SDK imports native room keys during processing. Validate the
-          // isolated room binding before acknowledging; never use these keys
-          // for real chats. Production requires pre-import isolation/review.
-          if(prepared||active)validateDirectPreparationRoomKey(decrypted.content,expectedRoom)
-          else validateTestRoomKey(decrypted.content,expectedRoom)
+          // The native result is still isolated. Validate its room before publication.
+          const direct = prepared ?? active
+          if (direct) {
+            const {sessionId} = validateDirectPreparationRoomKey(decrypted.content, expectedRoom)
+            signal?.throwIfAborted()
+            const binding = directSessionKey(scope, identity, roomPeer, target, peer, direct, sessionId)
+            evidenceUpdates.push(directSessionEntry(binding, event.fingerprint))
+          } else validateTestRoomKey(decrypted.content,expectedRoom)
         } else if(decrypted.type===SESSION_CHALLENGE_TYPE){
           const challenge=validateSessionChallenge(decrypted.content,expectedRoom,peer,identity.deviceId)
           // Expired but authentic challenges need no response and cannot
           // contribute readiness evidence. Do not block the inbox forever.
           if(challenge.expiresAt>Date.now()&&(!prepared||challenge.readinessEpoch===prepared.readinessEpoch)){
+            if (prepared) {
+              await requireDirectSession(directSessionKey(scope, identity, roomPeer, target, peer, prepared, challenge.sessionId))
+            }
             const eventHash=await sha256Text(JSON.stringify(["chatplus-session-challenge-event-v1",target,peer.deviceId,challenge.challengeId]))
             const opened=await machine.decryptRoomEvent(JSON.stringify({type:"m.room.encrypted",sender:user,event_id:"$"+eventHash+":chatplus.invalid",origin_server_ts:event.proof.createdAt,content:challenge.ciphertext}),new sdk.RoomId(expectedRoom),new sdk.DecryptionSettings(sdk.TrustRequirement.Untrusted))
             if(opened.sender?.toString()!==user||opened.senderDevice?.toString()!==peer.deviceId||String(opened.senderCurve25519Key)!==peer.curve25519||
@@ -664,7 +779,13 @@ export async function receiveDeviceProbes(accountId: string, target: string, tar
               const signature=(await machine.sign(sessionConfirmationStatement(location.origin,target,accountId,proof))).getSignature(new sdk.UserId("@u_"+scope+":chatplus.invalid"),new sdk.DeviceKeyId("ed25519:"+identity.deviceId))
               if(!signature)throw new Error("Unable to sign session confirmation.")
               const confirmation=sessionConfirmationSchema.parse({...proof,signature:signature.toBase64()})
-              const sealed=await device.encryptToDeviceEvent(SESSION_RECEIPT_TYPE,signedSessionReceiptSchema.parse({...secret,confirmation}))
+              const device = await machine.getDevice(new sdk.UserId(user),new sdk.DeviceId(peer.deviceId))
+              if (!device) throw Error("Missing staged recipient.")
+              let sealed: string
+              try {
+                if (device.ed25519Key?.toBase64() !== peer.ed25519 || device.curve25519Key?.toBase64() !== peer.curve25519) throw Error("Staged recipient changed.")
+                sealed = await device.encryptToDeviceEvent(SESSION_RECEIPT_TYPE,signedSessionReceiptSchema.parse({...secret,confirmation}))
+              } finally { device.free() }
               response={eventId:hex(crypto.getRandomValues(new Uint8Array(16))),createdAt:Date.now(),envelope:extractOlmEnvelope(JSON.parse(sealed),identity.curve25519,peer.curve25519)}
             }
           }
@@ -689,7 +810,7 @@ export async function receiveDeviceProbes(accountId: string, target: string, tar
         } else throw new Error("Unexpected decrypted device event; no acknowledgement sent.")
         receipt={fingerprint:event.fingerprint, expiresAt:event.expiresAt,...(response?{response}:{})}
         // The receipt and any readiness confirmation become durable together.
-        await journalUpdate([[key,receipt],[intentKey,undefined],...evidenceUpdates])
+        await intake.commit([[key,receipt],[intentKey,undefined],...evidenceUpdates])
       }
       if(receipt.response){
         const response=receipt.response
@@ -968,7 +1089,7 @@ export async function queueOfflineDirectMessage(accountId:string,target:string,a
     if(grant.peer.some(d=>comparisonStatus({...d,name:d.deviceId,revokedAt:null},peerPins.find(p=>p.deviceId===d.deviceId))!=="matched")||grant.siblings.some(d=>comparisonStatus({...d,name:d.deviceId,revokedAt:null},ownPins.find(p=>p.deviceId===d.deviceId))!=="matched"))throw Error("Local device comparison changed.")
     const sdk=await import("@matrix-org/matrix-sdk-crypto-wasm")
     await sdk.initAsync()
-    const machine=await sdk.OlmMachine.initialize(new sdk.UserId("@u_"+scope+":chatplus.invalid"),new sdk.DeviceId(record.deviceId),"chatplus-e2ee-"+scope,record.storeSecret)
+    const machine=await sdk.OlmMachine.initialize(new sdk.UserId("@u_"+scope+":chatplus.invalid"),new sdk.DeviceId(record.deviceId),activeStoreName(record),record.storeSecret)
     try{
       machine.roomKeyRequestsEnabled=false
       machine.roomKeyForwardingEnabled=false
@@ -1017,7 +1138,7 @@ export async function reconcileDirectPending(accountId:string,target:string,acti
   },true,signal)
   return result??{state:"none"} as const
 }
-export type TestMessageView={importedAt?:number;id:string;sequence:number;createdAt:number;expiresAt:number;outgoing:boolean;body:string|null;status:"decrypted"|"unavailable";reference?:DirectReference;action?:DirectAction}
+export type TestMessageView={priorConfirmation?:'issue'|'obtain';importedAt?:number;id:string;sequence:number;createdAt:number;expiresAt:number;outgoing:boolean;body:string|null;status:"decrypted"|"unavailable";reference?:DirectReference;action?:DirectAction}
 
 async function experimentalMessageRequest(machine:Machine,scope:string,actor:string,version:number,identity:EnrollmentPublicIdentity,target:string,roomId:string,action:"send"|"history",fields:Partial<PendingTestMessage>&{after?:number},signal?:AbortSignal){
   signal?.throwIfAborted()
@@ -1199,9 +1320,34 @@ export async function readDirectMessageWindow(accountId:string,target:string,act
   if(!result.trustStamp)throw Error("Missing synchronized device trust scope.")
   return {rows:result.messages,after:result.nextAfter,hasMore:result.hasMore,trustStamp:result.trustStamp}
 }
-async function readCiphertextHistory(accountId:string,target:string,signal?:AbortSignal,directActivationId?:string,startAfter=0,directPages=1):Promise<{messages:TestMessageView[];nextAfter:number;hasMore:boolean;trustStamp?:string}>{
+// The old journal has no session binding. An explicit signature from
+// the original sending device can confirm ONE signed historical event.
+// It never authorizes room keys, newer messages or readiness challenges.
+type PriorAction = {id: string; mode: "issue" | "obtain"; code?: string; result?: string}
+function priorMessageStatement(direct: DirectRoomContext, event: Pick<DirectHistoryEvent, "senderAccountId" | "senderDeviceId" | "peerAccountId" | "eventId" | "fingerprint" | "expiresAt">) {
+  return JSON.stringify(["chatplus-prior-message-confirmation-v1",location.origin,
+    direct.generation,direct.activationId,direct.roomId,event.senderAccountId,
+    event.senderDeviceId,event.peerAccountId,event.eventId,event.fingerprint,event.expiresAt])
+}
 
-  const result=await withRegisteredBrowser(accountId,async(scope,identity,_devices,machine,version)=>{
+async function verifyPriorConfirmation(statement: string, ed25519: string, code: string) {
+  if (!/^[A-Za-z0-9+/]{85}[AQgw]$/.test(code)) return false
+  const key = await crypto.subtle.importKey("raw", decodeB64(ed25519), {name:"Ed25519"},false,["verify"])
+  return crypto.subtle.verify("Ed25519",key,decodeB64(code),new TextEncoder().encode(statement))
+}
+
+export async function confirmEarlierMessage(accountId: string, target: string, activationId: string, after: number,
+  id: string, mode: "issue" | "obtain", code: string, signal: AbortSignal) {
+  if (!activationId || !Number.isSafeInteger(after) || after < 0 || !id) throw Error("Invalid message selection.")
+  const action: PriorAction = {id,mode,code:code.trim()}
+  await readCiphertextHistory(accountId,target,signal,activationId,after,1,action)
+  if (!action.result) throw Error("Unable to confirm this earlier message.")
+  return action.result
+}
+
+async function readCiphertextHistory(accountId:string,target:string,signal?:AbortSignal,directActivationId?:string,startAfter=0,directPages=1,prior?:PriorAction):Promise<{messages:TestMessageView[];nextAfter:number;hasMore:boolean;trustStamp?:string}>{
+
+  const result=await withRegisteredBrowser(accountId,async(scope,identity,_devices,machine,version,_authenticatedAt,_intake,priorBefore)=>{
     const sdk=await import("@matrix-org/matrix-sdk-crypto-wasm")
     const directory=await queryPeer(machine,scope,identity,accountId,version,target,signal)
     const direct=directActivationId?await activeDirectRoomContext(accountId,target,directActivationId,directory.context.generation,signal):null
@@ -1233,6 +1379,8 @@ async function readCiphertextHistory(accountId:string,target:string,signal?:Abor
       active.map(d=>[d.deviceId,d.ed25519,d.curve25519,d.deviceId===identity.deviceId?"self":comparisonStatus(d,pins.find(p=>p.deviceId===d.deviceId))]).sort((a,b)=>String(a[0]).localeCompare(String(b[0]))) ])):undefined
     const views:TestMessageView[]=[]
     const seen=new Set<string>()
+    let approved: {key:string;code:string;expiresAt:number} | undefined
+    let toSign: string | undefined
     let after=startAfter
     for(let i=0;i<(direct?directPages:4);i++){
       const raw=direct?await directCiphertextRequest(machine,scope,accountId,version,identity,direct,"history",{after},signal):await experimentalMessageRequest(machine,scope,accountId,version,identity,target,roomId,"history",{after},signal)
@@ -1247,6 +1395,31 @@ async function readCiphertextHistory(accountId:string,target:string,signal?:Abor
         try{
           if(!sender||event.content.sender_key!==sender.curve25519) throw new Error("Unverified sender.")
           await verifyHistorySignature(event,sender.ed25519)
+          // Locally originated messages have no inbound event. A sibling
+          // device still needs an independent, accepted delivery.
+          const ownMessage = outgoing && event.senderDeviceId === identity.deviceId
+          const earlier = direct && "activationId" in event && priorBefore !== undefined &&
+            Number.isSafeInteger(priorBefore) && priorBefore <= Date.now() &&
+            direct.activatedAt < priorBefore && event.createdAt < priorBefore &&
+            event.proof.timestamp < priorBefore && event.queuedAt < priorBefore
+            ? priorMessageStatement(direct,event) : undefined
+          let restored: typeof approved
+          if (direct && !ownMessage) {
+            const binding = directSessionKey(scope, identity, target, event.senderAccountId, sender, direct, event.content.session_id)
+            if (!earlier || (await journalRead(binding)) !== undefined) {
+              await requireDirectSession(binding)
+            } else {
+              const key = JSON.stringify(["prior-message-v1",binding,event.fingerprint])
+              const stored = await journalRead<{code:string;expiresAt:number}>(key)
+              const supplied = prior?.mode === "obtain" && prior.id === view.id ? prior.code : undefined
+              const code = supplied || (stored?.expiresAt === event.expiresAt ? stored.code : undefined)
+              if (!code || !await verifyPriorConfirmation(earlier,sender.ed25519,code)) {
+                view.priorConfirmation = "obtain"
+                throw Error("An original-device confirmation is required for this message.")
+              }
+              if (supplied) restored = {key,code,expiresAt:event.expiresAt}
+            }
+          }
           const user=outgoing?ownUser:directory.user
           // Bind the Matrix event identifier to sender device and signed event
           // identity, not an untrusted sequence or server timestamp.
@@ -1279,6 +1452,11 @@ async function readCiphertextHistory(accountId:string,target:string,signal?:Abor
             view.body=content.body
           }
           view.status="decrypted"
+          if (earlier && ownMessage) {
+            view.priorConfirmation = "issue"
+            if (prior?.mode === "issue" && prior.id === view.id) toSign = earlier
+          }
+          if (restored) approved = restored
         }catch{ /* Never show unauthenticated or undecryptable plaintext. */ }
         signal?.throwIfAborted()
         views.push(view)
@@ -1286,6 +1464,15 @@ async function readCiphertextHistory(accountId:string,target:string,signal?:Abor
       after=page.nextAfter
       if(direct&&(i===directPages-1||!page.hasMore)){
         await activeDirectRoomContext(accountId,target,direct.activationId,direct.generation,signal)
+        signal?.throwIfAborted()
+        if (prior && toSign && prior.mode === "issue") {
+          const signature = (await machine.sign(toSign)).getSignature(new sdk.UserId(ownUser),new sdk.DeviceKeyId("ed25519:"+identity.deviceId))
+          if (!signature) throw Error("Could not sign the selected message.")
+          prior.result = signature.toBase64()
+        } else if (prior && approved && approved.expiresAt > Date.now() && prior.mode === "obtain") {
+          await journalWrite(approved.key,{code:approved.code,expiresAt:approved.expiresAt})
+          prior.result = "confirmed"
+        }
         return {messages:views,nextAfter:after,hasMore:page.hasMore,trustStamp}
       }
       if(!direct&&!page.hasMore){
