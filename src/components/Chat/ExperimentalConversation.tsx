@@ -382,7 +382,7 @@ function EarlierMessageConfirmation({mode,disabled,onConfirm}:{
   const controller=useRef<AbortController|null>(null)
   useEffect(()=>()=>controller.current?.abort(),[])
   const issue=mode==="issue"
-  async function confirm(){
+  async function confirmEarlier(){
     if(disabled||controller.current)return
     const attempt=new AbortController()
     controller.current=attempt
@@ -409,7 +409,7 @@ function EarlierMessageConfirmation({mode,disabled,onConfirm}:{
       autoComplete="off" spellCheck={false} readOnly={issue} value={code}
       onChange={event=>setCode(event.target.value.trim())}
       className="w-full rounded border bg-white p-2 font-mono text-xs text-gray-900"/>}
-    {(!issue||!code)&&<button type="button" className="min-h-11 underline disabled:opacity-60" onClick={()=>void confirm()}
+    {(!issue||!code)&&<button type="button" className="min-h-11 underline disabled:opacity-60" onClick={()=>void confirmEarlier()}
       disabled={disabled||working||(!issue&&code.length!==86)}>{issue?"Create confirmation":"Verify and restore this message"}</button>}
     {notice&&<p role="status">{notice}</p>}
   </details>
