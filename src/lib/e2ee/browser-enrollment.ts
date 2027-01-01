@@ -12,7 +12,7 @@ import {prepareNativeOlmClaim,type OlmClaimIntent} from "./olm-claim-recovery"
 import {experimentalComposerState,directRotationNeeded,directMaintenanceDecision,type ExperimentalComposerState} from "./experimental-composer-state"
 import {readDirectOutbox,appendDirectOutbox,removeDirectHead,reserveDirectAttempt,canAppendDirectOutbox,type DirectOutbox} from "./direct-outbox"
 import {makeDirectPlaintext,parseDirectPlaintext,type DirectAction,type DirectReference} from "./direct-message-actions"
-import {directRoomInput,directRoomContextSchema,directMessageRequestSchema,directMessageStatement,directMessageIdentity,reconstructDirectSend,validateDirectHistory,directReceiptSchema,type DirectSend,type DirectRoomContext,type DirectMessageProof,type DirectHistoryEvent} from "./direct-message-contract"
+import {DIRECT_MESSAGE_RETENTION_MS,directRoomInput,directRoomContextSchema,directMessageRequestSchema,directMessageStatement,directMessageIdentity,reconstructDirectSend,validateDirectHistory,directReceiptSchema,type DirectSend,type DirectRoomContext,type DirectMessageProof,type DirectHistoryEvent} from "./direct-message-contract"
 import { DEVICE_PROBE_TYPE, DEVICE_EVENT_RETENTION_MS, deviceProbeContent, deviceEventStatement, deviceEventIdentity, deviceEventRequestSchema, validateDeviceInbox, reconstructSendProof, olmEventContent, extractOlmEnvelope, validateMultiAccountRoomKeyPackets, validateTestRoomKey, validateDirectPreparationRoomKey, type DeviceEventProof, type DeviceEnvelope, type QueuedDeviceEvent } from "./device-event-contract"
 
 type LocalDevice = { scope: string; deviceId: string; storeSecret: string }
@@ -430,6 +430,39 @@ export async function replenishBrowserKeys(accountId: string): Promise<string> {
 type PendingProbe = { eventId: string; createdAt: number; envelope: DeviceEnvelope }
 type ProbeReceipt = { fingerprint: string; expiresAt: number; response?: PendingProbe }
 type InboundIntent = { fingerprint:string; expiresAt:number; state:"processing" }
+// The SDK may persist a room key before returning its event to ChatPlus.
+// Only the transaction committing the validated event receipt may authorize
+// direct reads. Store public binding metadata only, never the room key.
+// A preparation and its activated room deliberately share this identity.
+type DirectSessionContext = Pick<DirectRoomContext, "generation" | "activationId" | "roomId">
+type DirectSessionDevice = Pick<EnrollmentPublicIdentity, "deviceId" | "ed25519" | "curve25519">
+type DirectSessionReceipt = { version: 1; fingerprint: string; acceptedAt: number; expiresAt: number }
+
+// Allow key delivery, the sender's one-hour rotation window and the full
+// history lifetime. The seven-day transport receipt alone expires too early.
+const DIRECT_SESSION_RECEIPT_MS = DEVICE_EVENT_RETENTION_MS + 3_600_000 + DIRECT_MESSAGE_RETENTION_MS
+
+function directSessionKey(scope: string, local: DirectSessionDevice, conversationPeer: string,
+  senderAccount: string, sender: DirectSessionDevice, room: DirectSessionContext, sessionId: string) {
+  return JSON.stringify(["direct-in-session-v1", scope, local.deviceId, local.ed25519, local.curve25519,
+    conversationPeer, senderAccount, sender.deviceId, sender.ed25519, sender.curve25519,
+    room.generation, room.activationId, room.roomId, sessionId])
+}
+
+function directSessionEntry(key: string, fingerprint: string, now = Date.now()): readonly [string, DirectSessionReceipt] {
+  return [key, {version: 1, fingerprint, acceptedAt: now, expiresAt: now + DIRECT_SESSION_RECEIPT_MS}]
+}
+
+async function requireDirectSession(key: string) {
+  const receipt = await journalRead<DirectSessionReceipt>(key)
+  const now = Date.now()
+  if (receipt?.version !== 1 || typeof receipt.fingerprint !== "string" || !/^[a-f0-9]{64}$/.test(receipt.fingerprint) ||
+      !Number.isSafeInteger(receipt.acceptedAt) || receipt.acceptedAt <= 0 || receipt.acceptedAt > now ||
+      receipt.expiresAt !== receipt.acceptedAt + DIRECT_SESSION_RECEIPT_MS || receipt.expiresAt <= now) {
+    throw new Error("No accepted direct session for this device. Retrieve direct keys or request a fresh session.")
+  }
+}
+
 async function journalRead<T>(key: string): Promise<T | undefined> {
   const db = await openDatabase()
   try {
@@ -447,9 +480,15 @@ async function journalUpdate(entries:readonly (readonly [string,unknown])[]) {
     await new Promise<void>((resolve, reject) => {
       const tx = db.transaction(EVENT_JOURNAL, "readwrite",{durability:"strict"})
       const store = tx.objectStore(EVENT_JOURNAL)
-      for(const [key,value] of entries){
-        if (value === undefined) store.delete(key)
-        else store.put(value, key)
+      try {
+        for(const [key,value] of entries){
+          if (value === undefined) store.delete(key)
+          else store.put(value, key)
+        }
+      } catch (error) {
+        // A synchronous put failure must roll back earlier queued writes too.
+        tx.abort()
+        throw error
       }
       tx.oncomplete = () => resolve()
       tx.onabort = tx.onerror = () => reject(new Error("Unable to persist device-event journal."))
@@ -642,13 +681,21 @@ export async function receiveDeviceProbes(accountId: string, target: string, tar
           // The SDK imports native room keys during processing. Validate the
           // isolated room binding before acknowledging; never use these keys
           // for real chats. Production requires pre-import isolation/review.
-          if(prepared||active)validateDirectPreparationRoomKey(decrypted.content,expectedRoom)
-          else validateTestRoomKey(decrypted.content,expectedRoom)
+          const direct = prepared ?? active
+          if (direct) {
+            const {sessionId} = validateDirectPreparationRoomKey(decrypted.content, expectedRoom)
+            signal?.throwIfAborted()
+            const binding = directSessionKey(scope, identity, roomPeer, target, peer, direct, sessionId)
+            evidenceUpdates.push(directSessionEntry(binding, event.fingerprint))
+          } else validateTestRoomKey(decrypted.content,expectedRoom)
         } else if(decrypted.type===SESSION_CHALLENGE_TYPE){
           const challenge=validateSessionChallenge(decrypted.content,expectedRoom,peer,identity.deviceId)
           // Expired but authentic challenges need no response and cannot
           // contribute readiness evidence. Do not block the inbox forever.
           if(challenge.expiresAt>Date.now()&&(!prepared||challenge.readinessEpoch===prepared.readinessEpoch)){
+            if (prepared) {
+              await requireDirectSession(directSessionKey(scope, identity, roomPeer, target, peer, prepared, challenge.sessionId))
+            }
             const eventHash=await sha256Text(JSON.stringify(["chatplus-session-challenge-event-v1",target,peer.deviceId,challenge.challengeId]))
             const opened=await machine.decryptRoomEvent(JSON.stringify({type:"m.room.encrypted",sender:user,event_id:"$"+eventHash+":chatplus.invalid",origin_server_ts:event.proof.createdAt,content:challenge.ciphertext}),new sdk.RoomId(expectedRoom),new sdk.DecryptionSettings(sdk.TrustRequirement.Untrusted))
             if(opened.sender?.toString()!==user||opened.senderDevice?.toString()!==peer.deviceId||String(opened.senderCurve25519Key)!==peer.curve25519||
@@ -1247,6 +1294,11 @@ async function readCiphertextHistory(accountId:string,target:string,signal?:Abor
         try{
           if(!sender||event.content.sender_key!==sender.curve25519) throw new Error("Unverified sender.")
           await verifyHistorySignature(event,sender.ed25519)
+          // Locally originated messages have no inbound event. A sibling
+          // device still needs an independent, accepted delivery.
+          if (direct && !(outgoing && event.senderDeviceId === identity.deviceId)) {
+            await requireDirectSession(directSessionKey(scope, identity, target, event.senderAccountId, sender, direct, event.content.session_id))
+          }
           const user=outgoing?ownUser:directory.user
           // Bind the Matrix event identifier to sender device and signed event
           // identity, not an untrusted sequence or server timestamp.
