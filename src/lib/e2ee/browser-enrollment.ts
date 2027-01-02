@@ -9,8 +9,8 @@ import { experimentalMessageRequestSchema, experimentalMessageStatement, experim
 import { SESSION_CHALLENGE_TYPE,SESSION_RECEIPT_TYPE,SESSION_CHALLENGE_TTL_MS,sessionChallengeMetadata,sessionSecretSchema,sessionEvidenceSchema,sessionCommitmentInput,sameSession,validateSessionChallenge,sessionEvidenceCurrent,sessionConfirmationCurrent,sessionConfirmationStatement,sessionConfirmationSchema,signedSessionReceiptSchema,type SessionConfirmation,type SessionEvidence,type SessionSecret } from "./session-readiness"
 import { roomKeyRecoveryDecision,type RoomKeyPacketProgress,type RoomKeyBatchStage } from "./room-key-recovery"
 import {prepareNativeOlmClaim,type OlmClaimIntent} from "./olm-claim-recovery"
-import {experimentalComposerState,directRotationNeeded,directMaintenanceDecision,type ExperimentalComposerState} from "./experimental-composer-state"
-import {readDirectOutbox,appendDirectOutbox,removeDirectHead,reserveDirectAttempt,canAppendDirectOutbox,type DirectOutbox} from "./direct-outbox"
+import {experimentalComposerState,directRotationNeeded,directMaintenanceDecision,type BlockedDirectHead,type ExperimentalComposerState} from "./experimental-composer-state"
+import {heldDirectIndex,readDirectOutbox,appendDirectOutbox,removeDirectHead,reserveDirectAttempt,canAppendDirectOutbox,type DirectOutbox} from "./direct-outbox"
 import {makeDirectPlaintext,parseDirectPlaintext,type DirectAction,type DirectReference} from "./direct-message-actions"
 import {DIRECT_MESSAGE_RETENTION_MS,directRoomInput,directRoomContextSchema,directMessageRequestSchema,directMessageStatement,directMessageIdentity,reconstructDirectSend,validateDirectHistory,directReceiptSchema,type DirectSend,type DirectRoomContext,type DirectMessageProof,type DirectHistoryEvent} from "./direct-message-contract"
 import { DEVICE_PROBE_TYPE, DEVICE_EVENT_RETENTION_MS, deviceProbeContent, deviceEventStatement, deviceEventIdentity, deviceEventRequestSchema, validateDeviceInbox, reconstructSendProof, olmEventContent, extractOlmEnvelope, validateMultiAccountRoomKeyPackets, validateTestRoomKey, validateDirectPreparationRoomKey, type DeviceEventProof, type DeviceEnvelope, type QueuedDeviceEvent } from "./device-event-contract"
@@ -1081,6 +1081,7 @@ export async function queueOfflineDirectMessage(accountId:string,target:string,a
     const markerKey=JSON.stringify(["direct-preparation-session",scope,record.deviceId,target,roomId])
     const marker=await journalRead<TestSessionMarker>(markerKey)
     const outbox=await loadDirectOutbox(key)
+    await assertDirectEventNotHeld(scope,record.deviceId,target,roomId,eventId)
     if(outbox?.entries.some(entry=>entry.message.eventId===eventId))throw Error("This event is already queued.")
     if(await journalRead<RoomKeyBatch>(JSON.stringify(["active-direct-room-out",scope,record.deviceId,target,roomId])))throw Error("Pending key exchange must be reconciled first.")
     if(!canAppendDirectOutbox(outbox,Date.now(),grant.peer,grant.siblings,record.deviceId,grant.identity.curve25519,grant.sessionId))throw Error("Offline outbox is full, expired or bound to another device session.")
@@ -1111,6 +1112,105 @@ export async function queueOfflineDirectMessage(accountId:string,target:string,a
     }finally{machine.close()}
   })
 }
+function pendingDirectFingerprint(accountId:string,target:string,identity:EnrollmentPublicIdentity,direct:DirectRoomContext,pending:PendingTestMessage){
+  if(!pending.ownRecipients||pending.createdAt<direct.activatedAt||pending.content.device_id!==identity.deviceId||pending.content.sender_key!==identity.curve25519)throw Error("Pending ciphertext identity mismatch.")
+  return sha256Text(directMessageIdentity(location.origin,accountId,{...pending,ownRecipients:pending.ownRecipients,action:"send",deviceId:identity.deviceId,peerAccountId:target,roomId:direct.roomId,activationId:direct.activationId} as DirectSend))
+}
+
+async function checkPendingReceipt(machine:Machine,scope:string,accountId:string,version:number,identity:EnrollmentPublicIdentity,direct:DirectRoomContext,eventId:string,fingerprint:string,signal?:AbortSignal){
+  const reply=directReceiptSchema.parse(await directCiphertextRequest(machine,scope,accountId,version,identity,direct,"receipt",{eventId,fingerprint},signal))
+  if(reply.eventId!==eventId)throw Error("Unexpected delivery reconciliation.")
+  if(reply.state==="accepted"&&reply.fingerprint!==fingerprint)throw Error("Delivery fingerprint mismatch.")
+  return reply
+}
+
+async function assertDirectEventNotHeld(scope:string,deviceId:string,target:string,roomId:string,eventId:string){
+  const key=JSON.stringify(["direct-message-held",scope,deviceId,target,roomId,eventId])
+  if(await journalRead(key)!==undefined)throw Error("Message already set aside.")
+}
+function heldIndexKey(scope:string,deviceId:string,target:string,roomId:string){
+  return JSON.stringify(["direct-held-index",scope,deviceId,target,roomId])
+}
+async function heldReferences(key:string){
+  const raw=await journalRead(key)
+  return raw===undefined?[]:heldDirectIndex.parse(raw).items.filter(item=>item.expiresAt>Date.now())
+}
+function heldIndex(items:Awaited<ReturnType<typeof heldReferences>>){
+  return items.length?heldDirectIndex.parse({items,expiresAt:Math.max(...items.map(item=>item.expiresAt))}):undefined
+}
+
+// A later exact receipt can settle a set-aside message. Never put it back
+// into the sending queue, including on timeout or an unknown receipt.
+export async function checkSetAsideReceipt(accountId:string,target:string,activationId:string,sessionIdentity:string,expected:BlockedDirectHead,signal:AbortSignal){
+  const result=await withRegisteredBrowser(accountId,async(scope,identity,_devices,machine,version,authenticatedAt)=>{
+    if(!sessionIdentity||sasSessionIdentity(accountId,version,authenticatedAt)!==sessionIdentity)throw Error("Session changed.")
+    const context=await experimentalRoomContext(accountId,target,signal)
+    const direct=await activeDirectRoomContext(accountId,target,activationId,context.generation,signal)
+    const index=heldIndexKey(scope,identity.deviceId,target,direct.roomId)
+    const items=await heldReferences(index)
+    const item=items.find(row=>row.eventId===expected.eventId)
+    if(!item||item.createdAt!==expected.createdAt||item.fingerprint!==expected.fingerprint)throw Error("Selected message changed.")
+    const key=JSON.stringify(["direct-message-held",scope,identity.deviceId,target,direct.roomId,item.eventId])
+    const held=await journalRead<{entry:DirectOutbox["entries"][number];fingerprint:string}>(key)
+    const pending=readDirectOutbox(held?.entry?.message)?.entries[0].message
+    if(!held||!pending||pending.eventId!==item.eventId||held.fingerprint!==item.fingerprint||
+       await pendingDirectFingerprint(accountId,target,identity,direct,pending)!==item.fingerprint)throw Error("Saved message changed.")
+    const reply=await checkPendingReceipt(machine,scope,accountId,version,identity,direct,item.eventId,item.fingerprint,signal)
+    if(reply.state==="accepted"){
+      signal.throwIfAborted()
+      await journalUpdate([[index,heldIndex(items.filter(row=>row.eventId!==item.eventId))],[key,undefined]])
+    }
+    return reply.state
+  },true,signal)
+  if(!result)throw Error("Current browser registration required.")
+  return result
+}
+
+// Only the explicit sender action can set aside one blocked ciphertext.
+// Hold the account Web Lock across validation, receipt lookup and the single
+// local transaction. Never infer non-delivery from an unknown receipt.
+export async function setAsideBlockedDirectMessage(accountId:string,target:string,activationId:string,sessionIdentity:string,expected:BlockedDirectHead,signal:AbortSignal){
+  clearOfflineDirectGrant(accountId,target,activationId)
+  const result=await withRegisteredBrowser(accountId,async(scope,identity,devices,machine,version,authenticatedAt)=>{
+    if(!sessionIdentity||sasSessionIdentity(accountId,version,authenticatedAt)!==sessionIdentity)throw Error("Session changed.")
+    await assertOlmClaimSettled(scope,identity.deviceId,target)
+    await assertOlmClaimSettled(scope,identity.deviceId,accountId)
+    const directory=await queryPeer(machine,scope,identity,accountId,version,target,signal)
+    if(!directory.devices.length||directory.devices.some(device=>device.comparison!=="matched"))throw Error("Compare all peer devices first.")
+    const peer=recipientSnapshot(directory.devices)
+    const siblings=await comparedSiblingSnapshot(scope,identity,devices)
+    const direct=await activeDirectRoomContext(accountId,target,activationId,directory.context.generation,signal)
+    const key=JSON.stringify(["direct-message-out",scope,identity.deviceId,target,direct.roomId])
+    const outbox=await loadDirectOutbox(key)
+    if(!outbox)throw Error("Outbox has changed.")
+    const entry=outbox.entries[0],pending=entry.message
+    const fingerprint=await pendingDirectFingerprint(accountId,target,identity,direct,pending)
+    if(pending.eventId!==expected.eventId||pending.createdAt!==expected.createdAt||fingerprint!==expected.fingerprint)throw Error("Queued ciphertext changed.")
+    const state=experimentalComposerState({identity,peer,siblings,pending,now:Date.now(),retentionMs:EXPERIMENTAL_MESSAGE_RETENTION_MS})
+    if(state.kind!=="blocked"||state.eventId!==pending.eventId)throw Error("Message is eligible for exact retry.")
+    const reply=await checkPendingReceipt(machine,scope,accountId,version,identity,direct,pending.eventId,fingerprint,signal)
+    const remaining=removeDirectHead(outbox,pending.eventId)
+    if(reply.state==="accepted"){
+      signal.throwIfAborted()
+      await journalWrite(key,remaining)
+      return "accepted" as const
+    }
+    // Separate journal namespace, never read as an outbox. Normal expiry
+    // maintenance can prune the local copy after the direct retention period.
+    const heldKey=JSON.stringify(["direct-message-held",scope,identity.deviceId,target,direct.roomId,pending.eventId])
+    if(await journalRead(heldKey)!==undefined)throw Error("Local event already recorded.")
+    const index=heldIndexKey(scope,identity.deviceId,target,direct.roomId)
+    const items=await heldReferences(index)
+    const heldAt=Date.now(),expiresAt=heldAt+DIRECT_MESSAGE_RETENTION_MS
+    const updated=heldIndex([...items,{eventId:pending.eventId,createdAt:pending.createdAt,fingerprint,expiresAt}])
+    signal.throwIfAborted()
+    await journalUpdate([[heldKey,{version:1,entry,fingerprint,heldAt,expiresAt}],[index,updated],[key,remaining]])
+    return "held" as const
+  },true,signal)
+  if(!result)throw Error("Current browser registration required.")
+  return result
+}
+
 export async function reconcileDirectPending(accountId:string,target:string,activationId:string,signal?:AbortSignal){
   const result=await withRegisteredBrowser(accountId,async(scope,identity,_devices,machine,version)=>{
     const context=await experimentalRoomContext(accountId,target,signal)
@@ -1122,12 +1222,9 @@ export async function reconcileDirectPending(accountId:string,target:string,acti
     const reserved=reserveDirectAttempt(outbox,Date.now())
     if(!reserved)return {state:"deferred",eventId:pending.eventId,count:outbox.entries.length,nextAttemptAt:outbox.entries[0].nextAttemptAt} as const
     await journalWrite(key,reserved)
-    if(!pending.ownRecipients||pending.createdAt<direct.activatedAt||pending.content.device_id!==identity.deviceId||pending.content.sender_key!==identity.curve25519)throw Error("Pending ciphertext identity mismatch.")
-    const fingerprint=await sha256Text(directMessageIdentity(location.origin,accountId,{...pending,ownRecipients:pending.ownRecipients,action:"send",deviceId:identity.deviceId,peerAccountId:target,roomId:direct.roomId,activationId:direct.activationId} as DirectSend))
-    const reply=directReceiptSchema.parse(await directCiphertextRequest(machine,scope,accountId,version,identity,direct,"receipt",{eventId:pending.eventId,fingerprint},signal))
-    if(reply.eventId!==pending.eventId)throw Error("Unexpected delivery reconciliation.")
+    const fingerprint=await pendingDirectFingerprint(accountId,target,identity,direct,pending)
+    const reply=await checkPendingReceipt(machine,scope,accountId,version,identity,direct,pending.eventId,fingerprint,signal)
     if(reply.state==="accepted"){
-      if(reply.fingerprint!==fingerprint)throw Error("Delivery fingerprint mismatch.")
       const remaining=removeDirectHead(reserved,pending.eventId)
       await journalWrite(key,remaining)
       return {state:"accepted",eventId:pending.eventId,count:remaining?.entries.length??0} as const
@@ -1220,11 +1317,17 @@ export async function inspectExperimentalComposer(accountId:string,target:string
       if(pending&&(!pending.ownRecipients||pending.createdAt<direct.activatedAt))return {kind:"blocked",reason:"Pending ciphertext is not valid for this cutover."} as const
       await activeDirectRoomContext(accountId,target,direct.activationId,direct.generation,signal)
     }else if(await experimentalRoomId(accountId,target,signal)!==roomId)throw new Error("Conversation changed.")
-    if(direct&&!pending&&directRotationNeeded(marker,peer,siblings,Date.now()))return {kind:"blocked",reason:"Direct session needs rotation. Foreground maintenance will attempt a safe exchange; check Security settings if it remains blocked."} as const
+    const held=direct?await heldReferences(heldIndexKey(scope,identity.deviceId,target,roomId)):[]
+    const extra=held.length?{held}:{}
+    if(direct&&!pending&&directRotationNeeded(marker,peer,siblings,Date.now()))return {...extra,kind:"blocked",reason:"Direct session needs rotation. Foreground maintenance will attempt a safe exchange; check Security settings if it remains blocked."} as const
     const readiness=experimentalComposerState({identity,peer,siblings,pending,marker,now:Date.now(),retentionMs:EXPERIMENTAL_MESSAGE_RETENTION_MS})
+    if(direct&&pending&&outbox&&readiness.kind==="blocked"&&readiness.eventId===pending.eventId){
+      const fingerprint=await pendingDirectFingerprint(accountId,target,identity,direct,pending)
+      return {...readiness,...extra,queueCount:outbox.entries.length,blockedHead:{eventId:pending.eventId,createdAt:pending.createdAt,fingerprint}}
+    }
     const sessionIdentity=sasSessionIdentity(accountId,version,authenticatedAt)
     if(direct&&marker&&readiness.kind==="ready"&&sessionIdentity)offlineDirectGrant={accountId,target,context:direct,identity,peer,siblings,sessionIdentity,sessionId:marker.sessionId,expiresAt:Math.min(Date.now()+120000,marker.expiresAt-120000)}
-    return direct&&outbox?{...readiness,queueCount:outbox.entries.length}:readiness
+    return {...readiness,...extra,...(direct&&outbox?{queueCount:outbox.entries.length}:{})}
   },Boolean(signal),signal)
   signal?.throwIfAborted()
   return result??{kind:"blocked",reason:"Register this browser in Security settings."}
@@ -1262,6 +1365,7 @@ export async function sendExperimentalMessage(accountId:string,target:string,tex
       if(direct&&directRotationNeeded(marker,snapshot,ownSnapshot,Date.now()))throw Error("Direct room requires a fresh session before sending.")
       if(!marker||readiness.kind!=="ready")throw new Error("Rotate and exchange a test room key for all current devices first.")
       const eventId=options?.eventId??hex(crypto.getRandomValues(new Uint8Array(16)))
+      if(direct)await assertDirectEventNotHeld(scope,identity.deviceId,target,roomId,eventId)
       const body=direct?makeDirectPlaintext(accountId,direct.activationId,eventId,text??"",options?.directAction):testMessageContent.parse({msgtype:"m.text",body:text?.trim(),chatplus_event_id:eventId})
       const content=megolmCiphertextSchema.parse(JSON.parse(await machine.encryptRoomEvent(new sdk.RoomId(roomId),"m.room.message",JSON.stringify(body))))
       if(content.session_id!==marker.sessionId||content.device_id!==identity.deviceId||content.sender_key!==identity.curve25519){

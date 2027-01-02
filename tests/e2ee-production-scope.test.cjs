@@ -50,8 +50,24 @@ function fixture() {
     return exports
   }
   state.policy = modules["@/lib/e2ee/staging-cutover-policy"] = load("src/lib/e2ee/staging-cutover-policy.ts")
+  modules.zod = require("zod")
+  modules["./message-contract"] = load("src/lib/e2ee/message-contract.ts")
+  modules["@/lib/e2ee/direct-message-contract"] = load("src/lib/e2ee/direct-message-contract.ts")
+  modules["@/lib/e2ee/wakeup-contract"] = load("src/lib/e2ee/wakeup-contract.ts")
+  modules["@/lib/e2ee/message-store"].processDirectEncryptedMessage = async (actor, version, domain, request) => {
+    state.calls.push([actor, version, domain, request.action])
+    return {status: 1, body: {events: [], nextAfter: 0, hasMore: false}}
+  }
   const routes = {}
-  for (const name of ["conversation-status", "devices", "consent"]) routes[name] = load("src/app/api/e2ee/" + name + "/route.ts")
+  for (const name of ["conversation-status", "devices", "consent", "direct-messages"]) routes[name] = load("src/app/api/e2ee/" + name + "/route.ts")
+  state.history = () => routes["direct-messages"].POST(new Request(origin + "/api/e2ee/direct-messages", {
+    method: "POST", headers: { origin, "content-type": "application/json" },
+    body: JSON.stringify({
+      action: "history", deviceId: "alice-device", peerAccountId: "bob", after: 0,
+      roomId: "!chatplus-direct-" + "b".repeat(64) + ":chatplus.invalid", activationId: "a".repeat(32),
+      timestamp: Date.now(), nonce: "c".repeat(64), signature: "A".repeat(86),
+    }),
+  }))
   state.status = async id => (await routes["conversation-status"].GET(new Request(origin + "/api/e2ee/conversation-status?chatId=" + id))).json()
   state.registry = async () => (await routes.devices.GET()).json()
   state.post = async (route, action, peerAccountId) => (await routes[route].POST(new Request(origin + "/api/e2ee/" + route, {
@@ -115,4 +131,20 @@ test("production aliases and incomplete settings fail closed while isolated prev
   assert.equal(policy.canEnrollDevice("https://other.example", "alice", env), false)
   assert.equal(policy.canEnrollDevice(origin, "alice", {}), false)
   assert.equal(policy.canEnrollDevice("https://staging.example", "tester", { VERCEL_ENV: "preview" }), true)
+})
+
+test("closing enrollment preserves the authenticated history route only while reader services are enabled", async () => {
+  const s = fixture()
+  s.devices = [{deviceId: "alice-device"}]
+  s.reserved = true
+  s.env.E2EE_PRODUCTION_DIRECT_ENABLED = "false"
+  delete s.env.E2EE_DIRECT_REVIEWED_SHA
+  assert.equal(await s.post("devices", "challenge"), 403)
+  const result = await s.history()
+  assert.equal(result.status, 200)
+  assert.deepEqual(await result.json(), {events: [], nextAfter: 0, hasMore: false})
+  s.env.E2EE_DIRECT_CIPHERTEXT_PILOT_ENABLED = "false"
+  assert.equal((await s.history()).status, 403)
+  assert.equal((await s.status("bob--alice")).mode, "reserved")
+  assert.deepEqual(s.calls, [["alice", 1, origin, "history"]])
 })
