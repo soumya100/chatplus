@@ -20,6 +20,7 @@ async function main(scenario) {
   assert.equal(process.env.NEXTAUTH_URL, "http://localhost:3102");
   const db = new Redis({ url, token: process.env.UPSTASH_REDIS_REST_TOKEN });
   const accounts = {};
+  const pageErrors = new Set();
   for (const role of ["ALICE", "BOB", "OUTSIDER"]) {
     const id = pair.shift() || randomUUID();
     const email = id + "@example.invalid";
@@ -39,6 +40,9 @@ async function main(scenario) {
     await context.route("**/*", route => new URL(route.request().url()).origin === base
       ? route.continue() : route.abort());
     await context.routeWebSocket("**/*", socket => socket.close());
+    // Cover every page, including reopened profiles and secondary tabs.
+    // Keep exception text and browser stack traces out of CI logs.
+    context.on("page", tab => tab.on("pageerror", () => pageErrors.add(role)));
     const page = await context.newPage();
     // Exercise sender enrollment, verification and encrypted retries on a phone-sized page.
     if (role === "ALICE") await page.setViewportSize({ width: 360, height: 640 });
@@ -48,7 +52,6 @@ async function main(scenario) {
         console.log("Encryption API status", role, response.status(), /^\/api\/e2ee\/[a-z-]+$/.test(path) ? path : "other");
       }
     });
-    page.on("pageerror", error => console.log("Encryption browser error", role, error.name));
     const providers = await context.request.get(base + "/api/auth/providers", { maxRedirects: 0 });
     await assertCredentialsOrigin(base, { status: providers.status(), json: () => providers.json() });
     const { csrfToken } = await (await context.request.get(base + "/api/auth/csrf")).json();
@@ -62,6 +65,10 @@ async function main(scenario) {
     return { context, page, id };
   }
   await runLocalJourney({ hget: (key, field) => db.hget(key, field) }, authenticate, scenario);
+  if (pageErrors.size) {
+    console.error("Uncaught browser exception in fixture", scenario, [...pageErrors].join(", "));
+    throw new Error("Encrypted chat browser journey had uncaught exceptions");
+  }
 }
 
 // Use source locations only. Playwright logs can contain private test material.

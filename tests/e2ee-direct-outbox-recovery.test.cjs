@@ -63,6 +63,8 @@ function fixture(age = 0, peer = replacement) {
   f.reload = () => {
     const api = {}
     new Function("require","exports","f","location",source)(load,api,f,{origin:"https://fixture.invalid"})
+    f.reconcile = () => api.reconcileDirectPending("alice","bob",room.activationId)
+    f.retry = expectedPendingId => api.sendExperimentalMessage("alice","bob",undefined,{directActivationId:room.activationId,expectedPendingId})
     f.inspect = () => api.inspectExperimentalComposer("alice","bob",undefined,room.activationId)
     f.hold = (head,signal = new AbortController().signal) => api.setAsideBlockedDirectMessage(...args,head,signal)
     f.check = head => api.checkSetAsideReceipt(...args,head,new AbortController().signal)
@@ -147,4 +149,77 @@ test("fresh retry, stale selection, changed trust, unavailable receipts and fail
   const fresh=fixture(0,old)
   assert.equal((await fresh.inspect()).kind,"retry")
   assert.equal((await fresh.inspect()).blockedHead,undefined)
+})
+
+test("unknown receipts keep the original event until an explicit retry of the selected head", async () => {
+  const f = fixture(0,old)
+  const queue = f.store.get(f.out)
+  const next = {...queue.entries[0],message:{...f.message,eventId:"f".repeat(32)}}
+  queue.entries.push(next)
+  assert.equal((await f.reconcile()).state,"unknown")
+  f.reload()
+  assert.equal((await f.reconcile()).state,"deferred")
+  await assert.rejects(f.retry(undefined),/Select a queued/)
+  await assert.rejects(f.retry(next.message.eventId),/changed/)
+  assert.deepEqual(f.requests,[["receipt",f.message.eventId]])
+  assert.deepEqual(f.store.get(f.out).entries[0].message,f.message)
+  await f.retry(f.message.eventId)
+  assert.equal(f.encryptions,0)
+  assert.deepEqual(f.store.get(f.out).entries,[next])
+  await assert.rejects(f.retry(f.message.eventId),/changed/)
+  assert.deepEqual(f.requests,[["receipt",f.message.eventId],["send",f.message.eventId]])
+})
+
+test("a failed settlement write preserves the selected ciphertext for a later receipt",async()=>{
+  const f=fixture(0,old)
+  f.response="accepted"
+  f.onReceipt=()=>{f.storageError=true}
+  await assert.rejects(f.reconcile(),/storage failure/)
+  f.reload()
+  assert.deepEqual(f.store.get(f.out).entries[0].message,f.message)
+  f.store.get(f.out).entries[0].nextAttemptAt=0
+  f.storageError=false
+  f.onReceipt=undefined
+  assert.equal((await f.reconcile()).state,"accepted")
+  assert.equal(f.store.has(f.out),false)
+  assert.deepEqual(f.requests,[["receipt",f.message.eventId],["receipt",f.message.eventId]])
+})
+
+test("browser lock contention and operation errors reach the caller without rejecting the lock callback", async () => {
+  const api = {}
+  const failure = new Error("offline")
+  let held = true, runs = 0, callbackRejections = 0
+  const locks = {request:async (name, options, work) => {
+    assert.equal(name, "chatplus-e2ee:scope")
+    if (options.ifAvailable) assert.equal(options.signal, undefined)
+    else assert.ok(options.signal instanceof AbortSignal)
+    try { return await work(held ? null : {name}) }
+    catch (error) { callbackRejections++; throw error }
+  }}
+  const implementation = compile(read("browser-enrollment") + "\nexport { withBrowserLock }")
+  new Function("require","exports","navigator",implementation)(load,api,{locks})
+  const signal = new AbortController().signal
+  const attempt = () => api.withBrowserLock("scope",true,signal,async () => ++runs)
+  await assert.rejects(attempt(), /Another encryption operation/)
+  assert.equal(runs,0)
+  held = false
+  await assert.rejects(api.withBrowserLock("scope",false,signal,async () => { throw failure }), error => error === failure)
+  assert.equal(callbackRejections,0)
+  assert.equal(await attempt(),1)
+})
+
+test("a cancelled tab cannot run its queued operation when the account lock is released", async () => {
+  const api = {}, owner = new AbortController()
+  let runs = 0
+  const locks = {request:async (_, options, work) => {
+    assert.equal(options.ifAvailable,undefined)
+    assert.equal(options.signal.aborted,false)
+    owner.abort()
+    assert.equal(options.signal.aborted,true)
+    return work({name:"chatplus-e2ee:scope"})
+  }}
+  const implementation = compile(read("browser-enrollment") + "\nexport { withBrowserLock }")
+  new Function("require","exports","navigator",implementation)(load,api,{locks})
+  await assert.rejects(api.withBrowserLock("scope",false,owner.signal,async () => ++runs),{name:"AbortError"})
+  assert.equal(runs,0)
 })

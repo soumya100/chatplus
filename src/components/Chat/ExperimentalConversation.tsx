@@ -6,6 +6,7 @@ import {pusherClient} from "@/lib/pusher"
 import {e2eeWakeupChannel,e2eeWakeupSchema,E2EE_WAKEUP_EVENT} from "@/lib/e2ee/wakeup-contract"
 import {sasSessionIdentity} from "@/lib/e2ee/sas-contract"
 import Link from "next/link"
+import ReservedDraftNotice from "./ReservedDraftNotice"
 import {confirmEarlierMessage,recoverPilotReceipts,deliverPilotHistory,reconcilePilotHistory,reviewPilotHistory,type LegacyReview,inspectExperimentalComposer,readExperimentalMessages,readDirectMessagePage,readDirectMessageWindow,sendExperimentalMessage,maintainDirectSession,queueOfflineDirectMessage,reconcileDirectPending,setAsideBlockedDirectMessage,checkSetAsideReceipt,clearOfflineDirectGrant,type TestMessageView} from "@/lib/e2ee/browser-enrollment"
 import {fetchChatEncryptionStatus,requireDirectForwardDestination} from "@/lib/e2ee/chat-status-contract"
 import {advanceDirectSync,projectDirectSyncedPage,type DirectSyncState,type DirectAction} from "@/lib/e2ee/direct-message-actions"
@@ -91,14 +92,13 @@ function ActiveExperimentalConversation({accountId,peerId,peerName,productionDir
         try{
           const signal=AbortSignal.any([owner.signal,AbortSignal.timeout(15000)])
           const state=await reconcileDirectPending(accountId,peerId,directActivationId,signal)
-          if(state.state==="unknown"){
-            // Reuse the stored event only after current roster authorization.
-            const ready=await inspectExperimentalComposer(accountId,peerId,signal,directActivationId)
-            if(ready.kind==="retry"&&ready.eventId===state.eventId)await sendExperimentalMessage(accountId,peerId,undefined,{directActivationId,signal,expectedPendingId:state.eventId})
-            else throw Error("Queued message requires explicit recovery.")
+          // A missing receipt cannot distinguish a lost reply from an unsent
+          // message. Only the retry button may transmit a queued event.
+          if(state.state==="unknown"&&lifecycle.current===owner&&!owner.signal.aborted){
+            setNotice("Delivery is unconfirmed. The encrypted message stays on this browser until you retry it or the server confirms acceptance.")
           }
-          if((state.state==="accepted"||state.state==="unknown")&&lifecycle.current===owner&&!owner.signal.aborted){
-            setNotice("Oldest queued ciphertext accepted by the server. Remaining messages are processed in order.")
+          if(state.state==="accepted"&&lifecycle.current===owner&&!owner.signal.aborted){
+            setNotice("The server accepted the oldest queued message. Recipient decryption is still unconfirmed.")
             if(attempt.current===state.eventId){setDraft("");setMessageAction(undefined);attempt.current=null;setUncertain(false)}
           }
         }catch{
@@ -169,7 +169,7 @@ function ActiveExperimentalConversation({accountId,peerId,peerName,productionDir
           setMessageAction(undefined)
           attempt.current=null
           setUncertain(false)
-          setNotice("Your ciphertext was saved locally. Retry the existing encrypted message; do not compose it again.")
+          setNotice("Your encrypted message is saved on this browser. Use Retry encrypted message to send it again.")
         }
       }
     }catch{
@@ -338,6 +338,7 @@ function ActiveExperimentalConversation({accountId,peerId,peerName,productionDir
       <p className="text-xs text-gray-600 dark:text-gray-300">{productionDirect?"Text only. Up to 30 days and 2,048 messages. Keep your browser keys to read history.":directActivationId?"Restricted pilot only: synthetic text, up to 30-day retention and a 2,048-message quota (older pilot rows retain their original expiry). No production cutover. Foreground key maintenance runs at most once a minute; ambiguous operations require explicit recovery in Security settings. ":"Synthetic test text only. This isolated history is not the normal conversation. "}{productionDirect?" Compare devices and exchange keys in ":" Compare devices and exchange a test room key in "}<Link href="/dashboard/security" className="font-semibold text-indigo-600 underline dark:text-indigo-300">Security settings</Link> first. {productionDirect?"Plaintext remains blocked. Encrypted history refreshes every 30 seconds while visible.":directActivationId?"Plaintext remains blocked. Pilot history refreshes every 30 seconds while visible.":"Real chat encryption is inactive. Open test history refreshes on content-free realtime hints and every 30 seconds while visible."}</p>
     {directActivationId&&!productionDirect&&!offline&&<PilotHistoryReview accountId={accountId} peerId={peerId} activationId={directActivationId}/>}
     </header>
+    {directActivationId&&<ReservedDraftNotice accountId={accountId} peerId={peerId}/>}
     {directActivationId&&<nav aria-label="Encrypted history pagination" className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b px-4 py-2 text-xs dark:border-zinc-800">
       <button type="button" disabled={busy||page.number===1} onClick={()=>{const stack=[...previousCursors.current];const previous=stack.pop();if(previous!==undefined)void refresh(true,previous,stack)}} className="rounded-lg border px-3 py-2 disabled:opacity-50">Previous page</button>
       <span>Page {page.number}</span>
@@ -357,7 +358,7 @@ function ActiveExperimentalConversation({accountId,peerId,peerName,productionDir
         {item.actionLabel&&<p className="mt-1 text-xs opacity-80">{item.actionLabel}</p>}
         {item.replyPreview&&<p className="mt-1 border-l-2 pl-2 text-xs opacity-80 break-words">{item.replyPreview}</p>}
         {item.importedAt!==undefined&&<p className="text-xs font-semibold">Historical copy · {new Date(item.importedAt).toISOString()} · Original authorship unverified</p>}
-        <p className="mt-1 whitespace-pre-wrap break-words text-sm">{item.removed?"Message removed in synchronized history":item.body??(item.status==="decrypted"?"":"Encrypted message unavailable: missing key or unverified sender.")}{item.edited&&!item.removed&&<span className="ml-2 text-xs opacity-75">(edited)</span>}</p>
+        <p className="mt-1 whitespace-pre-wrap break-words text-sm">{item.removed?"Message removed in synchronized history":item.body??(item.status==="decrypted"?"":"Encrypted message unavailable: the key is missing or the sending device is unverified or revoked.")}{item.edited&&!item.removed&&<span className="ml-2 text-xs opacity-75">(edited)</span>}</p>
         {directActivationId && item.priorConfirmation && !item.removed && !item.edited &&
           <EarlierMessageConfirmation mode={item.priorConfirmation} disabled={busy||offline}
             onConfirm={async(code,signal)=>{
@@ -377,7 +378,7 @@ function ActiveExperimentalConversation({accountId,peerId,peerName,productionDir
       {maintenanceNotice&&<p role="status" className="text-xs text-gray-600 dark:text-gray-300">{maintenanceNotice}</p>}
       {notice&&<p role="status" className="text-xs text-gray-600 dark:text-gray-300">{notice}</p>}
       <div role="status" className="rounded-lg border px-3 py-2 text-xs dark:border-zinc-700">
-        {composer.kind==="ready"?(productionDirect?"Ready for encrypted text.":directActivationId?"Ready for synthetic direct pilot text.":"Ready for encrypted test text."):composer.kind==="retry"?directActivationId?("Encrypted outbox: "+(composer.queueCount??1)+" pending. Delivering oldest first."): "An encrypted message is pending. Retry the exact saved ciphertext before composing another.":composer.reason}
+        {composer.kind==="ready"?(productionDirect?"Ready for encrypted text.":directActivationId?"Ready for synthetic direct pilot text.":"Ready for encrypted test text."):composer.kind==="retry"?directActivationId?("Encrypted outbox: "+(composer.queueCount??1)+" pending. Choose Retry encrypted message to send the oldest one."): "An encrypted message is pending. Retry the exact saved ciphertext before composing another.":composer.reason}
       </div>
       {directActivationId&&composer.kind==="blocked"&&composer.blockedHead&&
         <BlockedDelivery key={composer.blockedHead.fingerprint} head={composer.blockedHead} disabled={busy||offline}
@@ -390,7 +391,7 @@ function ActiveExperimentalConversation({accountId,peerId,peerName,productionDir
           <button type="button" disabled={busy||offline} onClick={()=>void resolveDelivery(item,"check")} className="min-h-[44px] underline disabled:opacity-50">Check receipt</button>
         </div>)}
       </details>:null}
-      {directActivationId&&offline&&<p role="status" className="text-xs text-amber-700 dark:text-amber-300">Offline. Up to {DIRECT_OUTBOX_LIMIT} messages may be encrypted using a recent verified session; sending requires reconnect. Unsent text is not stored.</p>}
+      {directActivationId&&offline&&<p role="status" className="text-xs text-amber-700 dark:text-amber-300">Offline. Up to {DIRECT_OUTBOX_LIMIT} messages may be encrypted using a recent verified session. After reconnecting, choose Retry encrypted message for each queued message.</p>}
       {uncertain&&<p role="alert" className="text-xs text-amber-700 dark:text-amber-300">Delivery of this draft is uncertain. Review history and pending status before editing it or starting a new message.</p>}
       {directActivationId&&<p className="text-xs text-gray-500">Encrypted changes are append-only. Changes apply across synchronized verified history; removal is not permanent erasure. Unreadable or unsynchronized events may contain additional changes.</p>}
       {forwardResult&&<p role="status" className="text-xs"><Link href={"/dashboard/chats/"+encodeURIComponent([accountId,forwardResult.peerId].sort().join("--"))} className="font-semibold underline">{forwardResult.uncertain?"Open destination to reconcile forwarding":"Open destination conversation"}</Link></p>}

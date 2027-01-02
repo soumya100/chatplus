@@ -13,8 +13,9 @@ import toast from 'react-hot-toast'
 import dynamic from 'next/dynamic'
 import PinnedMessagesBanner from './PinnedMessagesBanner'
 import { useRouter } from 'next/navigation'
+import ReservedDraftNotice from "./ReservedDraftNotice"
 import { enqueueOfflineMessage, listOfflineMessages, removeOfflineMessage } from '@/lib/offline-message-queue'
-import { fetchChatEncryptionStatus, requireLegacyMode, type ChatEncryptionStatus } from '@/lib/e2ee/chat-status-contract'
+import { fetchChatEncryptionStatus, rememberDirectPolicy, requireLegacyMode, type ChatEncryptionStatus } from '@/lib/e2ee/chat-status-contract'
 import Link from 'next/link'
 
 // The group dialogs are only ever mounted after a user action, so they load
@@ -622,6 +623,7 @@ function DirectConversation(props:ChatProps){
   const refresh=useCallback(async(signal?:AbortSignal)=>{
     const sequence=++requestSequence.current
     try{
+      if(initialPolicy==="reserved")await rememberDirectPolicy(chatId,"reserved")
       const next=await fetchChatEncryptionStatus(chatId,signal)
       if(signal?.aborted||sequence!==requestSequence.current)return null
       if(next.mode==="reserved")reserved.current=true
@@ -639,7 +641,7 @@ function DirectConversation(props:ChatProps){
       }
       return null
     }
-  },[chatId])
+  },[chatId,initialPolicy])
   useEffect(()=>{
     const controller=new AbortController()
     const update=()=>{if(document.visibilityState==="visible")void refresh(controller.signal)}
@@ -666,6 +668,7 @@ function DirectConversation(props:ChatProps){
   // blocks every legacy action and queued plaintext message.
   if(reserved.current&&status?.mode==="reserved"&&!unavailable&&status.directPilot)return <ExperimentalConversation key={JSON.stringify([chatId,status.directPilot.activationId])} accountId={sessionId} peerId={chatPartner.id} peerName={chatPartner.name} productionDirect={status.encryptionActive} directActivationId={status.directPilot.activationId}/>
   if(reserved.current||!status||unavailable)return <section className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 px-6 text-center" aria-label="Conversation security status">
+    {reserved.current&&<ReservedDraftNotice key={JSON.stringify([sessionId,chatId])} accountId={sessionId} peerId={chatPartner.id}/>}
     <p className="text-sm font-semibold">{reserved.current?"Conversation reserved for encryption":unavailable?"Conversation security status unavailable":"Checking conversation security"}</p>
     <p className="max-w-md text-xs text-gray-500 dark:text-gray-400">{reserved.current?"Plaintext messaging and legacy history are disabled here. Encrypted chat activation is not available.":"Messaging is paused until the current security status can be verified. Existing queued messages are retained."}</p>
     <button type="button" onClick={()=>void refresh()} className="min-h-[44px] rounded-xl border px-4 text-sm font-semibold">Check security status</button>
