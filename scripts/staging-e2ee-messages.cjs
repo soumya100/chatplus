@@ -487,13 +487,13 @@ async function verifyQueuedRetry(account,base,url){
     assert.ok(received>0,"Expected a receipt check for the pending event");
     assert.equal(attempts,1,"Opening another tab should only read receipts");
     const confirmed=other.waitForResponse(r=>r.url()===endpoint&&r.request().postDataJSON().action==="send",{timeout});
-    await click(other,"Retry encrypted message");
-    const response=await confirmed;
+    const [response]=await Promise.all([confirmed,click(other,"Retry encrypted message")]);
     const saved=response.request().postDataJSON();
     assert.equal(response.status(),202);
     assert.ok(saved.eventId===interrupted.eventId&&saved.content.ciphertext===interrupted.content.ciphertext);
     await waitText(other,"Ready for synthetic direct pilot text.");
     assert.equal(attempts,2);
+    await waitForDirectIdle(first);
     await first.reload();
     await waitText(first,"Ready for synthetic direct pilot text.");
     assert.equal(attempts,2);
@@ -502,6 +502,13 @@ async function verifyQueuedRetry(account,base,url){
     await account.context.unroute(endpoint,intercept);
     await other.close();
   }
+}
+
+// Rendering a message can precede the final trust and composer checks.
+// Let those finish before a deliberate navigation interrupts the page.
+async function waitForDirectIdle(page){
+  await page.locator('form[aria-busy="false"] #main-chat-test-message').waitFor({timeout});
+  await page.waitForLoadState("networkidle",{timeout});
 }
 
 async function verifyDirectLeg(redis,author,reader,base,url,activationId,sentinel,openChat){
@@ -516,13 +523,13 @@ async function verifyDirectLeg(redis,author,reader,base,url,activationId,sentine
     console.error("Composer failure",category);
     throw error;
   });
+  await waitForDirectIdle(sender);
   await sender.getByLabel("Synthetic test message",{exact:true}).fill(sentinel);
   const accepted=sender.waitForResponse(response=>{
     const request=response.request();
     return response.url()===base+"/api/e2ee/direct-messages"&&request.method()==="POST"&&request.postDataJSON().action==="send";
   },{timeout});
-  await click(sender,"Encrypt and send pilot message");
-  const response=await accepted;
+  const [response]=await Promise.all([accepted,click(sender,"Encrypt and send pilot message")]);
   const receipt=await responseJson(response,202,"Direct send");
   const send=response.request().postDataJSON();
   assert.equal(receipt.eventId,send.eventId);
@@ -534,10 +541,14 @@ async function verifyDirectLeg(redis,author,reader,base,url,activationId,sentine
   assert.ok(stored.content.ciphertext);
   assert.equal(stored.content.ciphertext,send.content.ciphertext);
   assert.equal(stored.content.algorithm,"m.megolm.v1.aes-sha2");
+  await waitForDirectIdle(sender);
+  if(!openChat)await waitForDirectIdle(recipient);
   await recipient.goto(url);
   await waitText(recipient,sentinel);
+  await waitForDirectIdle(recipient);
   await recipient.reload();
   await waitText(recipient,sentinel);
+  await waitForDirectIdle(recipient);
 }
 
 async function requestMessage(account,base,payload){
