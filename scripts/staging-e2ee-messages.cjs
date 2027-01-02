@@ -414,7 +414,29 @@ async function verifyDirectDelivery(redis,alice,bob,base,chatId,activationId){
   await Promise.all(pages.map(page=>page.close()));
   assert.deepEqual(errors,[],"Unexpected encrypted API error during direct delivery or reload");
   assert.equal(leak,false);
-  console.log("PASS: bidirectional direct pilot delivery, Redis ciphertext audit, reload decryption and clean browser shutdown before revocation.");
+  // Only the disposable loopback cutover reaches this point. Reopen the
+  // same profile (including its local device) after server revocation.
+  assert.equal(base,"http://localhost:3102");
+  await revokeCreated(alice,base,true);
+  const revoked=await alice.context.newPage();
+  const encryptedCalls=[];
+  revoked.on("request",request=>{
+    const path=new URL(request.url()).pathname;
+    if(request.method()==="POST"&&["/api/e2ee/direct-messages","/api/e2ee/device-events"].includes(path))encryptedCalls.push(path);
+  });
+  try{
+    await revoked.goto(url);
+    const denied="Encrypted history or readiness unavailable. Retry after checking your device and session.";
+    await waitText(revoked,denied);
+    await revoked.locator('form[aria-busy="false"] #main-chat-test-message').waitFor({timeout});
+    await revoked.getByLabel("Synthetic test message",{exact:true}).fill("synthetic revoked browser");
+    assert.equal(await revoked.getByRole("button",{name:"Encrypt and send pilot message",exact:true}).isDisabled(),true);
+    assert.equal(await revoked.getByRole("button",{name:"Retry encrypted message",exact:true}).isDisabled(),true);
+    assert.equal(await revoked.getByText(first,{exact:true}).count(),0);
+    assert.equal(await revoked.getByText(reply,{exact:true}).count(),0);
+    assert.deepEqual(encryptedCalls,[]);
+  }finally{await revoked.close();}
+  console.log("PASS: direct delivery, ciphertext audit, reload and revoked browser restrictions.");
 }
 
 async function verifyDirectLeg(redis,author,reader,base,url,activationId,sentinel,openChat){

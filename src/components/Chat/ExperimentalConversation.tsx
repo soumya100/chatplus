@@ -6,11 +6,11 @@ import {pusherClient} from "@/lib/pusher"
 import {e2eeWakeupChannel,e2eeWakeupSchema,E2EE_WAKEUP_EVENT} from "@/lib/e2ee/wakeup-contract"
 import {sasSessionIdentity} from "@/lib/e2ee/sas-contract"
 import Link from "next/link"
-import {confirmEarlierMessage,recoverPilotReceipts,deliverPilotHistory,reconcilePilotHistory,reviewPilotHistory,type LegacyReview,inspectExperimentalComposer,readExperimentalMessages,readDirectMessagePage,readDirectMessageWindow,sendExperimentalMessage,maintainDirectSession,queueOfflineDirectMessage,reconcileDirectPending,clearOfflineDirectGrant,type TestMessageView} from "@/lib/e2ee/browser-enrollment"
+import {confirmEarlierMessage,recoverPilotReceipts,deliverPilotHistory,reconcilePilotHistory,reviewPilotHistory,type LegacyReview,inspectExperimentalComposer,readExperimentalMessages,readDirectMessagePage,readDirectMessageWindow,sendExperimentalMessage,maintainDirectSession,queueOfflineDirectMessage,reconcileDirectPending,setAsideBlockedDirectMessage,checkSetAsideReceipt,clearOfflineDirectGrant,type TestMessageView} from "@/lib/e2ee/browser-enrollment"
 import {fetchChatEncryptionStatus,requireDirectForwardDestination} from "@/lib/e2ee/chat-status-contract"
 import {advanceDirectSync,projectDirectSyncedPage,type DirectSyncState,type DirectAction} from "@/lib/e2ee/direct-message-actions"
 import {DIRECT_OUTBOX_LIMIT} from "@/lib/e2ee/direct-outbox"
-import {matchesPendingDraft,type ExperimentalComposerState} from "@/lib/e2ee/experimental-composer-state"
+import {matchesPendingDraft,type BlockedDirectHead,type ExperimentalComposerState} from "@/lib/e2ee/experimental-composer-state"
 
 type Props={accountId:string;peerId:string;peerName:string;productionDirect?:boolean;directActivationId?:string}
 export default function ExperimentalConversation(props:Props){
@@ -251,6 +251,40 @@ function ActiveExperimentalConversation({accountId,peerId,peerName,productionDir
       }
     }finally{inFlight.current=false;if(lifecycle.current===owner&&!owner.signal.aborted)setBusy(false)}
   }
+  async function resolveDelivery(head:BlockedDirectHead,mode:"hold"|"check"){
+    const owner=lifecycle.current
+    if(!owner||owner.signal.aborted||inFlight.current||!navigator.onLine||!directActivationId)return
+    if(mode==="hold"&&(composer.kind!=="blocked"||composer.blockedHead?.fingerprint!==head.fingerprint))return
+    inFlight.current=true
+    setBusy(true)
+    setError("")
+    setNotice("")
+    try{
+      const signal=AbortSignal.any([owner.signal,AbortSignal.timeout(20000)])
+      const resolve=mode==="hold"?setAsideBlockedDirectMessage:checkSetAsideReceipt
+      const state=await resolve(accountId,peerId,directActivationId,sessionIdentity,head,signal)
+      if(lifecycle.current!==owner||owner.signal.aborted)return
+      if(mode==="hold"){
+        lastMaintenance.current=0
+        if(attempt.current===head.eventId){
+          setDraft("");setMessageAction(undefined);attempt.current=null;setUncertain(false)
+        }
+      }
+      setNotice(state==="accepted"?"Server acceptance confirmed. The recipient may still need to decrypt the message.":
+        state==="held"?"Message set aside on this browser. Delivery remains unknown.":
+        "No receipt yet. The message remains set aside.")
+    }catch{
+      if(lifecycle.current===owner&&!owner.signal.aborted)setError("Could not confirm the outbox change. Check the current status before trying again.")
+    }finally{
+      inFlight.current=false
+      if(lifecycle.current===owner&&!owner.signal.aborted){
+        setBusy(false)
+        // Refresh the visible state without triggering delivery of the next entry.
+        lastDeliveryCheck.current=Date.now()
+        await refresh(true)
+      }
+    }
+  }
   async function act(action:"send"|"retry"|"history"){
     if(action==="history"){await refresh(true);return}
     if(directActivationId&&!navigator.onLine&&action==="retry")return
@@ -345,6 +379,17 @@ function ActiveExperimentalConversation({accountId,peerId,peerName,productionDir
       <div role="status" className="rounded-lg border px-3 py-2 text-xs dark:border-zinc-700">
         {composer.kind==="ready"?(productionDirect?"Ready for encrypted text.":directActivationId?"Ready for synthetic direct pilot text.":"Ready for encrypted test text."):composer.kind==="retry"?directActivationId?("Encrypted outbox: "+(composer.queueCount??1)+" pending. Delivering oldest first."): "An encrypted message is pending. Retry the exact saved ciphertext before composing another.":composer.reason}
       </div>
+      {directActivationId&&composer.kind==="blocked"&&composer.blockedHead&&
+        <BlockedDelivery key={composer.blockedHead.fingerprint} head={composer.blockedHead} disabled={busy||offline}
+          onConfirm={head=>void resolveDelivery(head,"hold")}/>}
+      {directActivationId&&composer.held?.length?<details className="rounded-lg border px-3 py-2 text-xs">
+        <summary className="cursor-pointer">Set aside on this browser ({composer.held.length})</summary>
+        <p className="mt-2">Delivery is unknown. Checking a receipt never sends the message again. Local copies expire after 30 days.</p>
+        {composer.held.map(item=><div key={item.fingerprint} className="flex flex-wrap items-center justify-between gap-2">
+          <span>{new Date(item.createdAt).toLocaleString()} · {item.eventId.slice(-8)}</span>
+          <button type="button" disabled={busy||offline} onClick={()=>void resolveDelivery(item,"check")} className="min-h-[44px] underline disabled:opacity-50">Check receipt</button>
+        </div>)}
+      </details>:null}
       {directActivationId&&offline&&<p role="status" className="text-xs text-amber-700 dark:text-amber-300">Offline. Up to {DIRECT_OUTBOX_LIMIT} messages may be encrypted using a recent verified session; sending requires reconnect. Unsent text is not stored.</p>}
       {uncertain&&<p role="alert" className="text-xs text-amber-700 dark:text-amber-300">Delivery of this draft is uncertain. Review history and pending status before editing it or starting a new message.</p>}
       {directActivationId&&<p className="text-xs text-gray-500">Encrypted changes are append-only. Changes apply across synchronized verified history; removal is not permanent erasure. Unreadable or unsynchronized events may contain additional changes.</p>}
@@ -372,6 +417,22 @@ function ActiveExperimentalConversation({accountId,peerId,peerName,productionDir
   </section>
 }
 
+
+function BlockedDelivery({head,disabled,onConfirm}:{
+  head:BlockedDirectHead;disabled:boolean;onConfirm:(head:BlockedDirectHead)=>void
+}){
+  const [confirmed,setConfirmed]=useState(false)
+  return <div className="space-y-2 rounded-lg border border-amber-500 p-3 text-xs">
+    <p className="font-semibold">Oldest queued message · {new Date(head.createdAt).toLocaleString()} · {head.eventId.slice(-8)}</p>
+    <p>This message may already have arrived. Check history first. Setting it aside stops retries permanently and lets later messages proceed. This browser keeps an encrypted copy for receipt checks for up to 30 days.</p>
+    <label className="flex items-start gap-2">
+      <input type="checkbox" disabled={disabled} checked={confirmed} onChange={event=>setConfirmed(event.target.checked)}/>
+      I understand that this message might never arrive. Stop retrying this message only.
+    </label>
+    <button type="button" disabled={!confirmed||disabled} className="min-h-[44px] rounded-xl border px-3 font-semibold disabled:opacity-50"
+      onClick={()=>{setConfirmed(false);onConfirm(head)}}>Check receipt and set aside if unknown</button>
+  </div>
+}
 
 function EarlierMessageConfirmation({mode,disabled,onConfirm}:{
   mode:"issue"|"obtain"; disabled:boolean; onConfirm:(code:string,signal:AbortSignal)=>Promise<string>
