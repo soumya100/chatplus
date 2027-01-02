@@ -391,6 +391,12 @@ async function verifyDirectDelivery(redis,alice,bob,base,chatId,activationId){
     assert.match(await denied.text(),/plaintext writes are disabled/);
   }
   console.log("PASS: both approvals required and both plaintext aliases blocked.");
+  // The disposable journey performs enrollment and both key exchanges in
+  // one burst. Stop background polling and let the 120-second directory
+  // window expire before exercising delivery, reloads and the second tab.
+  assert.equal(base,"http://localhost:3102");
+  await Promise.all([alice.page,bob.page].map(page=>page.goto("about:blank")));
+  await new Promise(resolve=>setTimeout(resolve,121000));
   const url=base+"/dashboard/chats/"+chatId;
   const first="synthetic-direct-"+randomUUID();
   const reply="synthetic-reply-"+randomUUID();
