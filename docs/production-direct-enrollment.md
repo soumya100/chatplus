@@ -19,3 +19,9 @@ To stop new enrollment turn off E2EE_PRODUCTION_DIRECT_ENABLED. Leave reader, de
 After the reviewed build is deployed, the two approved accounts should see **Set up encrypted text** in their direct chat. The chat stays labeled **Not end-to-end encrypted** during preparation. Existing history, uploads or queues can still block final activation. Other chats should show **Why?** and no test composer. Production rejects synthetic test messages.
 
 On a revision change, new device enrollment and approvals pause until the new revision has been reviewed. Keep the device registry, key transport and direct message services available. Check that previously enrolled users can read their activated chat and revoke a device. Changing the approved pair does not revoke any device or undo an activation.
+
+## Resolve a blocked encrypted message
+
+In an already activated direct chat, compare all current devices and check history first. If the oldest local message has expired or the device list changed, the sender can select **Check receipt and set aside if unknown**. Confirm only if the sender accepts that the message might never arrive. The browser checks the server again and acts only on the selected message. A matching receipt confirms server acceptance. If delivery remains unknown, the browser saves the original encrypted message separately and stops retrying it. Later messages can proceed when the session is ready.
+
+Use **Set aside on this browser** and **Check receipt** to look for later acceptance without resending. These checks need the original browser and are available for up to 30 days after setting a message aside. The local copy is removed after confirmed acceptance or during expiry cleanup. A failed lookup or local write leaves the pending message in place. Never send a new copy based only on a missing receipt.
