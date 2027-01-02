@@ -184,3 +184,42 @@ test("a failed settlement write preserves the selected ciphertext for a later re
   assert.equal(f.store.has(f.out),false)
   assert.deepEqual(f.requests,[["receipt",f.message.eventId],["receipt",f.message.eventId]])
 })
+
+test("browser lock contention and operation errors reach the caller without rejecting the lock callback", async () => {
+  const api = {}
+  const failure = new Error("offline")
+  let held = true, runs = 0, callbackRejections = 0
+  const locks = {request:async (name, options, work) => {
+    assert.equal(name, "chatplus-e2ee:scope")
+    if (options.ifAvailable) assert.equal(options.signal, undefined)
+    else assert.ok(options.signal instanceof AbortSignal)
+    try { return await work(held ? null : {name}) }
+    catch (error) { callbackRejections++; throw error }
+  }}
+  const implementation = compile(read("browser-enrollment") + "\nexport { withBrowserLock }")
+  new Function("require","exports","navigator",implementation)(load,api,{locks})
+  const signal = new AbortController().signal
+  const attempt = () => api.withBrowserLock("scope",true,signal,async () => ++runs)
+  await assert.rejects(attempt(), /Another encryption operation/)
+  assert.equal(runs,0)
+  held = false
+  await assert.rejects(api.withBrowserLock("scope",false,signal,async () => { throw failure }), error => error === failure)
+  assert.equal(callbackRejections,0)
+  assert.equal(await attempt(),1)
+})
+
+test("a cancelled tab cannot run its queued operation when the account lock is released", async () => {
+  const api = {}, owner = new AbortController()
+  let runs = 0
+  const locks = {request:async (_, options, work) => {
+    assert.equal(options.ifAvailable,undefined)
+    assert.equal(options.signal.aborted,false)
+    owner.abort()
+    assert.equal(options.signal.aborted,true)
+    return work({name:"chatplus-e2ee:scope"})
+  }}
+  const implementation = compile(read("browser-enrollment") + "\nexport { withBrowserLock }")
+  new Function("require","exports","navigator",implementation)(load,api,{locks})
+  await assert.rejects(api.withBrowserLock("scope",false,owner.signal,async () => ++runs),{name:"AbortError"})
+  assert.equal(runs,0)
+})

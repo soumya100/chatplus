@@ -180,13 +180,32 @@ async function clearDetachedStore(scope: string) {
   await journalUpdate([], {from: state, to: {...state, pending: undefined}})
 }
 
+// Keep the Web Lock callback fulfilled even on contention. Some browsers
+// report its rejection separately from the caller's handled request promise.
+// Surface failures to the caller after the lock has been released.
+async function withBrowserLock<T>(scope:string,exclusiveNow:boolean,signal:AbortSignal|undefined,work:()=>Promise<T>):Promise<T>{
+  signal?.throwIfAborted()
+  // A visible direct chat can briefly queue a receipt, read or explicit retry
+  // behind another tab. A timed-out request must never run later.
+  const options:LockOptions = exclusiveNow ? {ifAvailable:true}
+    : signal ? {signal:AbortSignal.any([signal,AbortSignal.timeout(5000)])} : {}
+  const outcome=await navigator.locks.request("chatplus-e2ee:"+scope,options,async lock=>{
+    if(!lock)return {ok:false as const,error:Error("Another encryption operation or verification is active. Close it and retry.")}
+    try{
+      signal?.throwIfAborted()
+      return {ok:true as const,value:await work()}
+    }catch(error){return {ok:false as const,error}}
+  })
+  if(!outcome.ok)throw outcome.error
+  return outcome.value
+}
+
 // Read only existing browser identities. Never create a new device or send
 // private keys when inspecting/comparing the directory. Require the current
 // browser's actual SDK keys to match its active registry entry.
 async function withRegisteredBrowser<T>(accountId: string, fn: (scope: string, identity: EnrollmentPublicIdentity, devices: RemoteDevice[], machine: import("@matrix-org/matrix-sdk-crypto-wasm").OlmMachine, authVersion: number, authenticatedAt: number, beginIntake: BeginIntake, priorHistoryBefore?: number) => Promise<T>, exclusiveNow=false, signal?:AbortSignal): Promise<T | null> {
   const scope = await accountScope(accountId)
-  return navigator.locks.request("chatplus-e2ee:" + scope, {ifAvailable:exclusiveNow}, async lock => {
-    if(!lock)throw new Error("Another encryption operation or verification is active. Close it and retry.")
+  return withBrowserLock(scope,exclusiveNow,signal,async () => {
     signal?.throwIfAborted()
     const directory = await request(undefined,signal)
     signal?.throwIfAborted()
@@ -1071,8 +1090,7 @@ export async function queueOfflineDirectMessage(accountId:string,target:string,a
   const grant=offlineDirectGrant
   if(navigator.onLine||!grant||grant.accountId!==accountId||grant.target!==target||grant.sessionIdentity!==sessionIdentity||grant.context.activationId!==activationId||grant.expiresAt<=Date.now())throw Error("A recent online-verified direct session is required to queue offline.")
   const scope=await accountScope(accountId)
-  return navigator.locks.request("chatplus-e2ee:"+scope,{ifAvailable:true},async lock=>{
-    if(!lock)throw Error("Another encryption operation is active.")
+  return withBrowserLock(scope,true,signal,async ()=>{
     signal?.throwIfAborted()
     if(offlineDirectGrant!==grant||grant.expiresAt<=Date.now()||navigator.onLine)throw Error("Offline session changed.")
     const record=await localRecord(scope,false)
@@ -1235,7 +1253,7 @@ export async function reconcileDirectPending(accountId:string,target:string,acti
     // Unknown is not proof of non-delivery. Preserve the same pending
     // ciphertext. Only an explicit retry can send that event again.
     return {state:"unknown",eventId:pending.eventId,count:reserved.entries.length} as const
-  },true,signal)
+  },!signal,signal)
   return result??{state:"none"} as const
 }
 export type TestMessageView={priorConfirmation?:'issue'|'obtain';importedAt?:number;id:string;sequence:number;createdAt:number;expiresAt:number;outgoing:boolean;body:string|null;status:"decrypted"|"unavailable";reference?:DirectReference;action?:DirectAction}
@@ -1331,7 +1349,7 @@ export async function inspectExperimentalComposer(accountId:string,target:string
     const sessionIdentity=sasSessionIdentity(accountId,version,authenticatedAt)
     if(direct&&marker&&readiness.kind==="ready"&&sessionIdentity)offlineDirectGrant={accountId,target,context:direct,identity,peer,siblings,sessionIdentity,sessionId:marker.sessionId,expiresAt:Math.min(Date.now()+120000,marker.expiresAt-120000)}
     return {...readiness,...extra,...(direct&&outbox?{queueCount:outbox.entries.length}:{})}
-  },Boolean(signal),signal)
+  },Boolean(signal&&!directActivationId),signal)
   signal?.throwIfAborted()
   return result??{kind:"blocked",reason:"Register this browser in Security settings."}
 }
@@ -1397,7 +1415,7 @@ export async function sendExperimentalMessage(accountId:string,target:string,tex
       await journalWrite(key,removeDirectHead(outbox,pending.eventId))
     }else await journalWrite(key,undefined)
     return direct?"Direct pilot ciphertext accepted. Recipient decryption is not confirmed.":"Encrypted test message accepted. Recipient decryption is not confirmed."
-  },Boolean(signal),signal)
+  },Boolean(signal&&!(options?.directActivationId&&options.expectedPendingId&&text===undefined)),signal)
   if(result===null) throw new Error("Register this browser first.")
   return result
 }
@@ -1589,7 +1607,7 @@ async function readCiphertextHistory(accountId:string,target:string,signal?:Abor
       }
     }
     throw new Error("Experimental history changed during retrieval. Refresh to retry.")
-  },Boolean(signal),signal)
+  },Boolean(signal&&(!directActivationId||prior)),signal)
   signal?.throwIfAborted()
   if(result===null) throw new Error("Register this browser first.")
   return result
