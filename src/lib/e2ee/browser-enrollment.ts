@@ -1,5 +1,8 @@
 "use client"
 
+import { directDraftKeys } from "../offline-message-queue"
+import { rememberDirectPolicy } from "./chat-status-contract"
+
 import { validateEnrollmentStatement, type EnrollmentPublicIdentity, type EnrollmentChallenge } from "./enrollment-contract"
 import { comparePublicIdentity, publicIdentityCode, comparisonStatus, type IdentityPin } from "./identity-comparison"
 import { distributionStatement, validateDeviceQuery, validateOwnDeviceDirectory, validatePrekeyClaim, type DistributionProof } from "./distribution-contract"
@@ -1108,7 +1111,7 @@ export async function queueOfflineDirectMessage(accountId:string,target:string,a
       const pending:PendingTestMessage={eventId,createdAt:Date.now(),recipients:grant.peer,ownRecipients:grant.siblings,content}
       const updated=addDirectPending(outbox,pending)
       await journalUpdate([[key,updated],[markerKey,{...marker,sentCount:(marker.sentCount??0)+1}]])
-      return {message:"Encrypted message queued on this device. It will be revalidated on reconnect.",count:updated.entries.length,headId:updated.entries[0].message.eventId}
+      return {message:"Encrypted message saved on this device. Reconnect and choose Retry encrypted message to send it.",count:updated.entries.length,headId:updated.entries[0].message.eventId}
     }finally{machine.close()}
   })
 }
@@ -1230,7 +1233,7 @@ export async function reconcileDirectPending(accountId:string,target:string,acti
       return {state:"accepted",eventId:pending.eventId,count:remaining?.entries.length??0} as const
     }
     // Unknown is not proof of non-delivery. Preserve the same pending
-    // ciphertext; only the existing idempotent send may be retried.
+    // ciphertext. Only an explicit retry can send that event again.
     return {state:"unknown",eventId:pending.eventId,count:reserved.entries.length} as const
   },true,signal)
   return result??{state:"none"} as const
@@ -1353,6 +1356,7 @@ export async function sendExperimentalMessage(accountId:string,target:string,tex
     const markerKey=JSON.stringify([direct?"direct-preparation-session":"test-session",scope,identity.deviceId,target,roomId])
     let outbox=direct?await loadDirectOutbox(key):undefined
     let pending:PendingTestMessage|undefined=direct?outbox?.entries[0]?.message:await journalRead<PendingTestMessage>(key)
+    if(direct&&text===undefined&&!options?.expectedPendingId)throw Error("Select a queued encrypted message before retrying.")
     if(options?.expectedPendingId&&(!pending||pending.eventId!==options.expectedPendingId||text!==undefined))throw Error("Pending ciphertext changed; refresh before retry.")
     if(pending&&text!==undefined) throw new Error("An encrypted message is pending. Use retry before composing another.")
     if(!pending&&text===undefined) return "No pending encrypted message."
@@ -1676,6 +1680,9 @@ export async function experimentalConsent(accountId:string,target:string,action:
         if(!marker||marker.expiresAt<=Date.now()||directory.devices.some(d=>d.comparison!=="matched")||JSON.stringify(marker.recipients)!==JSON.stringify(roster)||JSON.stringify(marker.ownRecipients||[])!==JSON.stringify(siblings))throw Error("Current direct preparation keys are unavailable.")
         proof.directPreparationId=expectedCandidate
       }
+      if((await directDraftKeys(accountId,target)).length){
+        throw Error("This browser has queued ordinary messages. Review them with your contact before approving encryption. No drafts were changed.")
+      }
     }
     proof.timestamp=Date.now()
     const signature=(await machine.sign(consentStatement(location.origin,accountId,version,proof))).getSignature(new sdk.UserId("@u_"+scope+":chatplus.invalid"),new sdk.DeviceKeyId("ed25519:"+identity.deviceId))
@@ -1685,6 +1692,9 @@ export async function experimentalConsent(accountId:string,target:string,action:
     const data=await response.json()
     if(!response.ok)throw new Error(data.message||"Consent request failed.")
     const status=consentStatusSchema.parse(data)
+    if(status.plaintextBlocked||(status.state==="agreed"&&status.pilotCutover?.committed)){
+      await rememberDirectPolicy([accountId,target].sort().join("--"),"reserved")
+    }
     if(action==="initialize-friendship"){
       const updated=await experimentalRoomContext(accountId,target)
       if(context.generation!==""||!status.generation||status.generation!==updated.generation||status.state!=="none"||status.plaintextBlocked)throw new Error("Friendship changed. Refresh consent status.")

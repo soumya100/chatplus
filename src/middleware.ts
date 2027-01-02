@@ -41,6 +41,25 @@ export default withAuth(
       return NextResponse.redirect(new URL(isAuthenticated ? "/dashboard" : "/login", req.url))
     }
 
+    // Evaluate a stricter policy on dynamic authenticated pages first.
+    // Next uses the request policy to nonce its bootstrap scripts. Keep
+    // diagnostic events local to the browser and never forward page URLs.
+    if (isAccessingSensitiveRoute && isAuthenticated && process.env.NODE_ENV === "production") {
+      const nonce = btoa(crypto.randomUUID())
+      const policy = [
+        "base-uri 'none'", "object-src 'none'",
+        "script-src 'nonce-" + nonce + "' 'strict-dynamic' 'wasm-unsafe-eval'",
+        "script-src-attr 'none'",
+        "connect-src 'self' wss://*.pusher.com https://*.pusher.com https://*.pusherapp.com https://*.blob.vercel-storage.com",
+      ].join("; ")
+      const headers = new Headers(req.headers)
+      headers.delete("Content-Security-Policy")
+      headers.set("Content-Security-Policy-Report-Only", policy)
+      const response = NextResponse.next({ request: { headers } })
+      response.headers.set("Content-Security-Policy-Report-Only", policy)
+      return response
+    }
+
     return NextResponse.next()
   },
   {

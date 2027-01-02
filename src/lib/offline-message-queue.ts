@@ -113,3 +113,41 @@ export async function removeOfflineMessage(id: string, senderId: string): Promis
     database.close()
   }
 }
+
+// Read only the signed-in sender's keys in both chat orders. Never handle a
+// message body here. A discard is atomic and bound to the set the user saw.
+export async function directDraftKeys(sender: string, peer: string, discard?: readonly string[]): Promise<string[]> {
+  if (!sender || !peer || sender === peer || sender.includes("--") || peer.includes("--")) throw new Error("Invalid conversation")
+  const db = await openQueueDatabase()
+  try {
+    return await new Promise((resolve, reject) => {
+      const tx = db.transaction(STORE_NAME, discard ? "readwrite" : "readonly")
+      const store = tx.objectStore(STORE_NAME)
+      const index = store.index("senderChat")
+      const keys: string[] = []
+      tx.onabort = () => reject(new Error("Offline queue changed or unavailable. Check it again."))
+      tx.oncomplete = () => resolve(discard ? [] : keys)
+      const aliases = [sender + "--" + peer, peer + "--" + sender]
+      let remaining = aliases.length
+      for (const chatId of aliases) {
+        const read = index.getAllKeys([sender, chatId])
+        read.onsuccess = () => {
+          for (const key of read.result) {
+            if (typeof key !== "string") { tx.abort(); return }
+            keys.push(key)
+          }
+          if (--remaining) return
+          keys.sort()
+          if (!discard) return
+          if (!keys.length || keys.length !== discard.length || keys.some((id, i) => id !== discard[i])) {
+            tx.abort()
+            return
+          }
+          for (const id of keys) store.delete(id)
+        }
+      }
+    })
+  } finally {
+    db.close()
+  }
+}

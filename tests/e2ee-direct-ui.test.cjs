@@ -24,6 +24,15 @@ function render(props, expectReview = false) {
     }
     if (name === "next-auth/react") return { useSession: () => ({ status: "authenticated", data: { user: { id: "alice" } } }) }
     if (name === "@/lib/e2ee/sas-contract") return { sasSessionIdentity: () => "session" }
+    if (name === "./ReservedDraftNotice") {
+      const component = { exports: {} }
+      const { outputText } = ts.transpileModule(fs.readFileSync("src/components/Chat/ReservedDraftNotice.tsx","utf8"), {
+        fileName: "ReservedDraftNotice.tsx",
+        compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX },
+      })
+      new Function("require","module","exports",outputText)(load,component,component.exports)
+      return component.exports
+    }
     if (name === "next/link") return { default: "a" }
     if (name.startsWith("@/")) return {}
     return require(name)

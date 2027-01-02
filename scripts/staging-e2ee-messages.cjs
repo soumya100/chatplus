@@ -407,6 +407,7 @@ async function verifyDirectDelivery(redis,alice,bob,base,chatId,activationId){
   }
   await verifyDirectLeg(redis,alice,bob,base,url,activationId,first,true);
   await verifyDirectLeg(redis,bob,alice,base,url,activationId,reply,false);
+  await verifyQueuedRetry(alice,base,url);
   // Reload can render history before the last device lookup finishes. Stop
   // polling on both pages before cleanup revokes either fixture device.
   // Keep their browser contexts open for authenticated revocation checks.
@@ -418,6 +419,15 @@ async function verifyDirectDelivery(redis,alice,bob,base,chatId,activationId){
   // same profile (including its local device) after server revocation.
   assert.equal(base,"http://localhost:3102");
   await revokeCreated(alice,base,true);
+  const remaining=await bob.context.newPage();
+  try{
+    await remaining.goto(url);
+    await remaining.locator('form[aria-busy="false"] #main-chat-test-message').waitFor({timeout});
+    await waitText(remaining,/Encrypted message unavailable/);
+    await waitText(remaining,reply);
+    assert.equal(await remaining.getByText(first,{exact:true}).count(),0);
+    console.log("PASS: recipient reload hides earlier revoked-device content and retains the recipient's own reply.");
+  }finally{await remaining.close();}
   const revoked=await alice.context.newPage();
   const encryptedCalls=[];
   revoked.on("request",request=>{
@@ -437,6 +447,55 @@ async function verifyDirectDelivery(redis,alice,bob,base,chatId,activationId){
     assert.deepEqual(encryptedCalls,[]);
   }finally{await revoked.close();}
   console.log("PASS: direct delivery, ciphertext audit, reload and revoked browser restrictions.");
+}
+
+// Only the loopback disposable journey uses this check. Interrupt one request
+// before it reaches the local server. A second tab must recover the saved
+// event, ask for its receipt, and wait for an explicit retry.
+async function verifyQueuedRetry(account,base,url){
+  assert.equal(base,"http://localhost:3102");
+  const first=account.page;
+  const endpoint=base+"/api/e2ee/direct-messages";
+  let interrupted,received=0,attempts=0;
+  const intercept=async route=>{
+    const body=route.request().postDataJSON();
+    if(body.action==="receipt")received++;
+    if(body.action==="send"){
+      attempts++;
+      if(!interrupted){interrupted=body;return route.abort();}
+    }
+    return route.continue();
+  };
+  const other=await account.context.newPage();
+  try{
+    await account.context.route(endpoint,intercept);
+    await waitText(first,"Ready for synthetic direct pilot text.");
+    await first.getByLabel("Synthetic test message",{exact:true}).fill("queue-check-"+randomUUID());
+    await click(first,"Encrypt and send pilot message");
+    await waitText(first,"Encrypted outbox: 1 pending.");
+    assert.ok(interrupted);
+    assert.equal(attempts,1);
+    await other.goto(url);
+    await waitText(other,"Encrypted outbox: 1 pending.");
+    await other.locator('form[aria-busy="false"] #main-chat-test-message').waitFor({timeout});
+    assert.ok(received>0,"Expected a receipt check for the pending event");
+    assert.equal(attempts,1,"Opening another tab should only read receipts");
+    const confirmed=other.waitForResponse(r=>r.url()===endpoint&&r.request().postDataJSON().action==="send",{timeout});
+    await click(other,"Retry encrypted message");
+    const response=await confirmed;
+    const saved=response.request().postDataJSON();
+    assert.equal(response.status(),202);
+    assert.ok(saved.eventId===interrupted.eventId&&saved.content.ciphertext===interrupted.content.ciphertext);
+    await waitText(other,"Ready for synthetic direct pilot text.");
+    assert.equal(attempts,2);
+    await first.reload();
+    await waitText(first,"Ready for synthetic direct pilot text.");
+    assert.equal(attempts,2);
+    console.log("PASS: two tabs, one explicit retry and one original encrypted event.");
+  }finally{
+    await account.context.unroute(endpoint,intercept);
+    await other.close();
+  }
 }
 
 async function verifyDirectLeg(redis,author,reader,base,url,activationId,sentinel,openChat){
