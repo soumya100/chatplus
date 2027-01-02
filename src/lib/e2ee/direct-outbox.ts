@@ -44,3 +44,15 @@ export function canAppendDirectOutbox(current:DirectOutbox|undefined,now:number,
   return !current||(current.entries.length<DIRECT_OUTBOX_LIMIT&&current.entries.every(({message:m})=>
     m.createdAt<=now&&m.createdAt+EXPERIMENTAL_MESSAGE_RETENTION_MS>now&&JSON.stringify(m.recipients)===JSON.stringify(peer)&&JSON.stringify(m.ownRecipients)===JSON.stringify(siblings)&&m.content.device_id===deviceId&&m.content.sender_key===senderKey&&m.content.session_id===sessionId))
 }
+
+// References only. Held ciphertext stays in separate, expiring records.
+// Corruption must never allow an overwrite or a retry.
+export const heldDirectIndex=z.object({
+  expiresAt:timestamp,
+  items:z.array(z.object({
+    eventId:z.string().regex(/^[a-f0-9]{32}$/),
+    fingerprint:z.string().regex(/^[a-f0-9]{64}$/),
+    createdAt:timestamp,expiresAt:timestamp,
+  }).strict()).min(1).max(2048),
+}).strict().refine(value=>new Set(value.items.map(item=>item.eventId)).size===value.items.length&&
+  value.expiresAt===Math.max(...value.items.map(item=>item.expiresAt)))

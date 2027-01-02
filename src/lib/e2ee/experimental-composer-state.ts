@@ -1,7 +1,9 @@
-export type ExperimentalComposerState=
+export type BlockedDirectHead={eventId:string;createdAt:number;fingerprint:string}
+export type ExperimentalComposerState=(
   |{kind:"ready"}
   |{kind:"retry";eventId:string;queueCount?:number}
-  |{kind:"blocked";reason:string;eventId?:string;queueCount?:number}
+  |{kind:"blocked";reason:string;eventId?:string;queueCount?:number;blockedHead?:BlockedDirectHead}
+)&{held?:BlockedDirectHead[]}
 
 type Identity={deviceId:string;ed25519:string;curve25519:string}
 type Pending={eventId:string;createdAt:number;recipients:Identity[];ownRecipients?:Identity[];content:{device_id:string;sender_key:string}}
