@@ -1836,6 +1836,10 @@ test("active direct key transport requires the exact permanent policy and curren
   await redis(["HSET","registry:alice",s.deviceId,JSON.stringify({...s,revokedAt:now})]);
   assert.equal((await call("pull","revoked",{peer:"alice",own:s,other:a,scope:"bob",key:"event:sibling"}))[0],0);
   assert.equal(await redis(["EXISTS","nonce:revoked"]),"0");
+  await redis(["HSET","registry:bob",b.deviceId,JSON.stringify({...b,revokedAt:now})]);
+  assert.equal((await call("pull","revoked-direct",{actor:"bob",peer:"alice",own:b,other:a}))[0],0);
+  assert.equal(await redis(["EXISTS","nonce:revoked-direct"]),"0");
+  await redis(["HSET","registry:bob",b.deviceId,JSON.stringify(b)]);
   assert.equal((await call("ack","direct-ack",{actor:"bob",peer:"alice",own:b,other:a}))[1].state,"acknowledged");
   await redis(["SET","generation","f".repeat(64)]);
   assert.equal((await call("send","friendship-changed"))[0],0);
@@ -2079,6 +2083,12 @@ test("direct receipt reconciles exact ciphertext after roster changes without re
   assert.equal(await redis(["HLEN","history"]),"1");
   assert.equal(await redis(["GET","sequence"]),"1");
   await redis(["HSET","registry:alice",a.deviceId,JSON.stringify({...a,revokedAt:now})]);
+  for(const action of ["send","history"]){
+    assert.equal((await call(action,"revoked-"+action))[0],0);
+    assert.equal(await redis(["EXISTS","nonce:revoked-"+action]),"0");
+  }
+  assert.equal(await redis(["HLEN","history"]),"1");
+  assert.equal(await redis(["GET","sequence"]),"1");
   assert.equal((await call("receipt","revoked"))[0],0);
   assert.equal(await redis(["EXISTS","nonce:revoked"]),"0");
 });
